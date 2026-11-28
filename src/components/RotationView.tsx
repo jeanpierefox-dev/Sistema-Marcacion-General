@@ -40,9 +40,10 @@ export const RotationView: React.FC<RotationViewProps> = ({
     onTabChange?.(tab);
   };
 
-  const getPlayer = (rot: (Player | null)[] | undefined, pos: number): Player | null => {
-    if (!rot || !Array.isArray(rot)) return null;
-    return rot[pos - 1] || null; // pos es 1..6
+  const getPlayer = (rot: (Player | null)[] | Record<string, Player | null> | undefined, pos: number): Player | null => {
+    if (!rot) return null;
+    const arr = Array.isArray(rot) ? rot : Object.values(rot);
+    return arr[pos - 1] || null; // pos es 1..6
   };
 
   const getRoleBadge = (player: Player) => {
@@ -288,36 +289,36 @@ export const RotationView: React.FC<RotationViewProps> = ({
             </div>
 
             {/* Selector de modo: Ambos Equipos o individual */}
-            <div className="flex items-center gap-1.5 bg-slate-900 p-1 rounded-xl border border-white/10">
+            <div className="flex flex-wrap items-center justify-center gap-1.5 bg-slate-900 p-1.5 rounded-xl border border-white/10 w-full sm:w-auto">
               <button
                 onClick={() => handleTabSelect('both')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                className={`px-3 py-2 rounded-lg text-xs font-bold transition-all min-h-[40px] flex-1 sm:flex-none ${
                   activeTab === 'both'
                     ? 'bg-cyan-500 text-slate-950 shadow-md font-black'
                     : 'text-slate-400 hover:text-white hover:bg-white/5'
                 }`}
               >
-                👥 Ambos Equipos
+                👥 Ambos
               </button>
               <button
                 onClick={() => handleTabSelect('teamA')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                className={`px-3 py-2 rounded-lg text-xs font-bold transition-all min-h-[40px] flex-1 sm:flex-none ${
                   activeTab === 'teamA'
                     ? 'bg-cyan-600 text-white shadow-md font-black'
                     : 'text-slate-400 hover:text-white hover:bg-white/5'
                 }`}
               >
-                🔵 EQ. A: {teamA.name.split(' ')[0]}
+                🔵 {teamA.name.split(' ')[0]}
               </button>
               <button
                 onClick={() => handleTabSelect('teamB')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                className={`px-3 py-2 rounded-lg text-xs font-bold transition-all min-h-[40px] flex-1 sm:flex-none ${
                   activeTab === 'teamB'
                     ? 'bg-rose-600 text-white shadow-md font-black'
                     : 'text-slate-400 hover:text-white hover:bg-white/5'
                 }`}
               >
-                🔴 EQ. B: {teamB.name.split(' ')[0]}
+                🔴 {teamB.name.split(' ')[0]}
               </button>
             </div>
 
@@ -325,7 +326,7 @@ export const RotationView: React.FC<RotationViewProps> = ({
             {onClose && (
               <button
                 onClick={onClose}
-                className="bg-red-500/20 hover:bg-red-500 text-red-300 hover:text-white px-3.5 py-1.5 rounded-xl font-bold uppercase text-xs border border-red-500/40 transition-all flex items-center gap-1.5"
+                className="bg-red-500/20 hover:bg-red-500 text-red-300 hover:text-white px-4 py-2 rounded-xl font-bold uppercase text-xs border border-red-500/40 transition-all flex items-center justify-center gap-1.5 min-h-[40px] w-full sm:w-auto"
               >
                 <span>✕</span> Cerrar
               </button>

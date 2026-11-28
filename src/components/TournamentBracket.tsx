@@ -1,112 +1,625 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Tournament, Team, MatchFixture } from '../types';
+import { Download, Trophy, Calendar, Shield } from 'lucide-react';
 
-export const TournamentBracket: React.FC<{ tournament: Tournament, resolveTeam: (id: string, teams: Team[]) => any | undefined }> = ({ tournament, resolveTeam }) => {
-    // Basic Bracket Layout matching the user's reference image
-    // Requires identifying Semifinals and Finals from fixtures
-    
-    const semifinals = tournament.fixtures.filter(f => f.group === 'Semifinal' || f.group === 'Semifinal 1' || f.group === 'Semifinal 2');
-    const finals = tournament.fixtures.filter(f => f.group === 'Final');
+interface BracketProps {
+  tournament: Tournament;
+  resolveTeam: (id: string, teams: Team[]) => any | undefined;
+}
 
-    const renderMatchBox = (match?: MatchFixture, title?: string) => {
-        if (!match) return (
-             <div className="bg-white rounded-lg shadow min-w-[200px] border border-slate-200">
-                {title && <div className="bg-indigo-600 text-white text-[10px] font-bold uppercase tracking-widest px-2 py-1 rounded-t-lg">{title}</div>}
-                <div className="flex justify-between p-3 border-b border-slate-100 text-slate-400"><span>TBD</span> <span>-</span></div>
-                <div className="flex justify-between p-3 text-slate-400"><span>TBD</span> <span>-</span></div>
-             </div>
-        );
+const loadImageSafe = (url?: string): Promise<HTMLImageElement | null> => {
+  if (!url) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+};
 
-        const teamA = resolveTeam(match.teamAId, tournament.teams);
-        const teamB = resolveTeam(match.teamBId, tournament.teams);
-        
-        const isLive = match.status === 'live';
-        const isFinished = match.status === 'finished';
-        
-        let scoreA = 0; let scoreB = 0;
-        if (match.resultString) {
-             const pts = match.resultString.split('-');
-             if (pts.length === 2) { scoreA = parseInt(pts[0]); scoreB = parseInt(pts[1]); }
+const drawRoundedRect = (
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) => {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+};
+
+export const TournamentBracket: React.FC<BracketProps> = ({ tournament, resolveTeam }) => {
+  const [isDownloading, setIsDownloading] = useState(false);
+
+  const fixtures = tournament.fixtures || [];
+  const quarterfinals = fixtures.filter((f) => {
+    const g = (f.group || '').toLowerCase();
+    return g.includes('cuarto') || g === 'qf';
+  });
+  const semifinals = fixtures.filter((f) => {
+    const g = (f.group || '').toLowerCase();
+    return g.includes('semifinal') || g === 'sf' || g.includes('semi');
+  });
+  const thirdPlace = fixtures.filter((f) => {
+    const g = (f.group || '').toLowerCase();
+    return g.includes('tercer') || g.includes('3er');
+  });
+  const finals = fixtures.filter((f) => {
+    const g = (f.group || '').toLowerCase();
+    return (g === 'final' || g.includes('gran final')) && !g.includes('semi') && !g.includes('cuarto');
+  });
+
+  const parseScores = (match?: MatchFixture) => {
+    if (!match?.resultString) return { scoreA: '-', scoreB: '-' };
+    const pts = match.resultString.split('-').map((s) => s.trim());
+    if (pts.length === 2) return { scoreA: pts[0] || '0', scoreB: pts[1] || '0' };
+    return { scoreA: '-', scoreB: '-' };
+  };
+
+  const handleDownloadBracket = async () => {
+    setIsDownloading(true);
+    try {
+      const width = 1600;
+      const height = 940;
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      // 1. Background editorial gradient
+      const bgGrad = ctx.createLinearGradient(0, 0, width, height);
+      bgGrad.addColorStop(0, '#070f1d');
+      bgGrad.addColorStop(0.55, '#0d1b2e');
+      bgGrad.addColorStop(1, '#081221');
+      ctx.fillStyle = bgGrad;
+      ctx.fillRect(0, 0, width, height);
+
+      // Subtle architectural grid lines
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.06)';
+      ctx.lineWidth = 1;
+      for (let gx = 0; gx < width; gx += 80) {
+        ctx.beginPath();
+        ctx.moveTo(gx, 0);
+        ctx.lineTo(gx, height);
+        ctx.stroke();
+      }
+      for (let gy = 0; gy < height; gy += 80) {
+        ctx.beginPath();
+        ctx.moveTo(0, gy);
+        ctx.lineTo(width, gy);
+        ctx.stroke();
+      }
+
+      // Top gold accent hairline
+      const goldLineGrad = ctx.createLinearGradient(0, 0, width, 0);
+      goldLineGrad.addColorStop(0, 'rgba(212,175,55,0.1)');
+      goldLineGrad.addColorStop(0.5, 'rgba(245,158,11,0.95)');
+      goldLineGrad.addColorStop(1, 'rgba(212,175,55,0.1)');
+      ctx.fillStyle = goldLineGrad;
+      ctx.fillRect(0, 0, width, 6);
+
+      // Load tournament logo & team logos
+      const tourneyImg = await loadImageSafe(tournament.logoUrl);
+      const uniqueTeams = new Map<string, any>();
+      [...quarterfinals, ...semifinals, ...thirdPlace, ...finals].forEach((m) => {
+        const tA = resolveTeam(m.teamAId, tournament.teams);
+        const tB = resolveTeam(m.teamBId, tournament.teams);
+        if (tA?.id && tA?.logoUrl) uniqueTeams.set(tA.id, tA.logoUrl);
+        if (tB?.id && tB?.logoUrl) uniqueTeams.set(tB.id, tB.logoUrl);
+      });
+      const teamImgs: Record<string, HTMLImageElement | null> = {};
+      await Promise.all(
+        Array.from(uniqueTeams.entries()).map(async ([id, url]) => {
+          teamImgs[id] = await loadImageSafe(url);
+        })
+      );
+
+      // 2. Header with Tournament Logo
+      if (tourneyImg) {
+        ctx.save();
+        drawRoundedRect(ctx, 72, 42, 84, 84, 16);
+        ctx.fillStyle = 'rgba(255,255,255,0.06)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(245,158,11,0.45)';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.clip();
+        ctx.drawImage(tourneyImg, 80, 50, 68, 68);
+        ctx.restore();
+      } else {
+        drawRoundedRect(ctx, 72, 42, 84, 84, 16);
+        ctx.fillStyle = 'rgba(245,158,11,0.15)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(245,158,11,0.5)';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.fillStyle = '#fbbf24';
+        ctx.font = 'bold 36px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(tournament.name.substring(0, 2).toUpperCase(), 114, 85);
+      }
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillStyle = '#f59e0b';
+      ctx.font = '700 18px sans-serif';
+      ctx.fillText('CUADRO OFICIAL DE ELIMINATORIAS', 178, 68);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '900 44px sans-serif';
+      ctx.fillText(tournament.name.toUpperCase().slice(0, 34), 178, 114);
+
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '600 18px sans-serif';
+      const dateSpan = `${new Date(tournament.startDate).toLocaleDateString('es-ES')} · ${new Date(tournament.endDate).toLocaleDateString('es-ES')}`;
+      ctx.fillText(dateSpan, width - 72, 88);
+
+      // Divider
+      ctx.fillStyle = 'rgba(255,255,255,0.1)';
+      ctx.fillRect(72, 148, width - 144, 1);
+
+      const drawMatchCardCanvas = (
+        x: number,
+        y: number,
+        w: number,
+        h: number,
+        match: MatchFixture | undefined,
+        title: string,
+        isFinalCard: boolean
+      ) => {
+        const teamA = match ? resolveTeam(match.teamAId, tournament.teams) : undefined;
+        const teamB = match ? resolveTeam(match.teamBId, tournament.teams) : undefined;
+        const { scoreA, scoreB } = parseScores(match);
+
+        // Card container
+        drawRoundedRect(ctx, x, y, w, h, 18);
+        if (isFinalCard) {
+          const cardGrad = ctx.createLinearGradient(x, y, x, y + h);
+          cardGrad.addColorStop(0, '#18243a');
+          cardGrad.addColorStop(1, '#0d1524');
+          ctx.fillStyle = cardGrad;
+          ctx.fill();
+          ctx.strokeStyle = '#f59e0b';
+          ctx.lineWidth = 2.5;
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = '#111c30';
+          ctx.fill();
+          ctx.strokeStyle = match?.status === 'live' ? '#38bdf8' : 'rgba(148,163,184,0.28)';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
         }
 
-        return (
-             <div className="bg-white rounded-lg shadow min-w-[200px] border border-slate-200 overflow-visible relative">
-                {title && <div className={`${isLive ? 'bg-indigo-600' : 'bg-slate-200 text-slate-500'} text-white text-[10px] font-bold uppercase tracking-widest px-2 py-1 rounded-t-lg flex justify-between`}>
-                    <span>{title}</span>
-                    {isLive && <span className="animate-pulse">EN CURSO</span>}
-                    {isFinished && <span>FINALIZADO</span>}
-                </div>}
-                <div className="flex flex-col relative z-10 bg-white rounded-b-lg p-2 gap-1">
-                    <div className="flex justify-between items-center rounded px-2 py-1 text-slate-800 font-medium text-sm">
-                        <span>{teamA?.name || 'TBD'}</span>
-                        <span className={`font-bold ${match.winnerId === match.teamAId ? 'text-indigo-600' : ''}`}>{scoreA || 0}</span>
-                    </div>
-                    <div className="flex justify-between items-center rounded px-2 py-1 text-slate-800 font-medium text-sm">
-                        <span>{teamB?.name || 'TBD'}</span>
-                        <span className={`font-bold ${match.winnerId === match.teamBId ? 'text-indigo-600' : ''}`}>{scoreB || 0}</span>
-                    </div>
-                </div>
-             </div>
-        );
-    };
+        // Top band
+        ctx.save();
+        drawRoundedRect(ctx, x, y, w, isFinalCard ? 92 : 42, 18);
+        ctx.clip();
+        ctx.fillStyle = isFinalCard ? 'rgba(245,158,11,0.14)' : 'rgba(255,255,255,0.04)';
+        ctx.fillRect(x, y, w, isFinalCard ? 92 : 42);
+        ctx.restore();
+
+        if (isFinalCard) {
+          // Draw tournament logo inside Gran Final header!
+          const logoSize = 58;
+          const logoX = x + 22;
+          const logoY = y + 17;
+          if (tourneyImg) {
+            ctx.save();
+            drawRoundedRect(ctx, logoX, logoY, logoSize, logoSize, 12);
+            ctx.fillStyle = 'rgba(0,0,0,0.45)';
+            ctx.fill();
+            ctx.strokeStyle = 'rgba(245,158,11,0.55)';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+            ctx.clip();
+            ctx.drawImage(tourneyImg, logoX + 5, logoY + 5, logoSize - 10, logoSize - 10);
+            ctx.restore();
+          } else {
+            drawRoundedRect(ctx, logoX, logoY, logoSize, logoSize, 12);
+            ctx.fillStyle = 'rgba(245,158,11,0.2)';
+            ctx.fill();
+            ctx.fillStyle = '#fbbf24';
+            ctx.font = 'bold 22px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('🏆', logoX + logoSize / 2, logoY + logoSize / 2);
+          }
+
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'alphabetic';
+          ctx.fillStyle = '#fbbf24';
+          ctx.font = '800 15px sans-serif';
+          ctx.fillText(title, logoX + logoSize + 16, y + 40);
+          ctx.fillStyle = '#e2e8f0';
+          ctx.font = '600 14px sans-serif';
+          ctx.fillText(tournament.name.slice(0, 28), logoX + logoSize + 16, y + 62);
+        } else {
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = match?.status === 'live' ? '#38bdf8' : '#cbd5e1';
+          ctx.font = '800 14px sans-serif';
+          ctx.fillText(title, x + 18, y + 22);
+          if (match?.date) {
+            ctx.textAlign = 'right';
+            ctx.fillStyle = '#94a3b8';
+            ctx.font = '600 12px sans-serif';
+            ctx.fillText(new Date(match.date).toLocaleDateString('es-ES'), x + w - 18, y + 22);
+          }
+        }
+
+        const startRowsY = y + (isFinalCard ? 108 : 54);
+        const rowHeight = isFinalCard ? 66 : 56;
+
+        const drawTeamRow = (rowIdx: number, team: any, score: string, isWinner: boolean) => {
+          const ry = startRowsY + rowIdx * rowHeight;
+          if (rowIdx === 1) {
+            ctx.fillStyle = 'rgba(255,255,255,0.08)';
+            ctx.fillRect(x + 16, ry - 4, w - 32, 1);
+          }
+          if (isWinner) {
+            drawRoundedRect(ctx, x + 10, ry, w - 20, rowHeight - 8, 10);
+            ctx.fillStyle = isFinalCard ? 'rgba(245,158,11,0.16)' : 'rgba(56,189,248,0.14)';
+            ctx.fill();
+          }
+
+          // Team logo or initials
+          const img = team?.id ? teamImgs[team.id] : null;
+          const badgeS = 36;
+          const bx = x + 22;
+          const by = ry + (rowHeight - 8 - badgeS) / 2;
+          drawRoundedRect(ctx, bx, by, badgeS, badgeS, 8);
+          ctx.fillStyle = 'rgba(255,255,255,0.07)';
+          ctx.fill();
+          if (img) {
+            ctx.save();
+            ctx.clip();
+            ctx.drawImage(img, bx + 3, by + 3, badgeS - 6, badgeS - 6);
+            ctx.restore();
+          } else {
+            ctx.fillStyle = '#94a3b8';
+            ctx.font = 'bold 14px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText((team?.name || 'TBD').substring(0, 2).toUpperCase(), bx + badgeS / 2, by + badgeS / 2);
+          }
+
+          // Team name
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = isWinner ? '#ffffff' : team ? '#e2e8f0' : '#64748b';
+          ctx.font = `${isWinner ? '800' : '600'} ${isFinalCard ? '20px' : '17px'} sans-serif`;
+          ctx.fillText((team?.name || 'Por Definir').slice(0, 22), bx + badgeS + 14, ry + (rowHeight - 8) / 2);
+
+          // Score
+          ctx.textAlign = 'right';
+          ctx.fillStyle = isWinner ? (isFinalCard ? '#fbbf24' : '#38bdf8') : '#94a3b8';
+          ctx.font = `900 ${isFinalCard ? '24px' : '20px'} monospace`;
+          ctx.fillText(score, x + w - 24, ry + (rowHeight - 8) / 2);
+        };
+
+        drawTeamRow(0, teamA, scoreA, Boolean(match?.winnerId && match.winnerId === match.teamAId));
+        drawTeamRow(1, teamB, scoreB, Boolean(match?.winnerId && match.winnerId === match.teamBId));
+
+        if (isFinalCard && match?.winnerId) {
+          const champ = resolveTeam(match.winnerId, tournament.teams);
+          if (champ) {
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillStyle = '#fbbf24';
+            ctx.font = '800 15px sans-serif';
+            ctx.fillText(`CAMPEÓN OFICIAL: ${champ.name.toUpperCase()}`, x + w / 2, y + h - 22);
+          }
+        }
+      };
+
+      // Layout columns dynamically
+      const hasQF = quarterfinals.length > 0;
+      const sfX = hasQF ? 520 : 140;
+      const finalX = hasQF ? 1040 : 880;
+      const cardW = hasQF ? 400 : 500;
+      const finalW = hasQF ? 460 : 560;
+
+      if (hasQF) {
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '800 16px sans-serif';
+        ctx.fillText('CUARTOS DE FINAL', 80, 198);
+        quarterfinals.slice(0, 4).forEach((qf, idx) => {
+          drawMatchCardCanvas(80, 218 + idx * 172, 340, 154, qf, `CUARTO ${idx + 1}`, false);
+        });
+      }
+
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '800 16px sans-serif';
+      ctx.fillText('SEMIFINALES', sfX, 224);
+
+      const sf1Y = 260;
+      const sf2Y = 550;
+      const sfH = 176;
+      drawMatchCardCanvas(sfX, sf1Y, cardW, sfH, semifinals[0], 'SEMIFINAL 1', false);
+      drawMatchCardCanvas(sfX, sf2Y, cardW, sfH, semifinals[1], 'SEMIFINAL 2', false);
+
+      // Connector lines from SF1 & SF2 -> Gran Final
+      const midX = sfX + cardW + (finalX - (sfX + cardW)) / 2;
+      const sf1MidY = sf1Y + sfH / 2;
+      const sf2MidY = sf2Y + sfH / 2;
+      const finalMidY = (sf1MidY + sf2MidY) / 2;
+
+      ctx.strokeStyle = 'rgba(245, 158, 11, 0.5)';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(sfX + cardW, sf1MidY);
+      ctx.lineTo(midX, sf1MidY);
+      ctx.lineTo(midX, sf2MidY);
+      ctx.moveTo(sfX + cardW, sf2MidY);
+      ctx.lineTo(midX, sf2MidY);
+      ctx.moveTo(midX, finalMidY);
+      ctx.lineTo(finalX, finalMidY);
+      ctx.stroke();
+
+      // Gran Final card
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#fbbf24';
+      ctx.font = '800 16px sans-serif';
+      ctx.fillText('CAMPEONATO · GRAN FINAL', finalX, finalMidY - 165);
+      drawMatchCardCanvas(finalX, finalMidY - 142, finalW, 284, finals[0], 'GRAN FINAL OFICIAL', true);
+
+      if (thirdPlace[0]) {
+        drawMatchCardCanvas(finalX, finalMidY + 170, finalW, 170, thirdPlace[0], 'TERCER PUESTO', false);
+      }
+
+      // Footer
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#64748b';
+      ctx.font = '600 14px sans-serif';
+      ctx.fillText('JSport Braccini · Cuadro Oficial de Torneos', 72, height - 28);
+
+      const link = document.createElement('a');
+      const slug = tournament.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      link.download = `bracket-${slug || 'torneo'}.png`;
+      link.href = canvas.toDataURL('image/png');
+      link.click();
+    } catch (err) {
+      console.error('Error exporting bracket PNG:', err);
+    } finally {
+      setIsDownloading(false);
+    }
+  };
+
+  const renderMatchCard = (match: MatchFixture | undefined, label: string, isFinal = false) => {
+    const teamA = match ? resolveTeam(match.teamAId, tournament.teams) : undefined;
+    const teamB = match ? resolveTeam(match.teamBId, tournament.teams) : undefined;
+    const { scoreA, scoreB } = parseScores(match);
+    const isLive = match?.status === 'live';
+    const isFinished = match?.status === 'finished';
+    const winnerA = Boolean(match?.winnerId && match.winnerId === match.teamAId);
+    const winnerB = Boolean(match?.winnerId && match.winnerId === match.teamBId);
+    const championTeam = match?.winnerId ? resolveTeam(match.winnerId, tournament.teams) : null;
 
     return (
-        <div className="flex items-center gap-16 overflow-x-auto p-8 w-full font-sans pb-16 bg-slate-50/5 rounded-xl border border-white/10">
-            {/* Semifinals Column */}
-            <div className="flex flex-col gap-12 relative z-10 shrink-0">
-                <div className="relative">
-                    {renderMatchBox(semifinals[0], "SEMIFINAL 1")}
-                    {semifinals[0] && (
-                        <div className="absolute top-1/2 -right-8 w-8 h-px bg-slate-400/50"></div>
-                    )}
-                </div>
-                <div className="relative">
-                    {renderMatchBox(semifinals[1], "SEMIFINAL 2")}
-                    {semifinals[1] && (
-                        <div className="absolute top-1/2 -right-8 w-8 h-px bg-slate-400/50"></div>
-                    )}
-                </div>
-                {semifinals.length > 0 && (
-                    <div className="absolute top-1/4 bottom-1/4 -right-8 w-px bg-slate-400/50 my-auto"></div>
+      <div
+        className={`relative rounded-2xl transition-all overflow-hidden ${
+          isFinal
+            ? 'bg-gradient-to-b from-[#172236] to-[#0c1422] border-2 border-amber-400/70 shadow-[0_18px_45px_rgba(245,158,11,0.15)] w-full min-w-[270px] sm:min-w-[310px]'
+            : 'bg-[#101a2c] border border-slate-700/70 shadow-lg w-full min-w-[240px] sm:min-w-[270px]'
+        }`}
+      >
+        {/* Header del Partido */}
+        {isFinal ? (
+          <div className="bg-amber-500/10 border-b border-amber-400/30 px-4 py-3 flex items-center gap-3">
+            <div className="w-11 h-11 rounded-xl bg-black/40 border border-amber-400/40 flex items-center justify-center shrink-0 overflow-hidden p-1">
+              {tournament.logoUrl ? (
+                <img
+                  src={tournament.logoUrl}
+                  alt={tournament.name}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-contain"
+                />
+              ) : (
+                <Trophy className="w-6 h-6 text-amber-400" />
+              )}
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-black uppercase tracking-widest text-amber-400">
+                  {label}
+                </span>
+                {isLive && (
+                  <span className="text-[10px] font-bold text-red-400 uppercase tracking-wider">
+                    En Vivo
+                  </span>
                 )}
+              </div>
+              <div className="text-xs font-bold text-slate-200 truncate">{tournament.name}</div>
             </div>
+          </div>
+        ) : (
+          <div className="bg-white/[0.03] border-b border-white/10 px-3.5 py-2 flex items-center justify-between text-[11px]">
+            <span className="font-bold uppercase tracking-wider text-slate-300">{label}</span>
+            <span className="text-slate-400 font-medium tabular-nums">
+              {isLive ? (
+                <span className="text-sky-400 font-bold">En Curso</span>
+              ) : isFinished ? (
+                'Finalizado'
+              ) : match?.date ? (
+                new Date(match.date).toLocaleDateString('es-ES', { day: '2-digit', month: 'short' })
+              ) : (
+                'Pendiente'
+              )}
+            </span>
+          </div>
+        )}
 
-            {/* Finals Column */}
-            <div className="flex flex-col relative z-10 shrink-0">
-               <div className="relative">
-                    {semifinals.length > 0 && (
-                        <div className="absolute top-1/2 -left-8 w-8 h-px bg-slate-400/50 border-t border-dashed border-slate-400"></div>
-                    )}
-                    <div className="bg-[#fff9e6] rounded-xl shadow-lg border border-yellow-400 min-w-[220px] relative pt-4 pb-2 px-2 mt-4 text-slate-800">
-                        <div className="absolute -top-3 left-1/2 -translate-x-1/2 bg-yellow-300 text-yellow-900 text-xs font-black uppercase tracking-widest px-3 py-1 rounded shadow-sm">
-                            GRAN FINAL
-                        </div>
-                        <div className="flex flex-col gap-0 relative z-10">
-                            {finals[0] ? (
-                                <>
-                                    <div className="flex justify-between items-center px-3 py-2 font-bold text-sm border-b border-yellow-200">
-                                        <span>{resolveTeam(finals[0].teamAId, tournament.teams)?.name || 'TBD'}</span>
-                                        <span>{finals[0].resultString ? finals[0].resultString.split('-')[0] : '0'}</span>
-                                    </div>
-                                    <div className="flex justify-between items-center px-3 py-2 font-bold text-sm">
-                                        <span>{resolveTeam(finals[0].teamBId, tournament.teams)?.name || 'TBD'}</span>
-                                        <span>{finals[0].resultString ? finals[0].resultString.split('-')[1] : '0'}</span>
-                                    </div>
-                                </>
-                            ) : (
-                                <>
-                                    <div className="flex justify-between items-center px-3 py-2 font-bold text-sm border-b border-yellow-200">
-                                        <span>TBD</span>
-                                    </div>
-                                    <div className="flex justify-between items-center px-3 py-2 font-bold text-sm">
-                                        <span>TBD</span>
-                                    </div>
-                                </>
-                            )}
-                        </div>
-                    </div>
-               </div>
+        {/* Filas de Equipos */}
+        <div className="p-2.5 space-y-1.5">
+          {[
+            { team: teamA, score: scoreA, isWinner: winnerA },
+            { team: teamB, score: scoreB, isWinner: winnerB },
+          ].map((row, idx) => (
+            <div
+              key={idx}
+              className={`flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl transition ${
+                row.isWinner
+                  ? isFinal
+                    ? 'bg-amber-500/15 border border-amber-400/35'
+                    : 'bg-sky-500/15 border border-sky-400/30'
+                  : 'bg-black/25 border border-white/5'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-slate-800/90 border border-white/10 flex items-center justify-center shrink-0 overflow-hidden p-0.5">
+                  {row.team?.logoUrl ? (
+                    <img
+                      src={row.team.logoUrl}
+                      alt={row.team.name}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-contain"
+                    />
+                  ) : (
+                    <span className="text-xs font-black text-slate-400">
+                      {(row.team?.name || 'TB').substring(0, 2).toUpperCase()}
+                    </span>
+                  )}
+                </div>
+                <span
+                  className={`text-sm truncate ${
+                    row.isWinner
+                      ? 'font-black text-white'
+                      : row.team
+                      ? 'font-semibold text-slate-200'
+                      : 'font-medium text-slate-500 italic'
+                  }`}
+                >
+                  {row.team?.name || 'Por Definir'}
+                </span>
+              </div>
+              <span
+                className={`text-lg font-mono font-black tabular-nums shrink-0 ${
+                  row.isWinner ? (isFinal ? 'text-amber-400' : 'text-sky-400') : 'text-slate-400'
+                }`}
+              >
+                {row.score}
+              </span>
             </div>
+          ))}
         </div>
+
+        {/* Pie de Campeón en Gran Final */}
+        {isFinal && championTeam && (
+          <div className="bg-amber-500/15 border-t border-amber-400/30 px-4 py-2 text-center">
+            <span className="text-[11px] font-black uppercase tracking-widest text-amber-300">
+              Campeón: {championTeam.name}
+            </span>
+          </div>
+        )}
+      </div>
     );
+  };
+
+  return (
+    <div className="w-full rounded-2xl bg-[#091221] border border-slate-800 overflow-hidden shadow-2xl">
+      {/* Encabezado Elegante & Botón de Descarga */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 px-5 py-4 bg-[#0d182b] border-b border-slate-800">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div className="w-12 h-12 rounded-xl bg-slate-900 border border-amber-400/35 flex items-center justify-center shrink-0 overflow-hidden p-1.5">
+            {tournament.logoUrl ? (
+              <img
+                src={tournament.logoUrl}
+                alt={tournament.name}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-contain"
+              />
+            ) : (
+              <Shield className="w-6 h-6 text-amber-400" />
+            )}
+          </div>
+          <div className="min-w-0">
+            <h3 className="text-base sm:text-lg font-black text-white tracking-tight truncate">
+              Llaves Eliminatorias · {tournament.name}
+            </h3>
+            <div className="flex items-center gap-2 text-xs text-slate-400 mt-0.5">
+              <Calendar className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <span className="tabular-nums">
+                {new Date(tournament.startDate).toLocaleDateString('es-ES')} –{' '}
+                {new Date(tournament.endDate).toLocaleDateString('es-ES')}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <button
+          onClick={handleDownloadBracket}
+          disabled={isDownloading}
+          className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl bg-amber-500 hover:bg-amber-400 active:scale-[0.98] text-slate-950 font-black text-xs uppercase tracking-wider shadow-md transition whitespace-nowrap shrink-0 disabled:opacity-60"
+        >
+          <Download className="w-4 h-4" />
+          <span>{isDownloading ? 'Generando PNG...' : 'Descargar Llaves (PNG)'}</span>
+        </button>
+      </div>
+
+      {/* Árbol del Bracket */}
+      <div className="overflow-x-auto p-5 sm:p-8">
+        <div className="flex items-center gap-8 sm:gap-12 min-w-max mx-auto justify-start lg:justify-center">
+          {/* Cuartos de Final (si existen) */}
+          {quarterfinals.length > 0 && (
+            <div className="flex flex-col gap-5 shrink-0">
+              <div className="text-xs font-bold uppercase tracking-widest text-slate-400 px-1">
+                Cuartos de Final
+              </div>
+              {quarterfinals.map((qf, idx) => (
+                <div key={qf.id || idx}>{renderMatchCard(qf, `Cuarto ${idx + 1}`)}</div>
+              ))}
+            </div>
+          )}
+
+          {/* Semifinales */}
+          <div className="flex flex-col gap-10 relative shrink-0">
+            <div className="text-xs font-bold uppercase tracking-widest text-slate-400 px-1 -mb-6">
+              Semifinales
+            </div>
+            <div className="relative flex items-center">
+              {renderMatchCard(semifinals[0], 'Semifinal 1')}
+              <div className="hidden sm:block w-8 h-px bg-amber-400/40"></div>
+            </div>
+            <div className="relative flex items-center">
+              {renderMatchCard(semifinals[1], 'Semifinal 2')}
+              <div className="hidden sm:block w-8 h-px bg-amber-400/40"></div>
+            </div>
+            {/* Barra conectora vertical entre Semis */}
+            <div className="hidden sm:block absolute right-0 top-[26%] bottom-[21%] w-px bg-amber-400/40"></div>
+          </div>
+
+          {/* Conector hacia la Gran Final */}
+          <div className="hidden sm:flex items-center -ml-12">
+            <div className="w-8 h-px bg-amber-400/50"></div>
+          </div>
+
+          {/* Gran Final & 3er Puesto */}
+          <div className="flex flex-col gap-6 shrink-0 items-center">
+            <div className="text-xs font-black uppercase tracking-widest text-amber-400 px-1 -mb-3">
+              Campeonato · Gran Final
+            </div>
+            {renderMatchCard(finals[0], 'Gran Final', true)}
+            {thirdPlace[0] && (
+              <div className="w-full pt-2">
+                {renderMatchCard(thirdPlace[0], 'Tercer Puesto', false)}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 };

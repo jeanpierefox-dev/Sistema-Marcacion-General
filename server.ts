@@ -53,6 +53,64 @@ async function startServer() {
   });
 
   // API routes FIRST
+  app.use(express.json({ limit: "1mb" }));
+
+  // CORS for cross-page / external sync consumers
+  app.use("/api/sync", (_req, res, next) => {
+    res.header("Access-Control-Allow-Origin", "*");
+    res.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.header("Access-Control-Allow-Headers", "Content-Type");
+    if (_req.method === "OPTIONS") {
+      return res.sendStatus(204);
+    }
+    next();
+  });
+
+  const syncRooms: { score: Record<string, any>; roulette: Record<string, any> } = {
+    score: {},
+    roulette: {},
+  };
+
+  app.get("/api/sync/score/:code", (req, res) => {
+    const code = String(req.params.code || "").replace(/[^a-zA-Z0-9_-]/g, "").toUpperCase();
+    if (!code || !syncRooms.score[code]) {
+      return res.status(404).json({ error: "Sync code not found" });
+    }
+    res.json(syncRooms.score[code]);
+  });
+
+  app.post("/api/sync/score/:code", (req, res) => {
+    const code = String(req.params.code || "").replace(/[^a-zA-Z0-9_-]/g, "").toUpperCase();
+    if (!code) return res.status(400).json({ error: "Invalid code" });
+    syncRooms.score[code] = req.body;
+    wss.clients.forEach((client) => {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(JSON.stringify({ type: 'SYNC_SCORE', code, data: req.body }));
+      }
+    });
+    res.json({ ok: true, code });
+  });
+
+  app.get("/api/sync/roulette/:code", (req, res) => {
+    const code = String(req.params.code || "").replace(/[^a-zA-Z0-9_-]/g, "").toUpperCase();
+    if (!code || !syncRooms.roulette[code]) {
+      return res.status(404).json({ error: "Roulette code not found" });
+    }
+    res.json(syncRooms.roulette[code]);
+  });
+
+  app.post("/api/sync/roulette/:code", (req, res) => {
+    const code = String(req.params.code || "").replace(/[^a-zA-Z0-9_-]/g, "").toUpperCase();
+    if (!code) return res.status(400).json({ error: "Invalid code" });
+    syncRooms.roulette[code] = req.body;
+    wss.clients.forEach((client) => {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(JSON.stringify({ type: 'SYNC_ROULETTE', code, data: req.body }));
+      }
+    });
+    res.json({ ok: true, code });
+  });
+
   app.get("/api/health", (_req, res) => {
     res.json({ status: "ok" });
   });

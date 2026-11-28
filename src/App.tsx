@@ -16,12 +16,18 @@ import { TournamentBracket } from './components/TournamentBracket';
 import { ProfileEditor } from './components/ProfileEditor';
 import { StreamGuideModal } from './components/StreamGuideModal';
 import { ImageSelectorModal } from './components/ImageSelectorModal';
+import { QRCodeSVG } from 'qrcode.react';
 import { 
   Tournament, Team, LiveMatchState, 
-  Player, PlayerRole, MatchSet, RequestItem, User, MatchConfig
+  Player, PlayerRole, MatchSet, RequestItem, User, MatchConfig,
+  RouletteState, SyncedScoreboardPayload
 } from './types';
 import { generateSmartFixture, generateBasicFixture } from './services/geminiService';
-import { initCloud, syncData, pushData, loadConfig, checkForSyncLink, resetCloudData } from './services/cloud';
+import { 
+  initCloud, syncData, pushData, loadConfig, checkForSyncLink, resetCloudData,
+  sanitizeSyncCode, generateShortSyncCode, publishScoreSync, subscribeScoreSync,
+  publishRouletteSync, subscribeRouletteSync
+} from './services/cloud';
 
 // --- HELPERS ---
 const createEmptyPlayer = (id: string, number: number, role?: PlayerRole): Player => {
@@ -59,7 +65,7 @@ export const App: React.FC = () => {
   // --- STATE ---
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   
-  // Check for 'view' or 'var' params in URL on mount
+  // Check for 'view', 'var', 'syncScore', or 'ruleta' params in URL on mount
   useEffect(() => {
       const params = new URLSearchParams(window.location.search);
       const viewMatchId = params.get('view');
@@ -71,6 +77,16 @@ export const App: React.FC = () => {
       const varParam = params.get('var') || params.get('var_code') || params.get('transmitter');
       if (varParam) {
           setIsTransmitterMode(true);
+      }
+      const syncScoreParam = params.get('syncScore') || params.get('scoreCode');
+      if (syncScoreParam) {
+          const clean = sanitizeSyncCode(syncScoreParam);
+          if (clean) setSyncedScoreViewCode(clean);
+      }
+      const ruletaParam = params.get('ruleta') || params.get('roulette');
+      if (ruletaParam) {
+          const clean = sanitizeSyncCode(ruletaParam);
+          if (clean) setRouletteCodeInput(clean);
       }
   }, []);
 
@@ -147,6 +163,18 @@ export const App: React.FC = () => {
   const [showSubModal, setShowSubModal] = useState<{teamId: string} | null>(null);
   const [showRotationModal, setShowRotationModal] = useState<{teamId: string} | null>(null);
   const [showRefereeRotationModal, setShowRefereeRotationModal] = useState(false);
+  const [refereeRotationTab, setRefereeRotationTab] = useState<'both' | 'teamA' | 'teamB'>('both');
+  const [refereePreviewMatch, setRefereePreviewMatch] = useState<{ teamA: Team; teamB: Team; rotationA: Player[]; rotationB: Player[]; servingTeamId?: string } | null>(null);
+  const [mobileMatchTab, setMobileMatchTab] = useState<'scoring' | 'tv' | 'courts'>('scoring');
+  const [showScoreSyncModal, setShowScoreSyncModal] = useState(false);
+  const [syncedScoreViewCode, setSyncedScoreViewCode] = useState<string | null>(null);
+  const [syncedScorePayload, setSyncedScorePayload] = useState<SyncedScoreboardPayload | null>(null);
+  const [copiedSyncToast, setCopiedSyncToast] = useState<string | null>(null);
+  const [showRouletteModal, setShowRouletteModal] = useState(false);
+  const [rouletteCodeInput, setRouletteCodeInput] = useState('');
+  const [rouletteTitleInput, setRouletteTitleInput] = useState('SORTEO EN VIVO');
+  const [rouletteItemsText, setRouletteItemsText] = useState('Premio Sorpresa\nBalón Oficial\nCamiseta Torneo\nPase Libre\nBebida Deportiva\nOtro Giro');
+  const [rouletteSyncStatus, setRouletteSyncStatus] = useState<'idle' | 'listening' | 'synced'>('idle');
   const [showCloudConfig, setShowCloudConfig] = useState(false);
   const [isCloudConnected, setIsCloudConnected] = useState(false);
 
@@ -239,9 +267,143 @@ export const App: React.FC = () => {
           }));
           setTournaments(loaded);
       });
-      const unsubLive = syncData<LiveMatchState | null>('liveMatch', (val) => setLiveMatch(val));
+      const unsubLive = syncData<LiveMatchState | null>('liveMatch', (val) => {
+          if (!val) {
+              setLiveMatch(null);
+              return;
+          }
+          setLiveMatch({
+              ...val,
+              rotationA: normalizeArray<Player>(val.rotationA),
+              rotationB: normalizeArray<Player>(val.rotationB),
+              benchA: normalizeArray<Player>(val.benchA),
+              benchB: normalizeArray<Player>(val.benchB),
+              sets: normalizeArray<MatchSet>(val.sets),
+          });
+      });
       return () => { unsubUsers(); unsubTeams(); unsubTourneys(); unsubLive(); };
   }, [isCloudConnected]);
+
+  // --- STANDALONE SYNCED SCOREBOARD SUBSCRIBER ---
+  useEffect(() => {
+      if (!syncedScoreViewCode) {
+          setSyncedScorePayload(null);
+          return;
+      }
+      const unsub = subscribeScoreSync<SyncedScoreboardPayload>(syncedScoreViewCode, (data) => {
+          if (data) setSyncedScorePayload(data);
+      });
+      return () => unsub();
+  }, [syncedScoreViewCode]);
+
+  // --- AUTO-PUBLISH SCOREBOARD DATA TO SYNC CODE (ONLY SCORING DATA) ---
+  useEffect(() => {
+      const code = liveMatch?.tvSettings?.scoreSyncCode;
+      const isActive = liveMatch?.tvSettings?.scoreSyncActive;
+      if (!liveMatch || !activeTournament || !isActive || !code) return;
+
+      const fixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
+      const tA = activeTournament.teams?.find(t => t.id === fixture?.teamAId);
+      const tB = activeTournament.teams?.find(t => t.id === fixture?.teamBId);
+      if (!tA || !tB) return;
+
+      let setsWonA = 0;
+      let setsWonB = 0;
+      (liveMatch.sets || []).forEach((s, idx) => {
+          if (idx + 1 < liveMatch.currentSet || liveMatch.status === 'finished') {
+              if (s.scoreA > s.scoreB) setsWonA++;
+              else if (s.scoreB > s.scoreA) setsWonB++;
+          }
+      });
+
+      const payload: SyncedScoreboardPayload = {
+          code,
+          matchId: liveMatch.matchId,
+          tournamentName: activeTournament.name,
+          tournamentLogo: activeTournament.logoUrl,
+          currentSet: liveMatch.currentSet,
+          status: liveMatch.status,
+          scoreA: liveMatch.scoreA,
+          scoreB: liveMatch.scoreB,
+          setsWonA,
+          setsWonB,
+          sets: (liveMatch.sets || []).map(s => ({ scoreA: s.scoreA, scoreB: s.scoreB })),
+          servingTeamId: liveMatch.servingTeamId,
+          timeoutsA: liveMatch.timeoutsA,
+          timeoutsB: liveMatch.timeoutsB,
+          substitutionsA: liveMatch.substitutionsA,
+          substitutionsB: liveMatch.substitutionsB,
+          teamA: { id: tA.id, name: tA.name, logoUrl: tA.logoUrl, color: tA.color },
+          teamB: { id: tB.id, name: tB.name, logoUrl: tB.logoUrl, color: tB.color },
+          updatedAt: Date.now(),
+      };
+      publishScoreSync(code, payload).catch(() => {});
+  }, [
+      liveMatch?.matchId,
+      liveMatch?.currentSet,
+      liveMatch?.status,
+      liveMatch?.scoreA,
+      liveMatch?.scoreB,
+      liveMatch?.servingTeamId,
+      liveMatch?.timeoutsA,
+      liveMatch?.timeoutsB,
+      liveMatch?.substitutionsA,
+      liveMatch?.substitutionsB,
+      liveMatch?.sets,
+      liveMatch?.tvSettings?.scoreSyncActive,
+      liveMatch?.tvSettings?.scoreSyncCode,
+      activeTournament?.id,
+  ]);
+
+  // --- EXTERNAL ROULETTE SYNC SUBSCRIBER ---
+  const activeRouletteSyncCode = liveMatch?.tvSettings?.roulette?.syncCode || '';
+  useEffect(() => {
+      if (!activeRouletteSyncCode) {
+          setRouletteSyncStatus('idle');
+          return;
+      }
+      setRouletteSyncStatus('listening');
+      const unsub = subscribeRouletteSync<any>(activeRouletteSyncCode, (remote) => {
+          if (!remote) return;
+          setRouletteSyncStatus('synced');
+          const parsedItems: string[] = Array.isArray(remote.items)
+              ? remote.items.map((x: any) => (typeof x === 'string' ? x : x?.label || x?.name || String(x))).filter(Boolean)
+              : Array.isArray(remote.options)
+                  ? remote.options.map((x: any) => (typeof x === 'string' ? x : x?.label || x?.name || String(x))).filter(Boolean)
+                  : [];
+
+          setLiveMatch(prev => {
+              if (!prev) return prev;
+              const cur = prev.tvSettings?.roulette;
+              if (cur && remote.updatedAt && cur.updatedAt === remote.updatedAt && cur.spinTrigger === remote.spinTrigger && cur.winner === remote.winner) {
+                  return prev;
+              }
+              const mergedItems = parsedItems.length > 0 ? parsedItems : (cur?.items || ['Opción 1', 'Opción 2']);
+              const nextRoulette: RouletteState = {
+                  syncCode: activeRouletteSyncCode,
+                  isVisibleOnTV: typeof remote.isVisibleOnTV === 'boolean' ? remote.isVisibleOnTV : (cur?.isVisibleOnTV ?? true),
+                  title: remote.title || cur?.title || 'RULETA SINCRONIZADA',
+                  items: mergedItems,
+                  isSpinning: Boolean(remote.isSpinning),
+                  targetIndex: typeof remote.targetIndex === 'number' ? remote.targetIndex : cur?.targetIndex,
+                  rotationDeg: typeof remote.rotationDeg === 'number' ? remote.rotationDeg : (cur?.rotationDeg || 0),
+                  winner: remote.winner ?? cur?.winner ?? null,
+                  spinTrigger: remote.spinTrigger ?? cur?.spinTrigger ?? Date.now(),
+                  updatedAt: remote.updatedAt || Date.now(),
+              };
+              const updated = {
+                  ...prev,
+                  tvSettings: {
+                      ...(prev.tvSettings || { style: 'horizontal' }),
+                      roulette: nextRoulette,
+                  },
+              };
+              pushData('liveMatch', updated).catch(() => {});
+              return updated;
+          });
+      });
+      return () => unsub();
+  }, [activeRouletteSyncCode]);
 
   // --- VIEWER AUTO-SYNC LOGIC ---
   useEffect(() => {
@@ -1266,6 +1428,156 @@ export const App: React.FC = () => {
       );
   }
 
+  // --- STANDALONE SYNCHRONIZED SCOREBOARD VIEW (ONLY SCORING DATA) ---
+  if (syncedScoreViewCode) {
+      const s = syncedScorePayload;
+      const isServingA = s && s.servingTeamId === s.teamA.id;
+      const isServingB = s && s.servingTeamId === s.teamB.id;
+      return (
+          <div className="min-h-screen bg-[#060913] text-white flex flex-col justify-between p-4 sm:p-8 relative overflow-hidden">
+              <div className="absolute inset-0 pointer-events-none">
+                  <div className="absolute -top-24 -left-24 w-72 h-72 bg-cyan-500/10 rounded-full blur-3xl"></div>
+                  <div className="absolute -bottom-24 -right-24 w-72 h-72 bg-rose-500/10 rounded-full blur-3xl"></div>
+              </div>
+
+              {/* Header */}
+              <div className="relative z-10 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4">
+                  <div className="flex items-center gap-3">
+                      {s?.tournamentLogo && (
+                          <img src={s.tournamentLogo} alt="Torneo" className="w-10 h-10 object-contain rounded-lg bg-black/40 p-1 border border-white/10" />
+                      )}
+                      <div>
+                          <div className="flex items-center gap-2">
+                              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+                              <span className="text-[11px] font-mono font-bold uppercase tracking-widest text-emerald-400">
+                                  Sincronizado • {syncedScoreViewCode}
+                              </span>
+                          </div>
+                          <h1 className="text-lg sm:text-2xl font-black uppercase italic tracking-tight text-white">
+                              {s?.tournamentName || 'Marcador Oficial en Vivo'}
+                          </h1>
+                      </div>
+                  </div>
+                  <button
+                      onClick={() => {
+                          setSyncedScoreViewCode(null);
+                          if (window.location.search.includes('syncScore') || window.location.search.includes('scoreCode')) {
+                              window.history.replaceState({}, '', window.location.pathname);
+                          }
+                      }}
+                      className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-xs font-bold uppercase tracking-wider min-h-[42px]"
+                  >
+                      ✕ Salir
+                  </button>
+              </div>
+
+              {/* Main Scoreboard */}
+              <div className="relative z-10 my-auto py-6 w-full max-w-5xl mx-auto">
+                  {!s ? (
+                      <div className="bg-slate-900/70 border border-cyan-500/30 rounded-3xl p-8 sm:p-12 text-center space-y-4 shadow-2xl">
+                          <div className="w-14 h-14 mx-auto rounded-full bg-cyan-500/15 border border-cyan-400/40 flex items-center justify-center text-2xl animate-pulse">
+                              🔗
+                          </div>
+                          <h2 className="text-xl sm:text-2xl font-black uppercase italic tracking-tight">
+                              Esperando señal del marcador <span className="text-cyan-400 font-mono">{syncedScoreViewCode}</span>
+                          </h2>
+                          <p className="text-xs sm:text-sm text-slate-400 max-w-md mx-auto">
+                              Asegúrate de que la mesa de marcación tenga activado el código <span className="text-white font-mono font-bold">{syncedScoreViewCode}</span>. Los puntos se mostrarán automáticamente aquí en tiempo real.
+                          </p>
+                      </div>
+                  ) : (
+                      <div className="bg-gradient-to-b from-slate-900/95 to-[#080d1a] border border-white/15 rounded-3xl p-4 sm:p-8 shadow-[0_25px_70px_rgba(0,0,0,0.75)] space-y-6">
+                          {/* Set & Status Pill */}
+                          <div className="flex items-center justify-between flex-wrap gap-2">
+                              <span className="px-3 py-1 rounded-lg bg-white/10 text-cyan-300 text-xs font-black uppercase tracking-widest">
+                                  Set {s.currentSet}
+                              </span>
+                              <span className={`px-3 py-1 rounded-lg text-xs font-black uppercase tracking-widest ${
+                                  s.status === 'playing' ? 'bg-red-600 text-white animate-pulse' : 'bg-slate-800 text-slate-300'
+                              }`}>
+                                  {s.status === 'warmup' ? 'Calentamiento' : s.status === 'finished_set' ? 'Set Finalizado' : s.status === 'finished' ? 'Partido Finalizado' : 'En Vivo'}
+                              </span>
+                          </div>
+
+                          {/* Score Grid */}
+                          <div className="grid grid-cols-1 md:grid-cols-11 gap-4 items-center">
+                              {/* Team A */}
+                              <div className="md:col-span-4 bg-black/40 border border-cyan-500/30 rounded-2xl p-4 sm:p-5 flex items-center justify-between gap-3">
+                                  <div className="flex items-center gap-3 min-w-0">
+                                      {s.teamA.logoUrl && (
+                                          <img src={s.teamA.logoUrl} alt={s.teamA.name} className="w-12 h-12 sm:w-16 sm:h-16 object-contain shrink-0" />
+                                      )}
+                                      <div className="min-w-0">
+                                          <div className="flex items-center gap-1.5">
+                                              <span className="text-base sm:text-xl font-black uppercase italic truncate text-white">{s.teamA.name}</span>
+                                              {isServingA && <span title="Saque">🏐</span>}
+                                          </div>
+                                          <div className="text-[11px] font-bold text-slate-400 mt-1">
+                                              Sets: <span className="text-cyan-300 font-black">{s.setsWonA}</span> • T.O: {s.timeoutsA}/2 • Camb: {s.substitutionsA}/6
+                                          </div>
+                                      </div>
+                                  </div>
+                                  <div className="text-5xl sm:text-7xl font-black tabular-nums font-mono text-cyan-400 leading-none">
+                                      {s.scoreA}
+                                  </div>
+                              </div>
+
+                              {/* Center Sets Score */}
+                              <div className="md:col-span-3 flex flex-col items-center justify-center py-2">
+                                  <span className="text-[10px] font-bold uppercase tracking-widest text-slate-500 mb-1">Sets Ganados</span>
+                                  <div className="flex items-center gap-4 bg-black/60 border border-white/10 px-6 py-3 rounded-2xl">
+                                      <span className="text-3xl sm:text-4xl font-black font-mono text-cyan-300 tabular-nums">{s.setsWonA}</span>
+                                      <span className="text-slate-500 font-black text-xl">-</span>
+                                      <span className="text-3xl sm:text-4xl font-black font-mono text-rose-400 tabular-nums">{s.setsWonB}</span>
+                                  </div>
+                              </div>
+
+                              {/* Team B */}
+                              <div className="md:col-span-4 bg-black/40 border border-rose-500/30 rounded-2xl p-4 sm:p-5 flex items-center justify-between gap-3">
+                                  <div className="text-5xl sm:text-7xl font-black tabular-nums font-mono text-rose-400 leading-none">
+                                      {s.scoreB}
+                                  </div>
+                                  <div className="flex items-center gap-3 min-w-0 text-right">
+                                      <div className="min-w-0">
+                                          <div className="flex items-center justify-end gap-1.5">
+                                              {isServingB && <span title="Saque">🏐</span>}
+                                              <span className="text-base sm:text-xl font-black uppercase italic truncate text-white">{s.teamB.name}</span>
+                                          </div>
+                                          <div className="text-[11px] font-bold text-slate-400 mt-1">
+                                              Sets: <span className="text-rose-300 font-black">{s.setsWonB}</span> • T.O: {s.timeoutsB}/2 • Camb: {s.substitutionsB}/6
+                                          </div>
+                                      </div>
+                                      {s.teamB.logoUrl && (
+                                          <img src={s.teamB.logoUrl} alt={s.teamB.name} className="w-12 h-12 sm:w-16 sm:h-16 object-contain shrink-0" />
+                                      )}
+                                  </div>
+                              </div>
+                          </div>
+
+                          {/* Set Breakdown */}
+                          {s.sets && s.sets.length > 0 && (
+                              <div className="flex flex-wrap items-center justify-center gap-2 pt-3 border-t border-white/10">
+                                  {s.sets.map((st, idx) => (
+                                      <div key={idx} className={`px-3 py-1.5 rounded-xl border text-xs font-mono font-bold ${
+                                          idx + 1 === s.currentSet ? 'bg-cyan-500/15 border-cyan-400/50 text-white' : 'bg-black/40 border-white/10 text-slate-300'
+                                      }`}>
+                                          <span className="text-slate-400 mr-1.5">S{idx + 1}:</span>
+                                          <span>{st.scoreA} - {st.scoreB}</span>
+                                      </div>
+                                  ))}
+                              </div>
+                          )}
+                      </div>
+                  )}
+              </div>
+
+              <div className="relative z-10 text-center text-[11px] text-slate-500 font-mono">
+                  Solo lectura • Datos de marcación en tiempo real
+              </div>
+          </div>
+      );
+  }
+
   if (!currentUser) {
       return (
           <Login 
@@ -1282,6 +1594,10 @@ export const App: React.FC = () => {
             isCloudConnected={isCloudConnected}
             onOpenCloudConfig={() => setShowCloudConfig(true)}
             onEnterTransmitter={() => setIsTransmitterMode(true)}
+            onOpenScoreSync={(code) => {
+                const clean = sanitizeSyncCode(code);
+                if (clean) setSyncedScoreViewCode(clean);
+            }}
           />
       );
   }
@@ -1472,14 +1788,14 @@ export const App: React.FC = () => {
                        </div>
                    </div>
                    
-                   <div className="flex gap-2">
-                       <button onClick={() => setCurrentView('fixture')} className="bg-white/10 hover:bg-white/20 text-white px-4 py-2 rounded text-xs font-bold uppercase tracking-widest transition">Fixture</button>
-                       <button onClick={() => setCurrentView('standings')} className="bg-white/10 hover:bg-white/20 text-white px-4 py-2 rounded text-xs font-bold uppercase tracking-widest transition">Tabla</button>
-                       <button onClick={() => setCurrentView('stats')} className="bg-white/10 hover:bg-white/20 text-white px-4 py-2 rounded text-xs font-bold uppercase tracking-widest transition">Estadísticas</button>
+                   <div className="flex flex-wrap gap-2 w-full md:w-auto">
+                       <button onClick={() => setCurrentView('fixture')} className="bg-white/10 hover:bg-white/20 text-white px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[40px]">Fixture</button>
+                       <button onClick={() => setCurrentView('standings')} className="bg-white/10 hover:bg-white/20 text-white px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[40px]">Tabla</button>
+                       <button onClick={() => setCurrentView('stats')} className="bg-white/10 hover:bg-white/20 text-white px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[40px]">Estadísticas</button>
                        {isAdmin && (
                            <>
-                               <button onClick={handleOpenEditTournament} className="bg-blue-900/30 hover:bg-blue-900/50 text-blue-400 border border-blue-500/30 px-4 py-2 rounded text-xs font-bold uppercase tracking-widest transition">Editar</button>
-                               <button onClick={() => handleDeleteTournament()} className="bg-red-900/30 hover:bg-red-900/50 text-red-400 border border-red-500/30 px-4 py-2 rounded text-xs font-bold uppercase tracking-widest transition">Eliminar</button>
+                               <button onClick={handleOpenEditTournament} className="bg-blue-900/30 hover:bg-blue-900/50 text-blue-400 border border-blue-500/30 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[40px]">Editar</button>
+                               <button onClick={() => handleDeleteTournament()} className="bg-red-900/30 hover:bg-red-900/50 text-red-400 border border-red-500/30 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[40px]">Eliminar</button>
                            </>
                        )}
                    </div>
@@ -1551,17 +1867,27 @@ export const App: React.FC = () => {
                                    )}
                                    
                                    {/* Referee Specific Button */}
-                                   {currentUser?.role === 'REFEREE' && (isLive || isFinished) && (
+                                   {currentUser?.role === 'REFEREE' && !isPlaceholder && (
                                        <button 
                                             onClick={() => {
-                                                if (!liveMatch || liveMatch.matchId !== fix.id) {
-                                                    handleInitiateMatch(fix.id, 'control');
-                                                } else {
+                                                setRefereeRotationTab('both');
+                                                if (liveMatch && liveMatch.matchId === fix.id) {
+                                                    setRefereePreviewMatch(null);
                                                     setCurrentView('match'); 
                                                     setTvMode(false);
+                                                    setShowRefereeRotationModal(true);
+                                                } else {
+                                                    setRefereePreviewMatch({
+                                                        teamA: teamA as Team,
+                                                        teamB: teamB as Team,
+                                                        rotationA: ('players' in teamA && Array.isArray(teamA.players) ? teamA.players : []).slice(0, 6),
+                                                        rotationB: ('players' in teamB && Array.isArray(teamB.players) ? teamB.players : []).slice(0, 6),
+                                                        servingTeamId: teamA.id,
+                                                    });
+                                                    setShowRefereeRotationModal(true);
                                                 }
                                             }}
-                                            className="bg-yellow-600 hover:bg-yellow-500 text-black px-4 py-2 rounded text-xs font-black uppercase tracking-widest shadow-lg transition flex items-center gap-2"
+                                            className="bg-yellow-500 hover:bg-yellow-400 text-black px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-widest shadow-lg transition flex items-center gap-2 min-h-[42px]"
                                        >
                                            <span>⚖️</span> Ver Rotación
                                        </button>
@@ -1581,28 +1907,46 @@ export const App: React.FC = () => {
           </div>
       )}
 
+      {/* MATCH VIEW - FALLBACK WHEN NOT STARTED YET */}
+      {currentView === 'match' && (!liveMatch || !activeTournament) && (
+          <div className="min-h-[60vh] flex flex-col items-center justify-center p-6 text-center space-y-4">
+              <div className="w-16 h-16 rounded-2xl bg-slate-800/80 border border-white/10 flex items-center justify-center text-3xl">🏐</div>
+              <h2 className="text-xl sm:text-2xl font-black uppercase italic text-white">Esperando inicio del partido en vivo</h2>
+              <p className="text-xs sm:text-sm text-slate-400 max-w-md">
+                  El administrador o mesa principal aún no ha iniciado este partido en tiempo real. Puedes volver al panel para revisar rotaciones previas.
+              </p>
+              <button
+                  onClick={() => setCurrentView(activeTournament ? 'dashboard' : 'lobby')}
+                  className="px-5 py-3 rounded-xl bg-vnl-accent text-black font-black text-xs uppercase tracking-widest min-h-[44px]"
+              >
+                  ← Volver al Panel
+              </button>
+          </div>
+      )}
+
       {/* MATCH VIEW - CONTROL PANEL */}
       {currentView === 'match' && liveMatch && activeTournament && (
           <div className="relative min-h-[85vh]">
-                <div className="space-y-4 pb-20">
+                <div className="space-y-3 sm:space-y-4 pb-20">
                      {/* Control Bar */}
-                     <div className="flex justify-between items-center bg-slate-900/90 p-4 border-b border-white/10 rounded-t-xl backdrop-blur-md sticky top-16 z-30 shadow-lg">
-                         <div className="flex items-center gap-4">
-                             <button onClick={() => setCurrentView('dashboard')} className="text-slate-400 hover:text-white font-bold text-xs uppercase tracking-widest">← Panel</button>
-                             <div className="h-6 w-px bg-white/10"></div>
-                             <span className="text-white font-bold uppercase tracking-tight text-lg">{activeTournament.name}</span>
-                             <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-widest ${liveMatch.status === 'playing' ? 'bg-red-600 text-white animate-pulse' : 'bg-slate-700 text-slate-300'}`}>
-                                 {liveMatch.status === 'warmup' ? 'Calentamiento' : liveMatch.status === 'finished_set' ? 'Set Finalizado' : liveMatch.status === 'finished' ? 'Partido Finalizado' : 'En Vivo'}
+                     <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-2.5 bg-slate-900/95 p-2.5 sm:p-4 border-b border-white/10 rounded-xl backdrop-blur-md sticky top-14 md:top-16 z-30 shadow-lg">
+                         <div className="flex items-center justify-between sm:justify-start gap-2.5 min-w-0">
+                             <div className="flex items-center gap-2 min-w-0">
+                                 <button onClick={() => setCurrentView('dashboard')} className="text-slate-300 hover:text-white bg-white/5 px-2.5 py-1.5 rounded-lg font-bold text-xs uppercase tracking-wider shrink-0 min-h-[38px]">← Panel</button>
+                                 <span className="text-white font-bold uppercase tracking-tight text-sm sm:text-lg truncate">{activeTournament.name}</span>
+                             </div>
+                             <span className={`px-2 py-1 rounded text-[10px] font-bold uppercase tracking-widest shrink-0 ${liveMatch.status === 'playing' ? 'bg-red-600 text-white animate-pulse' : 'bg-slate-700 text-slate-300'}`}>
+                                 {liveMatch.status === 'warmup' ? 'Calent.' : liveMatch.status === 'finished_set' ? 'Set Fin' : liveMatch.status === 'finished' ? 'Finalizado' : 'En Vivo'}
                              </span>
                          </div>
-                         <div className="flex gap-2 flex-wrap justify-end items-center">
-                             <button onClick={toggleFullScreen} className="bg-white/5 hover:bg-white/10 text-slate-300 px-3 py-1.5 rounded text-xs font-bold uppercase tracking-widest border border-white/10 focus:ring-2 focus:ring-vnl-accent/50 outline-none hidden md:block">Pantalla Completa</button>
-                             <button onClick={() => setSwapSides(!swapSides)} className="bg-white/5 hover:bg-white/10 text-slate-300 px-3 py-1.5 rounded text-xs font-bold uppercase tracking-widest border border-white/10 focus:ring-2 focus:ring-vnl-accent/50 outline-none">Cambiar Lado</button>
+                         <div className="flex gap-1.5 sm:gap-2 overflow-x-auto pb-0.5 sm:pb-0 sm:flex-wrap sm:justify-end items-center no-scrollbar">
+                             <button onClick={toggleFullScreen} className="bg-white/5 hover:bg-white/10 text-slate-300 px-3 py-1.5 rounded-lg text-xs font-bold uppercase tracking-wider border border-white/10 focus:ring-2 focus:ring-vnl-accent/50 outline-none hidden md:block shrink-0">Pantalla Completa</button>
+                             <button onClick={() => setSwapSides(!swapSides)} className="bg-white/5 hover:bg-white/10 text-slate-300 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider border border-white/10 focus:ring-2 focus:ring-vnl-accent/50 outline-none shrink-0 min-h-[38px]">⇄ Lado</button>
                              
                              {/* Botón Consola VAR / Challenger en la ventana de marcación */}
                              <button 
                                  onClick={() => setShowVarConsole(prev => !prev)} 
-                                 className={`px-3 py-1.5 rounded text-xs font-black uppercase tracking-widest flex items-center gap-1.5 shadow transition-all ${
+                                 className={`px-3 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow transition-all shrink-0 min-h-[38px] ${
                                      showVarConsole || liveMatch.varChallenge?.isActive
                                          ? 'bg-red-600 text-white shadow-[0_0_15px_rgba(239,68,68,0.5)] border border-red-400 animate-pulse' 
                                          : 'bg-slate-800 text-red-400 hover:bg-slate-700 border border-red-500/30'
@@ -1610,24 +1954,50 @@ export const App: React.FC = () => {
                                  title="Consola VAR, Grabación de 5 Minutos y Desafíos Challenger"
                              >
                                  <span>📹</span>
-                                 <span>Desafío VAR / Challenger</span>
+                                 <span className="hidden sm:inline">Desafío VAR</span>
+                                 <span className="sm:hidden">VAR</span>
                                  {liveMatch.varChallenge?.isActive && (
-                                     <span className="w-2 h-2 rounded-full bg-white animate-ping ml-1"></span>
+                                     <span className="w-2 h-2 rounded-full bg-white animate-ping ml-0.5"></span>
                                  )}
                              </button>
 
                              {canControlMatch && (
                                  <>
-                                    <button onClick={() => setTvMode(true)} className="bg-blue-600 hover:bg-blue-500 text-white px-3 py-1.5 rounded text-xs font-bold uppercase tracking-widest shadow focus:ring-2 focus:ring-blue-400 outline-none">Vista TV 📺</button>
-                                    <button onClick={openEditRules} className="bg-white/5 hover:bg-white/10 text-slate-300 px-3 py-1.5 rounded text-xs font-bold uppercase tracking-widest border border-white/10 focus:ring-2 focus:ring-vnl-accent/50 outline-none">Reglas</button>
-                                    {liveMatch.status === 'playing' && <button onClick={() => {if(confirm('¿Terminar Set actual manualmente?')) handleSetOperation('FINISH', liveMatch.currentSet - 1)}} className="bg-orange-900/20 hover:bg-orange-900/40 text-orange-400 border border-orange-500/20 px-3 py-1.5 rounded text-xs font-bold uppercase tracking-widest focus:ring-2 focus:ring-orange-500 outline-none">Terminar Set</button>}
-                                    <button onClick={handleOpenMvpSelection} className="bg-red-900/20 hover:bg-red-900/40 text-red-400 border border-red-500/20 px-3 py-1.5 rounded text-xs font-bold uppercase tracking-widest focus:ring-2 focus:ring-red-500 outline-none">Terminar Partido</button>
+                                    <button
+                                        onClick={() => setShowRouletteModal(true)}
+                                        className={`px-3 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow transition shrink-0 min-h-[38px] ${
+                                            liveMatch.tvSettings?.roulette?.isVisibleOnTV
+                                                ? 'bg-amber-400 text-slate-950 shadow-[0_0_15px_rgba(251,191,36,0.45)] animate-pulse'
+                                                : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-400/30'
+                                        }`}
+                                        title="Mostrar Ruleta en TV o sincronizar por código"
+                                    >
+                                        <span>🎡</span>
+                                        <span>Ruleta</span>
+                                    </button>
+                                    <button
+                                        onClick={() => setShowScoreSyncModal(true)}
+                                        className={`px-3 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow transition shrink-0 min-h-[38px] ${
+                                            liveMatch.tvSettings?.scoreSyncActive
+                                                ? 'bg-emerald-500 text-slate-950 shadow-[0_0_14px_rgba(16,185,129,0.45)]'
+                                                : 'bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-400/30'
+                                        }`}
+                                        title="Generar código para compartir marcación en vivo"
+                                    >
+                                        <span>🔗</span>
+                                        <span className="hidden sm:inline">Código Sync</span>
+                                        <span className="sm:hidden">Sync</span>
+                                    </button>
+                                    <button onClick={() => setTvMode(true)} className="bg-blue-600 hover:bg-blue-500 text-white px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shadow focus:ring-2 focus:ring-blue-400 outline-none shrink-0 min-h-[38px]">TV 📺</button>
+                                    <button onClick={openEditRules} className="bg-white/5 hover:bg-white/10 text-slate-300 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider border border-white/10 focus:ring-2 focus:ring-vnl-accent/50 outline-none shrink-0 min-h-[38px]">Reglas</button>
+                                    {liveMatch.status === 'playing' && <button onClick={() => {if(confirm('¿Terminar Set actual manualmente?')) handleSetOperation('FINISH', liveMatch.currentSet - 1)}} className="bg-orange-900/30 hover:bg-orange-900/50 text-orange-300 border border-orange-500/30 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shrink-0 min-h-[38px]">Fin Set</button>}
+                                    <button onClick={handleOpenMvpSelection} className="bg-red-900/30 hover:bg-red-900/50 text-red-300 border border-red-500/30 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shrink-0 min-h-[38px]">Fin Partido</button>
                                  </>
                              )}
                              {currentUser.role === 'REFEREE' && (
                                  <button 
-                                     onClick={handleToggleRotationView}
-                                     className="bg-yellow-400 hover:bg-yellow-300 text-slate-950 px-3.5 py-1.5 rounded text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow"
+                                     onClick={() => { setRefereePreviewMatch(null); setRefereeRotationTab('both'); setShowRefereeRotationModal(true); }}
+                                     className="bg-yellow-400 hover:bg-yellow-300 text-slate-950 px-3.5 py-2 rounded-lg text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow shrink-0 min-h-[40px]"
                                      title="Abrir Rotación Táctica de Ambos Equipos"
                                  >
                                      <span>📋</span> Ver Rotación Completa
@@ -1681,10 +2051,38 @@ export const App: React.FC = () => {
                                 </div>
                                 <div className={`text-4xl lg:text-6xl font-black text-white tabular-nums w-1/3 ${swapSides ? 'text-left' : 'text-right'}`}>{liveMatch.scoreB}</div>
                             </div>
+
+                            {/* Mobile Section Switcher (Keeps Scoring Buttons Directly Below Scoreboard on Mobile) */}
+                            <div className="lg:hidden grid grid-cols-3 gap-1.5 bg-slate-900/90 p-1.5 rounded-xl border border-white/10 shadow">
+                                <button
+                                    onClick={() => setMobileMatchTab('scoring')}
+                                    className={`py-2.5 px-2 rounded-lg text-[11px] font-black uppercase tracking-wider transition min-h-[42px] ${
+                                        mobileMatchTab === 'scoring' ? 'bg-cyan-500 text-slate-950 shadow' : 'text-slate-400 hover:text-white'
+                                    }`}
+                                >
+                                    ⚡ Marcación
+                                </button>
+                                <button
+                                    onClick={() => setMobileMatchTab('tv')}
+                                    className={`py-2.5 px-2 rounded-lg text-[11px] font-black uppercase tracking-wider transition min-h-[42px] ${
+                                        mobileMatchTab === 'tv' ? 'bg-indigo-500 text-white shadow' : 'text-slate-400 hover:text-white'
+                                    }`}
+                                >
+                                    📺 TV & Sync
+                                </button>
+                                <button
+                                    onClick={() => setMobileMatchTab('courts')}
+                                    className={`py-2.5 px-2 rounded-lg text-[11px] font-black uppercase tracking-wider transition min-h-[42px] ${
+                                        mobileMatchTab === 'courts' ? 'bg-emerald-500 text-slate-950 shadow' : 'text-slate-400 hover:text-white'
+                                    }`}
+                                >
+                                    🏐 Canchas
+                                </button>
+                            </div>
                             
                             {/* TV Transmission Controls (Center Panel) */}
                             {canControlMatch && (
-                                <div className="bg-black/40 rounded-xl border border-white/10 p-4 shadow-xl">
+                                <div className={`${mobileMatchTab === 'tv' ? 'block' : 'hidden lg:block'} bg-black/40 rounded-xl border border-white/10 p-3.5 sm:p-4 shadow-xl`}>
                                     <h4 className="text-sm font-black text-white uppercase italic tracking-widest border-b border-white/10 pb-2 mb-4 text-center">Controles de Transmisión</h4>
                                     
                                     <div className="flex w-full justify-between items-center bg-black/30 rounded p-2 mb-2 border border-white/5">
@@ -2256,6 +2654,42 @@ export const App: React.FC = () => {
                                         </div>
                                     </div>
 
+                                    {/* SECCIÓN 3: RULETA TV Y SINCRONIZACIÓN DE MARCADOR */}
+                                    <div className="border border-amber-500/20 rounded-xl overflow-hidden mt-3 bg-black/40">
+                                        <div className="bg-amber-950/30 px-3 py-2 flex items-center justify-between text-[10px] font-bold uppercase tracking-widest text-amber-300 border-b border-amber-500/20">
+                                            <span>🎡 Ruleta TV & Código Marcador</span>
+                                            {liveMatch.tvSettings?.scoreSyncActive && liveMatch.tvSettings?.scoreSyncCode && (
+                                                <span className="font-mono text-[9px] text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded border border-emerald-500/30">
+                                                    {liveMatch.tvSettings.scoreSyncCode}
+                                                </span>
+                                            )}
+                                        </div>
+                                        <div className="p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                            <button
+                                                onClick={() => setShowRouletteModal(true)}
+                                                className={`py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition min-h-[42px] ${
+                                                    liveMatch.tvSettings?.roulette?.isVisibleOnTV
+                                                        ? 'bg-amber-400 text-slate-950 shadow-[0_0_16px_rgba(251,191,36,0.5)]'
+                                                        : 'bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/30'
+                                                }`}
+                                            >
+                                                <span>🎡</span>
+                                                <span>{liveMatch.tvSettings?.roulette?.isVisibleOnTV ? 'Ruleta Activa en TV' : 'Ruleta / Sync Código'}</span>
+                                            </button>
+                                            <button
+                                                onClick={() => setShowScoreSyncModal(true)}
+                                                className={`py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition min-h-[42px] ${
+                                                    liveMatch.tvSettings?.scoreSyncActive
+                                                        ? 'bg-emerald-500 text-slate-950 shadow-[0_0_16px_rgba(16,185,129,0.4)]'
+                                                        : 'bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-500/30'
+                                                }`}
+                                            >
+                                                <span>🔗</span>
+                                                <span>{liveMatch.tvSettings?.scoreSyncActive ? 'Marcador Compartido' : 'Código Marcador General'}</span>
+                                            </button>
+                                        </div>
+                                    </div>
+
                                 </div>
                             )}
                             
@@ -2280,7 +2714,7 @@ export const App: React.FC = () => {
                         </div>
 
                         {/* 2. Team A Control (Middle Left on Desktop) */}
-                        <div className={`order-2 lg:col-span-3 ${swapSides ? 'lg:order-3' : 'lg:order-1'} space-y-4`}>
+                        <div className={`${mobileMatchTab === 'scoring' ? 'block' : 'hidden lg:block'} order-2 lg:col-span-3 ${swapSides ? 'lg:order-3' : 'lg:order-1'} space-y-4`}>
                             <ScoreControl 
                                 role={currentUser.role}
                                 linkedTeamId={currentUser.linkedTeamId}
@@ -2290,8 +2724,18 @@ export const App: React.FC = () => {
                                 onRequestSub={initiateSubRequest}
                                 onModifyRotation={initiateRotationCheck}
                                 onSetServe={handleSetServe}
-                                onToggleRotationView={() => handleToggleRotationView((liveMatch.showRotation && liveMatch.tvSettings?.showRotationMode === 'teamA') ? 'off' : 'teamA')}
-                                showRotationView={Boolean(liveMatch.showRotation && (liveMatch.tvSettings?.showRotationMode === 'teamA' || liveMatch.tvSettings?.showRotationMode === 'both' || !liveMatch.tvSettings?.showRotationMode))}
+                                onToggleRotationView={() => {
+                                    if (currentUser.role === 'REFEREE') {
+                                        setRefereePreviewMatch(null);
+                                        setRefereeRotationTab('teamA');
+                                        setShowRefereeRotationModal(true);
+                                    } else {
+                                        handleToggleRotationView((liveMatch.showRotation && liveMatch.tvSettings?.showRotationMode === 'teamA') ? 'off' : 'teamA');
+                                    }
+                                }}
+                                showRotationView={currentUser.role === 'REFEREE'
+                                    ? showRefereeRotationModal && (refereeRotationTab === 'teamA' || refereeRotationTab === 'both')
+                                    : Boolean(liveMatch.showRotation && (liveMatch.tvSettings?.showRotationMode === 'teamA' || liveMatch.tvSettings?.showRotationMode === 'both' || !liveMatch.tvSettings?.showRotationMode))}
                                 teamId={activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId!}
                                 teamName={activeTournament.teams.find(t => t.id === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId)?.name!}
                                 players={activeTournament.teams.find(t => t.id === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId)?.players || []}
@@ -2313,7 +2757,7 @@ export const App: React.FC = () => {
                         </div>
                         
                         {/* 3. Team B Control (Middle Right on Desktop) */}
-                        <div className={`order-3 lg:col-span-3 ${swapSides ? 'lg:order-1' : 'lg:order-3'} space-y-4`}>
+                        <div className={`${mobileMatchTab === 'scoring' ? 'block' : 'hidden lg:block'} order-3 lg:col-span-3 ${swapSides ? 'lg:order-1' : 'lg:order-3'} space-y-4`}>
                             <ScoreControl 
                                 role={currentUser.role}
                                 linkedTeamId={currentUser.linkedTeamId}
@@ -2323,8 +2767,18 @@ export const App: React.FC = () => {
                                 onRequestSub={initiateSubRequest}
                                 onModifyRotation={initiateRotationCheck}
                                 onSetServe={handleSetServe}
-                                onToggleRotationView={() => handleToggleRotationView((liveMatch.showRotation && liveMatch.tvSettings?.showRotationMode === 'teamB') ? 'off' : 'teamB')}
-                                showRotationView={Boolean(liveMatch.showRotation && (liveMatch.tvSettings?.showRotationMode === 'teamB' || liveMatch.tvSettings?.showRotationMode === 'both' || !liveMatch.tvSettings?.showRotationMode))}
+                                onToggleRotationView={() => {
+                                    if (currentUser.role === 'REFEREE') {
+                                        setRefereePreviewMatch(null);
+                                        setRefereeRotationTab('teamB');
+                                        setShowRefereeRotationModal(true);
+                                    } else {
+                                        handleToggleRotationView((liveMatch.showRotation && liveMatch.tvSettings?.showRotationMode === 'teamB') ? 'off' : 'teamB');
+                                    }
+                                }}
+                                showRotationView={currentUser.role === 'REFEREE'
+                                    ? showRefereeRotationModal && (refereeRotationTab === 'teamB' || refereeRotationTab === 'both')
+                                    : Boolean(liveMatch.showRotation && (liveMatch.tvSettings?.showRotationMode === 'teamB' || liveMatch.tvSettings?.showRotationMode === 'both' || !liveMatch.tvSettings?.showRotationMode))}
                                 teamId={activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId!}
                                 teamName={activeTournament.teams.find(t => t.id === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId)?.name!}
                                 players={activeTournament.teams.find(t => t.id === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId)?.players || []}
@@ -2346,7 +2800,7 @@ export const App: React.FC = () => {
                         </div>
 
                         {/* 4. Action Log and Courts - Mobile Only here */}
-                        <div className="order-4 lg:hidden flex flex-col gap-4">
+                        <div className={`order-4 lg:hidden ${mobileMatchTab === 'courts' ? 'flex' : 'hidden'} flex-col gap-4`}>
                             {/* Courts */}
                             <div className="flex flex-col gap-1">
                                 <Court 
@@ -3117,23 +3571,391 @@ export const App: React.FC = () => {
           />
       )}
 
-      {/* LOCAL REFEREE ROTATION MODAL ONLY (Does NOT appear in operator control panel during live TV broadcast) */}
-      {showRefereeRotationModal && currentUser?.role === 'REFEREE' && activeTournament && liveMatch && (() => {
-          const fixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
-          const tA = activeTournament.teams.find(t => t.id === fixture?.teamAId);
-          const tB = activeTournament.teams.find(t => t.id === fixture?.teamBId);
+      {/* LOCAL REFEREE ROTATION MODAL ONLY (Works even before match goes live, NEVER mutates TV broadcast) */}
+      {showRefereeRotationModal && currentUser?.role === 'REFEREE' && (() => {
+          let tA: Team | undefined;
+          let tB: Team | undefined;
+          let rotA: Player[] = [];
+          let rotB: Player[] = [];
+          let srvId: string | undefined;
+
+          if (refereePreviewMatch) {
+              tA = refereePreviewMatch.teamA;
+              tB = refereePreviewMatch.teamB;
+              rotA = refereePreviewMatch.rotationA;
+              rotB = refereePreviewMatch.rotationB;
+              srvId = refereePreviewMatch.servingTeamId;
+          } else if (activeTournament && liveMatch) {
+              const fixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
+              tA = activeTournament.teams.find(t => t.id === fixture?.teamAId);
+              tB = activeTournament.teams.find(t => t.id === fixture?.teamBId);
+              rotA = Array.isArray(liveMatch.rotationA) ? liveMatch.rotationA : Object.values(liveMatch.rotationA || {});
+              rotB = Array.isArray(liveMatch.rotationB) ? liveMatch.rotationB : Object.values(liveMatch.rotationB || {});
+              srvId = liveMatch.servingTeamId;
+          }
+
           if (!tA || !tB) return null;
 
           return (
             <RotationView 
               teamA={tA}
               teamB={tB}
-              rotationA={liveMatch.rotationA}
-              rotationB={liveMatch.rotationB}
-              servingTeamId={liveMatch.servingTeamId}
-              initialTab={liveMatch.tvSettings?.showRotationMode || 'both'}
-              onClose={() => setShowRefereeRotationModal(false)}
+              rotationA={rotA}
+              rotationB={rotB}
+              servingTeamId={srvId}
+              initialTab={refereeRotationTab}
+              onTabChange={setRefereeRotationTab}
+              onClose={() => { setShowRefereeRotationModal(false); setRefereePreviewMatch(null); }}
             />
+          );
+      })()}
+
+      {/* SCOREBOARD SYNC CODE GENERATOR MODAL (SHARES ONLY SCORING DATA) */}
+      {showScoreSyncModal && liveMatch && (() => {
+          const activeCode = liveMatch.tvSettings?.scoreSyncCode || '';
+          const isSyncOn = Boolean(liveMatch.tvSettings?.scoreSyncActive && activeCode);
+          const shareUrl = activeCode ? `${window.location.origin}/?syncScore=${encodeURIComponent(activeCode)}` : '';
+
+          const ensureCodeAndEnable = (forceNew = false) => {
+              const code = (!activeCode || forceNew) ? generateShortSyncCode('MRC') : activeCode;
+              updateLiveMatch(prev => prev ? {
+                  ...prev,
+                  tvSettings: {
+                      ...(prev.tvSettings || { style: 'horizontal' }),
+                      scoreSyncCode: code,
+                      scoreSyncActive: true,
+                  }
+              } : null);
+          };
+
+          const toggleSyncActive = () => {
+              if (!activeCode) {
+                  ensureCodeAndEnable(true);
+                  return;
+              }
+              updateLiveMatch(prev => prev ? {
+                  ...prev,
+                  tvSettings: {
+                      ...(prev.tvSettings || { style: 'horizontal' }),
+                      scoreSyncActive: !prev.tvSettings?.scoreSyncActive,
+                  }
+              } : null);
+          };
+
+          const handleCopy = (val: string, label: string) => {
+              navigator.clipboard?.writeText(val).catch(() => {});
+              setCopiedSyncToast(label);
+              setTimeout(() => setCopiedSyncToast(null), 2200);
+          };
+
+          return (
+              <div className="fixed inset-0 bg-black/85 z-[130] flex items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto">
+                  <div className="bg-slate-900 border border-cyan-500/30 rounded-2xl w-full max-w-md p-5 sm:p-6 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto">
+                      <div className="flex items-center justify-between border-b border-white/10 pb-3">
+                          <div>
+                              <h3 className="text-lg font-black text-white uppercase italic tracking-tight">🔗 Código de Marcación</h3>
+                              <p className="text-[11px] text-slate-400">Comparte exclusivamente puntos, sets y saque en otra página</p>
+                          </div>
+                          <button onClick={() => setShowScoreSyncModal(false)} className="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold">✕</button>
+                      </div>
+
+                      {!activeCode ? (
+                          <div className="text-center py-6 space-y-4">
+                              <p className="text-xs text-slate-300">Genera un código único para sincronizar únicamente los datos de marcación en otro dispositivo o página web.</p>
+                              <button
+                                  onClick={() => ensureCodeAndEnable(true)}
+                                  className="w-full py-3.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs uppercase tracking-widest min-h-[46px]"
+                              >
+                                  ✨ Generar Código de Marcación
+                              </button>
+                          </div>
+                      ) : (
+                          <>
+                              <div className="bg-black/50 border border-white/10 rounded-xl p-4 flex items-center justify-between gap-3">
+                                  <div>
+                                      <span className="text-[10px] font-bold uppercase tracking-widest text-slate-400 block">Código Activo</span>
+                                      <span className="text-2xl font-mono font-black text-cyan-300 tracking-wider">{activeCode}</span>
+                                  </div>
+                                  <button
+                                      onClick={toggleSyncActive}
+                                      className={`px-3.5 py-2 rounded-xl text-xs font-black uppercase min-h-[40px] ${
+                                          isSyncOn ? 'bg-emerald-500 text-slate-950' : 'bg-slate-700 text-slate-300'
+                                      }`}
+                                  >
+                                      {isSyncOn ? '● Activo' : 'Pausado'}
+                                  </button>
+                              </div>
+
+                              <div className="flex flex-col items-center bg-white rounded-xl p-3 w-fit mx-auto">
+                                  <QRCodeSVG value={shareUrl} size={140} />
+                              </div>
+
+                              <div className="grid grid-cols-2 gap-2">
+                                  <button
+                                      onClick={() => handleCopy(activeCode, 'Código copiado')}
+                                      className="py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-bold uppercase min-h-[42px]"
+                                  >
+                                      📋 Copiar Código
+                                  </button>
+                                  <button
+                                      onClick={() => handleCopy(shareUrl, 'Enlace copiado')}
+                                      className="py-2.5 px-3 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold uppercase min-h-[42px]"
+                                  >
+                                      🔗 Copiar Enlace
+                                  </button>
+                              </div>
+
+                              <div className="grid grid-cols-2 gap-2 pt-1">
+                                  <button
+                                      onClick={() => ensureCodeAndEnable(true)}
+                                      className="py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold uppercase min-h-[42px]"
+                                  >
+                                      🔄 Regenerar
+                                  </button>
+                                  <button
+                                      onClick={() => { setShowScoreSyncModal(false); setSyncedScoreViewCode(activeCode); }}
+                                      className="py-2.5 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold uppercase min-h-[42px]"
+                                  >
+                                      👁️ Ver Vista Sync
+                                  </button>
+                              </div>
+
+                              {copiedSyncToast && (
+                                  <p className="text-center text-xs font-bold text-emerald-400">{copiedSyncToast}</p>
+                              )}
+                          </>
+                      )}
+                  </div>
+              </div>
+          );
+      })()}
+
+      {/* RULETA TV & EXTERNAL SYNC MODAL */}
+      {showRouletteModal && liveMatch && activeTournament && (() => {
+          const curRoulette = liveMatch.tvSettings?.roulette;
+          const curFixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
+          const curTeamA = activeTournament.teams?.find(t => t.id === curFixture?.teamAId);
+          const curTeamB = activeTournament.teams?.find(t => t.id === curFixture?.teamBId);
+
+          const getParsedItems = () => {
+              const list = rouletteItemsText.split('\n').map(l => l.trim()).filter(Boolean);
+              return list.length >= 2 ? list : ['Opción 1', 'Opción 2'];
+          };
+
+          const updateRouletteState = (partial: Partial<RouletteState>) => {
+              const baseItems = curRoulette?.items?.length ? curRoulette.items : getParsedItems();
+              const nextState: RouletteState = {
+                  syncCode: curRoulette?.syncCode,
+                  isVisibleOnTV: curRoulette?.isVisibleOnTV ?? true,
+                  title: curRoulette?.title || rouletteTitleInput || 'RULETA EN VIVO',
+                  items: baseItems,
+                  isSpinning: curRoulette?.isSpinning ?? false,
+                  targetIndex: curRoulette?.targetIndex,
+                  rotationDeg: curRoulette?.rotationDeg ?? 0,
+                  winner: curRoulette?.winner ?? null,
+                  spinTrigger: curRoulette?.spinTrigger ?? Date.now(),
+                  updatedAt: Date.now(),
+                  ...partial,
+              };
+              updateLiveMatch(prev => prev ? {
+                  ...prev,
+                  tvSettings: {
+                      ...(prev.tvSettings || { style: 'horizontal' }),
+                      roulette: nextState,
+                  }
+              } : null);
+              if (nextState.syncCode) {
+                  publishRouletteSync(nextState.syncCode, nextState).catch(() => {});
+              }
+          };
+
+          const handleConnectRouletteCode = () => {
+              const clean = sanitizeSyncCode(rouletteCodeInput);
+              if (!clean) return;
+              updateRouletteState({
+                  syncCode: clean,
+                  isVisibleOnTV: true,
+              });
+          };
+
+          const handleSpinRoulette = () => {
+              const items = curRoulette?.syncCode && curRoulette.items?.length >= 2
+                  ? curRoulette.items
+                  : getParsedItems();
+              const targetIndex = Math.floor(Math.random() * items.length);
+              const sliceDeg = 360 / items.length;
+              const prevDeg = curRoulette?.rotationDeg || 0;
+              // Top pointer sits at 0 deg; slice i center is at i * sliceDeg + sliceDeg/2 clockwise
+              const desiredMod = (360 - ((targetIndex * sliceDeg + sliceDeg / 2) % 360) + 360) % 360;
+              const currentMod = ((prevDeg % 360) + 360) % 360;
+              const deltaMod = (desiredMod - currentMod + 360) % 360;
+              const extraSpins = (5 + Math.floor(Math.random() * 3)) * 360;
+              const nextRotationDeg = prevDeg + extraSpins + deltaMod;
+              const triggerId = Date.now();
+
+              updateRouletteState({
+                  title: rouletteTitleInput.trim() || curRoulette?.title || 'SORTEO EN VIVO',
+                  items,
+                  isVisibleOnTV: true,
+                  isSpinning: true,
+                  targetIndex,
+                  rotationDeg: nextRotationDeg,
+                  winner: null,
+                  spinTrigger: triggerId,
+              });
+
+              setTimeout(() => {
+                  updateLiveMatch(prev => {
+                      if (!prev || prev.tvSettings?.roulette?.spinTrigger !== triggerId) return prev;
+                      const doneState: RouletteState = {
+                          ...prev.tvSettings.roulette!,
+                          isSpinning: false,
+                          winner: items[targetIndex],
+                          updatedAt: Date.now(),
+                      };
+                      if (doneState.syncCode) {
+                          publishRouletteSync(doneState.syncCode, doneState).catch(() => {});
+                      }
+                      return {
+                          ...prev,
+                          tvSettings: {
+                              ...(prev.tvSettings || { style: 'horizontal' }),
+                              roulette: doneState,
+                          }
+                      };
+                  });
+              }, 4200);
+          };
+
+          return (
+              <div className="fixed inset-0 bg-black/85 z-[130] flex items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto">
+                  <div className="bg-slate-900 border border-amber-500/30 rounded-2xl w-full max-w-lg p-5 sm:p-6 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto">
+                      <div className="flex items-center justify-between border-b border-white/10 pb-3">
+                          <div>
+                              <h3 className="text-lg font-black text-white uppercase italic tracking-tight">🎡 Ruleta en Pantalla TV</h3>
+                              <p className="text-[11px] text-slate-400">Sincroniza por código desde otra página o lanza la ruleta en vivo</p>
+                          </div>
+                          <button onClick={() => setShowRouletteModal(false)} className="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold">✕</button>
+                      </div>
+
+                      {/* Código de sincronización externa */}
+                      <div className="bg-black/40 border border-amber-500/25 rounded-xl p-3.5 space-y-2.5">
+                          <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-black uppercase tracking-wider text-amber-300">🔗 Recibir Código de Otra Página</span>
+                              {curRoulette?.syncCode && (
+                                  <span className={`text-[10px] font-mono px-2 py-0.5 rounded font-bold ${
+                                      rouletteSyncStatus === 'synced' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'
+                                  }`}>
+                                      {rouletteSyncStatus === 'synced' ? `● SYNC: ${curRoulette.syncCode}` : `Esperando: ${curRoulette.syncCode}`}
+                                  </span>
+                              )}
+                          </div>
+                          <div className="flex gap-2">
+                              <input
+                                  type="text"
+                                  value={rouletteCodeInput}
+                                  onChange={e => setRouletteCodeInput(e.target.value)}
+                                  placeholder="Pega el código o URL de la otra página"
+                                  className="flex-1 min-w-0 px-3 py-2.5 bg-black/50 border border-white/15 rounded-xl text-white text-xs font-mono uppercase focus:border-amber-400 outline-none"
+                              />
+                              <button
+                                  onClick={handleConnectRouletteCode}
+                                  disabled={!rouletteCodeInput.trim()}
+                                  className="px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-slate-950 font-black text-xs uppercase shrink-0 min-h-[42px]"
+                              >
+                                  Sincronizar
+                              </button>
+                          </div>
+                          {curRoulette?.syncCode && (
+                              <button
+                                  onClick={() => updateRouletteState({ syncCode: undefined })}
+                                  className="text-[11px] text-rose-400 hover:text-rose-300 font-bold uppercase"
+                              >
+                                  Desvincular código externo
+                              </button>
+                          )}
+                      </div>
+
+                      {/* Contenido de Ruleta Local / Torneo */}
+                      <div className="space-y-2.5">
+                          <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider">Título en Pantalla</label>
+                          <input
+                              type="text"
+                              value={rouletteTitleInput}
+                              onChange={e => setRouletteTitleInput(e.target.value)}
+                              className="w-full px-3 py-2.5 bg-black/40 border border-white/15 rounded-xl text-white text-xs font-bold uppercase focus:border-amber-400 outline-none"
+                          />
+
+                          <div className="flex items-center justify-between pt-1">
+                              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Opciones (1 por línea)</label>
+                              <div className="flex flex-wrap gap-1">
+                                  <button
+                                      type="button"
+                                      onClick={() => setRouletteItemsText((activeTournament.teams || []).map(t => t.name).join('\n'))}
+                                      className="px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold text-cyan-300"
+                                  >
+                                      Equipos
+                                  </button>
+                                  {curTeamA && (
+                                      <button
+                                          type="button"
+                                          onClick={() => setRouletteItemsText(curTeamA.players.map(p => `#${p.number} ${p.name}`).join('\n'))}
+                                          className="px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold text-cyan-300"
+                                      >
+                                          Jug. A
+                                      </button>
+                                  )}
+                                  {curTeamB && (
+                                      <button
+                                          type="button"
+                                          onClick={() => setRouletteItemsText(curTeamB.players.map(p => `#${p.number} ${p.name}`).join('\n'))}
+                                          className="px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold text-rose-300"
+                                      >
+                                          Jug. B
+                                      </button>
+                                  )}
+                              </div>
+                          </div>
+                          <textarea
+                              rows={4}
+                              value={rouletteItemsText}
+                              onChange={e => setRouletteItemsText(e.target.value)}
+                              className="w-full px-3 py-2 bg-black/40 border border-white/15 rounded-xl text-white text-xs focus:border-amber-400 outline-none"
+                          />
+                      </div>
+
+                      {curRoulette?.winner && (
+                          <div className="bg-amber-500/15 border border-amber-400/40 rounded-xl p-3 text-center">
+                              <span className="text-[10px] font-bold uppercase text-amber-300 block">Último Ganador</span>
+                              <span className="text-lg font-black text-white uppercase">{curRoulette.winner}</span>
+                          </div>
+                      )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                          <button
+                              onClick={() => updateRouletteState({
+                                  title: rouletteTitleInput.trim() || 'RULETA EN VIVO',
+                                  items: getParsedItems(),
+                                  isVisibleOnTV: !curRoulette?.isVisibleOnTV,
+                              })}
+                              className={`py-3 px-4 rounded-xl text-xs font-black uppercase tracking-wider min-h-[44px] ${
+                                  curRoulette?.isVisibleOnTV
+                                      ? 'bg-red-500/20 hover:bg-red-500/30 text-red-300 border border-red-500/40'
+                                      : 'bg-white/10 hover:bg-white/20 text-white border border-white/15'
+                              }`}
+                          >
+                              {curRoulette?.isVisibleOnTV ? 'Ocultar de Pantalla TV' : '📺 Mostrar en Pantalla TV'}
+                          </button>
+                          <button
+                              onClick={handleSpinRoulette}
+                              disabled={Boolean(curRoulette?.isSpinning)}
+                              className="py-3 px-4 rounded-xl bg-gradient-to-r from-amber-400 to-yellow-500 hover:from-amber-300 hover:to-yellow-400 disabled:opacity-50 text-slate-950 font-black text-xs uppercase tracking-wider shadow-lg min-h-[44px]"
+                          >
+                              {curRoulette?.isSpinning ? 'Girando...' : '🎲 Girar Ruleta en TV'}
+                          </button>
+                      </div>
+                  </div>
+              </div>
           );
       })()}
 

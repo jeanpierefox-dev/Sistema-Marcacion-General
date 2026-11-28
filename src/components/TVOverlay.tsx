@@ -1236,8 +1236,8 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
           <RotationView 
             teamA={teamA} 
             teamB={teamB} 
-            rotationA={match.rotationA} 
-            rotationB={match.rotationB} 
+            rotationA={Array.isArray(match.rotationA) ? match.rotationA : Object.values(match.rotationA || {})} 
+            rotationB={Array.isArray(match.rotationB) ? match.rotationB : Object.values(match.rotationB || {})} 
             isVertical={isVertical} 
             servingTeamId={match.servingTeamId}
             isBroadcast={true}
@@ -3461,10 +3461,124 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
 
       {/* Consola VAR y enrutamiento de cámaras se gestionan exclusivamente desde el Panel de Control (VARConsole) */}
 
+      {/* --- RULETA EN VIVO EN PANTALLA TV (SINCRONIZADA POR CÓDIGO O LOCAL) --- */}
+      {activeTvSettings?.roulette?.isVisibleOnTV && (
+        <BroadcastRouletteOverlay roulette={activeTvSettings.roulette} />
+      )}
 
+    </div>
+  );
+};
 
+// --- BROADCAST ROULETTE WHEEL COMPONENT ---
+const ROULETTE_COLORS = [
+  '#0ea5e9', '#1e293b', '#f59e0b', '#0f172a',
+  '#10b981', '#334155', '#e11d48', '#1e3a8a',
+  '#8b5cf6', '#0f766e', '#d97706', '#312e81'
+];
 
+const BroadcastRouletteOverlay: React.FC<{ roulette: NonNullable<LiveMatchState['tvSettings']>['roulette'] }> = ({ roulette }) => {
+  if (!roulette) return null;
+  const items = roulette.items && roulette.items.length > 0 ? roulette.items : ['Opción 1', 'Opción 2', 'Opción 3', 'Opción 4'];
+  const count = items.length;
+  const sliceAngle = 360 / count;
+  const targetDeg = roulette.rotationDeg || 0;
 
+  const describeSector = (cx: number, cy: number, r: number, startDeg: number, endDeg: number) => {
+    const startRad = ((startDeg - 90) * Math.PI) / 180;
+    const endRad = ((endDeg - 90) * Math.PI) / 180;
+    const x1 = cx + r * Math.cos(startRad);
+    const y1 = cy + r * Math.sin(startRad);
+    const x2 = cx + r * Math.cos(endRad);
+    const y2 = cy + r * Math.sin(endRad);
+    const largeArc = endDeg - startDeg <= 180 ? '0' : '1';
+    return `M ${cx} ${cy} L ${x1} ${y1} A ${r} ${r} 0 ${largeArc} 1 ${x2} ${y2} Z`;
+  };
+
+  return (
+    <div className="fixed inset-0 z-[125] flex items-center justify-center p-4 bg-black/55 backdrop-blur-sm pointer-events-none animate-in fade-in zoom-in-95 duration-300">
+      <div className="bg-[#0a1324]/95 border-2 border-amber-400/70 rounded-3xl p-5 sm:p-7 shadow-[0_25px_70px_rgba(0,0,0,0.9)] flex flex-col items-center gap-4 max-w-md w-full">
+        <div className="w-full flex items-center justify-between border-b border-white/10 pb-2.5">
+          <div>
+            <span className="text-[10px] font-bold uppercase tracking-widest text-amber-400 block">
+              Sorteo en Pantalla
+            </span>
+            <h3 className="text-base sm:text-xl font-black text-white uppercase tracking-tight">
+              {roulette.title || 'Ruleta en Vivo'}
+            </h3>
+          </div>
+          {roulette.syncCode && (
+            <span className="text-[10px] font-mono font-bold text-cyan-300 bg-cyan-950/70 border border-cyan-500/30 px-2 py-1 rounded-lg">
+              SYNC: {roulette.syncCode}
+            </span>
+          )}
+        </div>
+
+        {/* Wheel Container */}
+        <div className="relative w-64 h-64 sm:w-80 sm:h-80 flex items-center justify-center">
+          {/* Top Pointer */}
+          <div className="absolute -top-3 left-1/2 -translate-x-1/2 z-20 drop-shadow-[0_4px_8px_rgba(0,0,0,0.9)]">
+            <div className="w-0 h-0 border-l-[12px] border-l-transparent border-r-[12px] border-r-transparent border-t-[22px] border-t-amber-400" />
+          </div>
+
+          <svg
+            viewBox="0 0 300 300"
+            className="w-full h-full drop-shadow-[0_0_25px_rgba(0,0,0,0.8)]"
+            style={{
+              transform: `rotate(${targetDeg}deg)`,
+              transition: roulette.isSpinning
+                ? 'transform 4.2s cubic-bezier(0.12, 0.88, 0.2, 1)'
+                : 'transform 0.5s ease-out',
+            }}
+          >
+            <circle cx="150" cy="150" r="146" fill="#0f172a" stroke="#f59e0b" strokeWidth="4" />
+            {items.map((label, idx) => {
+              const startDeg = idx * sliceAngle;
+              const endDeg = startDeg + sliceAngle;
+              const midDeg = startDeg + sliceAngle / 2;
+              const fillColor = ROULETTE_COLORS[idx % ROULETTE_COLORS.length];
+              return (
+                <g key={idx}>
+                  <path
+                    d={describeSector(150, 150, 142, startDeg, endDeg)}
+                    fill={fillColor}
+                    stroke="rgba(255,255,255,0.2)"
+                    strokeWidth="1.2"
+                  />
+                  <text
+                    x="150"
+                    y="150"
+                    fill="#ffffff"
+                    fontSize={count > 10 ? '9' : count > 6 ? '11' : '13'}
+                    fontWeight="800"
+                    textAnchor="end"
+                    dominantBaseline="middle"
+                    transform={`rotate(${midDeg - 90} 150 150) translate(128, 0)`}
+                  >
+                    {label.slice(0, 14)}
+                  </text>
+                </g>
+              );
+            })}
+            <circle cx="150" cy="150" r="24" fill="#0a1324" stroke="#f59e0b" strokeWidth="3" />
+            <text x="150" y="152" textAnchor="middle" dominantBaseline="middle" fill="#fbbf24" fontSize="14" fontWeight="900">
+              🏐
+            </text>
+          </svg>
+        </div>
+
+        {/* Winner Banner */}
+        {roulette.winner && !roulette.isSpinning && (
+          <div className="w-full bg-amber-500/15 border border-amber-400/50 rounded-2xl px-4 py-3 text-center animate-in zoom-in duration-300">
+            <span className="text-[10px] font-bold uppercase tracking-widest text-amber-300 block">
+              Resultado Seleccionado
+            </span>
+            <span className="text-lg sm:text-2xl font-black text-white uppercase tracking-wide">
+              {roulette.winner}
+            </span>
+          </div>
+        )}
+      </div>
     </div>
   );
 };

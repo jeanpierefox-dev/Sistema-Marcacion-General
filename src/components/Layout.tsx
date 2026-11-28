@@ -86,20 +86,20 @@ export const Layout: React.FC<LayoutProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-corp-bg flex flex-col font-sans text-slate-100 selection:bg-corp-accent selection:text-white">
+    <div className="min-h-screen bg-corp-bg flex flex-col font-sans text-slate-100 selection:bg-corp-accent selection:text-white overflow-x-hidden">
       
-      {/* --- DESKTOP TOP BAR --- */}
-      <header className="bg-corp-panel/80 border-b border-white/5 sticky top-0 z-50 backdrop-blur-md h-16">
-        <div className="max-w-7xl mx-auto px-6 h-full flex justify-between items-center">
+      {/* --- DESKTOP & MOBILE TOP BAR --- */}
+      <header className="bg-corp-panel/90 border-b border-white/5 sticky top-0 z-50 backdrop-blur-md h-14 md:h-16">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-full flex justify-between items-center gap-2">
             
             {/* Brand */}
-            <div className="flex items-center gap-3 cursor-pointer group" onClick={() => onNavigate('home')}>
-              <div className="bg-white/5 p-1 rounded-lg group-hover:bg-white/10 transition duration-300">
-                  <AppLogo className="w-8 h-8" />
+            <div className="flex items-center gap-2.5 cursor-pointer group min-w-0" onClick={() => onNavigate('home')}>
+              <div className="bg-white/5 p-1 rounded-lg group-hover:bg-white/10 transition duration-300 shrink-0">
+                  <AppLogo className="w-7 h-7 md:w-8 md:h-8" />
               </div>
-              <div className="flex flex-col justify-center">
-                <h1 className="text-lg font-bold tracking-tight text-white leading-none">JSPORT <span className="text-corp-accent">BRACCINI</span></h1>
-                <span className="text-[10px] text-slate-500 font-medium uppercase tracking-widest leading-none mt-1">Management Suite</span>
+              <div className="flex flex-col justify-center min-w-0">
+                <h1 className="text-sm sm:text-lg font-bold tracking-tight text-white leading-none truncate">JSPORT <span className="text-corp-accent">BRACCINI</span></h1>
+                <span className="hidden sm:block text-[10px] text-slate-500 font-medium uppercase tracking-widest leading-none mt-1">Management Suite</span>
               </div>
             </div>
 
@@ -112,13 +112,13 @@ export const Layout: React.FC<LayoutProps> = ({
             </nav>
 
             {/* Right Actions */}
-            <div className="flex items-center gap-4 ml-auto">
+            <div className="flex items-center gap-2 sm:gap-4 ml-auto shrink-0">
 
                {/* Cloud Indicator */}
                <button 
                  onClick={onOpenCloudConfig}
                  title="Conexión en la Nube y Dispositivos"
-                 className={`flex items-center gap-2 px-3 py-1.5 rounded-full border text-[10px] font-bold uppercase tracking-widest transition hover:opacity-80 ${
+                 className={`flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] rounded-full border text-[10px] font-bold uppercase tracking-widest transition hover:opacity-80 ${
                      isCloudConnected 
                      ? 'border-green-500/20 bg-green-500/10 text-green-400' 
                      : 'border-red-500/20 bg-red-500/10 text-red-400'
@@ -129,7 +129,7 @@ export const Layout: React.FC<LayoutProps> = ({
                </button>
 
                {/* Profile Dropdown Simulation */}
-               <div className="flex items-center gap-3 pl-4 border-l border-white/5">
+               <div className="flex items-center gap-2 sm:gap-3 pl-2 sm:pl-4 border-l border-white/5">
                    <div className="text-right hidden sm:block">
                        <div className="text-xs font-semibold text-white">{currentUser.username}</div>
                        <div className="text-[10px] text-slate-500 capitalize">{currentUser.role.toLowerCase().replace('_', ' ')}</div>
@@ -139,7 +139,7 @@ export const Layout: React.FC<LayoutProps> = ({
                    </div>
                    <button 
                      onClick={onLogout} 
-                     className="text-slate-500 hover:text-white transition ml-2"
+                     className="text-slate-400 hover:text-white transition min-w-[36px] min-h-[36px] flex items-center justify-center"
                      title="Cerrar Sesión"
                    >
                       {Icons.Logout}
@@ -150,13 +150,13 @@ export const Layout: React.FC<LayoutProps> = ({
       </header>
 
       {/* --- MAIN CONTENT --- */}
-      <main className="flex-grow p-3 sm:p-6 md:p-8 max-w-7xl mx-auto w-full relative z-10 pb-28 md:pb-8">
+      <main className="flex-grow p-2.5 sm:p-6 md:p-8 max-w-7xl mx-auto w-full relative z-10 pb-24 md:pb-8">
         {children}
       </main>
 
       {/* --- MOBILE BOTTOM BAR (iOS Style) --- */}
-      <div className="md:hidden fixed bottom-0 left-0 w-full bg-corp-panel/95 backdrop-blur-xl border-t border-white/10 z-40 pb-safe-area shadow-[0_-5px_20px_rgba(0,0,0,0.5)]">
-          <div className="flex justify-around items-center px-2">
+      <div className="md:hidden fixed bottom-0 left-0 w-full bg-corp-panel/95 backdrop-blur-xl border-t border-white/10 z-40 shadow-[0_-5px_20px_rgba(0,0,0,0.5)]">
+          <div className="flex justify-around items-center px-1 min-h-[54px]">
                <NavItem isMobile view="home" label="Inicio" icon={Icons.Home} />
                <NavItem isMobile view="lobby" label="Torneos" icon={Icons.Trophy} />
                <NavItem isMobile view="teams" label="Equipos" icon={Icons.Users} />

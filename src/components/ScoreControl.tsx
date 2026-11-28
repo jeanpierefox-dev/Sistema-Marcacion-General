@@ -54,27 +54,30 @@ export const ScoreControl: React.FC<ScoreControlProps> = ({
 
   // --- REFEREE VIEW (Rotation List Only) ---
   if (isReferee) {
-      // Usar la rotación real de 6 jugadores en cancha (P1 a P6), no el plantel completo de 12
-      const activeRotation: (Player | null)[] = (rotation && Array.isArray(rotation) && rotation.length > 0)
-        ? rotation
+      // Usar la rotación real de 6 jugadores en cancha (P1 a P6), normalizando si viene como objeto de Firebase
+      const rawRot: (Player | null)[] = rotation
+        ? (Array.isArray(rotation) ? rotation : (Object.values(rotation) as (Player | null)[]))
+        : [];
+      const activeRotation: (Player | null)[] = rawRot.length > 0
+        ? rawRot
         : (players.slice(0, 6) as (Player | null)[]);
 
       return (
-          <div className={`bg-slate-900/90 backdrop-blur p-4 rounded-2xl border ${isServing ? 'border-yellow-500/60 shadow-[0_0_20px_rgba(234,179,8,0.2)]' : 'border-white/10'} h-full flex flex-col`}>
-              <div className="flex justify-between items-center border-b border-white/10 pb-3 mb-3">
-                  <div>
-                    <h3 className={`font-black text-lg uppercase tracking-wider ${isServing ? 'text-yellow-400' : 'text-white'}`}>{teamName}</h3>
+          <div className={`bg-slate-900/90 backdrop-blur p-3.5 sm:p-4 rounded-2xl border ${isServing ? 'border-yellow-500/60 shadow-[0_0_20px_rgba(234,179,8,0.2)]' : 'border-white/10'} h-full flex flex-col`}>
+              <div className="flex justify-between items-center border-b border-white/10 pb-3 mb-3 gap-2">
+                  <div className="min-w-0">
+                    <h3 className={`font-black text-base sm:text-lg uppercase tracking-wider truncate ${isServing ? 'text-yellow-400' : 'text-white'}`}>{teamName}</h3>
                     <span className="text-[10px] text-slate-400 uppercase font-mono">Alineación en Cancha</span>
                   </div>
-                  <div className="flex items-center gap-2">
-                      {isServing && <span className="text-[10px] font-black bg-yellow-400 text-slate-950 px-2 py-0.5 rounded uppercase flex items-center gap-1 shadow-sm"><span>🏐</span> Saque</span>}
+                  <div className="flex items-center gap-2 shrink-0">
+                      {isServing && <span className="text-[10px] font-black bg-yellow-400 text-slate-950 px-2 py-1 rounded uppercase flex items-center gap-1 shadow-sm"><span>🏐</span> Saque</span>}
                       {onToggleRotationView && (
                           <button 
                               onClick={onToggleRotationView}
-                              className={`px-3 py-1.5 rounded-xl text-xs font-black uppercase flex items-center gap-1.5 transition-all border ${
+                              className={`px-3 py-2 min-h-[44px] rounded-xl text-xs font-black uppercase flex items-center gap-1.5 transition-all border ${
                                 showRotationView 
                                   ? 'bg-cyan-500 border-cyan-300 text-slate-950 shadow-[0_0_12px_rgba(6,182,212,0.4)]' 
-                                  : 'bg-slate-800 hover:bg-slate-700 border-white/10 text-slate-300'
+                                  : 'bg-slate-800 hover:bg-slate-700 border-white/10 text-slate-200'
                               }`}
                               title="Abrir Tablero Táctico Separado"
                           >
@@ -108,7 +111,7 @@ export const ScoreControl: React.FC<ScoreControlProps> = ({
                             return (
                                 <div 
                                   key={pos} 
-                                  className={`flex flex-col items-center p-1.5 rounded-xl border transition-all ${
+                                  className={`flex flex-col items-center p-2 rounded-xl border transition-all ${
                                     isServer 
                                       ? 'bg-yellow-500/25 border-yellow-400 shadow-[0_0_10px_rgba(250,204,21,0.2)]' 
                                       : 'bg-slate-800/60 border-white/5'
@@ -123,7 +126,7 @@ export const ScoreControl: React.FC<ScoreControlProps> = ({
                                           </span>
                                         )}
                                     </div>
-                                    <span className="text-[10px] font-bold text-white uppercase truncate max-w-[100px] mt-0.5">
+                                    <span className="text-[11px] font-bold text-white uppercase truncate max-w-[110px] mt-0.5">
                                       {p ? p.name : <span className="text-slate-500 italic">Sin Asignar</span>}
                                     </span>
                                 </div>
@@ -133,12 +136,12 @@ export const ScoreControl: React.FC<ScoreControlProps> = ({
                   </div>
               </div>
               
-              <div className="mt-3 pt-2.5 border-t border-white/10 flex items-center justify-between">
+              <div className="mt-3 pt-2.5 border-t border-white/10 flex items-center justify-between gap-2">
                   <p className="text-[9px] text-slate-400 uppercase font-bold tracking-widest">Planilla de Rotación Oficial</p>
                   {onToggleRotationView && (
                     <button 
                       onClick={onToggleRotationView}
-                      className="text-[10px] font-bold text-cyan-400 hover:text-cyan-300 uppercase tracking-wider"
+                      className="min-h-[40px] px-3 py-1.5 rounded-lg bg-cyan-500/10 border border-cyan-500/30 text-[11px] font-black text-cyan-300 hover:bg-cyan-500/20 uppercase tracking-wider"
                     >
                       Ampliar Pantalla ↗
                     </button>
@@ -150,25 +153,25 @@ export const ScoreControl: React.FC<ScoreControlProps> = ({
 
   // --- ADMIN & COACH VIEW ---
   return (
-    <div className={`bg-vnl-panel/90 backdrop-blur p-2 md:p-5 rounded border shadow-xl transition-all duration-300 ${isServing ? 'border-yellow-400/50 shadow-[0_0_15px_rgba(250,204,21,0.1)]' : 'border-white/10'} ${disabled ? 'opacity-50 pointer-events-none grayscale' : ''}`}>
-      <div className="flex justify-between items-center border-b border-white/10 pb-2 md:pb-3 mb-2 md:mb-4">
-          <div className="flex items-center gap-2 md:gap-3">
+    <div className={`bg-vnl-panel/90 backdrop-blur p-3 sm:p-4 md:p-5 rounded-xl border shadow-xl transition-all duration-300 ${isServing ? 'border-yellow-400/50 shadow-[0_0_15px_rgba(250,204,21,0.1)]' : 'border-white/10'} ${disabled ? 'opacity-50 pointer-events-none grayscale' : ''}`}>
+      <div className="flex justify-between items-center border-b border-white/10 pb-2.5 md:pb-3 mb-3 md:mb-4 gap-2">
+          <div className="flex items-center gap-2 md:gap-3 min-w-0">
             {/* Manual Serve Toggle Button */}
             <button 
                 onClick={() => isAdmin && onSetServe(teamId)}
                 disabled={!isAdmin || disabled}
-                className={`w-6 h-6 md:w-8 md:h-8 rounded-full flex items-center justify-center border transition-all ${isServing ? 'bg-yellow-400 border-yellow-500 text-black shadow-[0_0_10px_yellow]' : 'bg-black/40 border-white/10 text-slate-600 grayscale hover:grayscale-0'}`}
+                className={`w-9 h-9 md:w-8 md:h-8 rounded-full flex items-center justify-center border shrink-0 transition-all ${isServing ? 'bg-yellow-400 border-yellow-500 text-black shadow-[0_0_10px_yellow]' : 'bg-black/40 border-white/10 text-slate-600 grayscale hover:grayscale-0'}`}
                 title={isAdmin ? "Click para asignar saque" : "Indicador de Saque"}
             >
-                <span className="text-[10px] md:text-sm">🏐</span>
+                <span className="text-sm">🏐</span>
             </button>
             
-            <h3 className={`font-bold text-sm md:text-lg uppercase tracking-wider ${isServing ? 'text-yellow-400' : 'text-white'} truncate max-w-[120px] md:max-w-none`}>{teamName}</h3>
+            <h3 className={`font-bold text-sm md:text-lg uppercase tracking-wider ${isServing ? 'text-yellow-400' : 'text-white'} truncate`}>{teamName}</h3>
             
             {isAdmin && onSubtractPoint && !disabled && (
               <button 
                 onClick={() => onSubtractPoint(teamId)}
-                className="bg-red-900/30 hover:bg-red-800 text-red-400 w-5 h-5 md:w-6 md:h-6 rounded flex items-center justify-center text-[10px] md:text-xs font-bold border border-red-500/20 transition ml-1 md:ml-2"
+                className="bg-red-900/40 hover:bg-red-800 text-red-300 min-w-[36px] min-h-[36px] md:min-w-[28px] md:min-h-[28px] rounded-lg flex items-center justify-center text-xs font-black border border-red-500/30 transition shrink-0"
                 title="Restar Punto"
               >
                 -1
@@ -179,17 +182,17 @@ export const ScoreControl: React.FC<ScoreControlProps> = ({
             {(role === 'ADMIN' || role === 'MAIN_REFEREE') && onToggleRotationView && (
                 <button 
                     onClick={onToggleRotationView}
-                    className={`ml-1 md:ml-2 w-6 h-6 md:w-8 md:h-8 rounded-full flex items-center justify-center border transition-all ${showRotationView ? 'bg-blue-500 border-blue-400 text-white shadow-[0_0_10px_blue]' : 'bg-black/40 border-white/10 text-slate-500 hover:text-white'}`}
+                    className={`w-9 h-9 md:w-8 md:h-8 rounded-full flex items-center justify-center border shrink-0 transition-all ${showRotationView ? 'bg-blue-500 border-blue-400 text-white shadow-[0_0_10px_blue]' : 'bg-black/40 border-white/10 text-slate-400 hover:text-white'}`}
                     title="Mostrar/Ocultar Rotación en Pantalla"
                 >
-                    <span className="text-[10px] font-black">R</span>
+                    <span className="text-xs font-black">R</span>
                 </button>
             )}
           </div>
           {(isAdmin || isTeamCoach) && (
               <button 
                 onClick={() => onModifyRotation(teamId)}
-                className="text-[9px] md:text-[10px] bg-white/10 hover:bg-white/20 text-slate-300 px-2 py-1 flex-shrink-0 md:px-3 rounded border border-white/10 transition uppercase font-bold tracking-wider"
+                className="text-[10px] bg-white/10 hover:bg-white/20 text-slate-200 px-3 py-2 min-h-[38px] flex-shrink-0 rounded-lg border border-white/10 transition uppercase font-bold tracking-wider"
                 disabled={disabled}
               >
                 Rotación
@@ -198,70 +201,70 @@ export const ScoreControl: React.FC<ScoreControlProps> = ({
       </div>
       
       {isAdmin ? (
-        <div className="space-y-2 md:space-y-4">
+        <div className="space-y-2.5 md:space-y-4">
           {/* Quick Point Button */}
           <button 
             onClick={() => onPoint(teamId, 'opponent_error')}
             disabled={disabled}
-            className="w-full bg-corp-accent hover:bg-corp-accent-hover text-white py-2 md:py-4 rounded md:rounded-lg font-black text-sm md:text-xl shadow-lg transition transform active:scale-95 flex items-center justify-center gap-2 mb-1 md:mb-2 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="w-full bg-corp-accent hover:bg-corp-accent-hover text-white min-h-[52px] py-3 md:py-4 rounded-xl font-black text-base md:text-xl shadow-lg transition transform active:scale-[0.97] flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            <span className="text-lg md:text-2xl">+</span> PUNTO DIRECTO
+            <span className="text-xl md:text-2xl">+</span> PUNTO DIRECTO
           </button>
 
           <div className="grid grid-cols-2 gap-2 md:gap-3">
              <button 
                 onClick={() => setSelectedAction('attack')}
                 disabled={disabled}
-                className={`p-2 md:p-3 rounded text-[10px] md:text-sm font-black uppercase tracking-wider transition border-l-2 md:border-l-4 ${selectedAction === 'attack' ? 'bg-white text-black border-vnl-accent' : 'bg-black/40 text-slate-300 border-transparent hover:bg-black/60'}`}
+                className={`min-h-[44px] p-2.5 md:p-3 rounded-lg text-xs md:text-sm font-black uppercase tracking-wider transition border ${selectedAction === 'attack' ? 'bg-white text-black border-vnl-accent' : 'bg-black/40 text-slate-200 border-white/10 hover:bg-black/60'}`}
              >
                Ataque
              </button>
              <button 
                 onClick={() => setSelectedAction('block')}
                 disabled={disabled}
-                className={`p-2 md:p-3 rounded text-[10px] md:text-sm font-black uppercase tracking-wider transition border-l-2 md:border-l-4 ${selectedAction === 'block' ? 'bg-white text-black border-blue-500' : 'bg-black/40 text-slate-300 border-transparent hover:bg-black/60'}`}
+                className={`min-h-[44px] p-2.5 md:p-3 rounded-lg text-xs md:text-sm font-black uppercase tracking-wider transition border ${selectedAction === 'block' ? 'bg-white text-black border-blue-500' : 'bg-black/40 text-slate-200 border-white/10 hover:bg-black/60'}`}
              >
                Bloqueo
              </button>
              <button 
                 onClick={() => setSelectedAction('ace')}
                 disabled={disabled}
-                className={`p-2 md:p-3 rounded text-[10px] md:text-sm font-black uppercase tracking-wider transition border-l-2 md:border-l-4 ${selectedAction === 'ace' ? 'bg-white text-black border-green-500' : 'bg-black/40 text-slate-300 border-transparent hover:bg-black/60'}`}
+                className={`min-h-[44px] p-2.5 md:p-3 rounded-lg text-xs md:text-sm font-black uppercase tracking-wider transition border ${selectedAction === 'ace' ? 'bg-white text-black border-green-500' : 'bg-black/40 text-slate-200 border-white/10 hover:bg-black/60'}`}
              >
                Ace
              </button>
              <button 
                 onClick={() => onPoint(teamId, 'opponent_error')}
                 disabled={disabled}
-                className="p-2 md:p-3 rounded text-[10px] md:text-sm font-black uppercase tracking-wider bg-red-900/50 text-red-200 border-l-2 md:border-l-4 border-red-500 hover:bg-red-900/80 transition"
+                className="min-h-[44px] p-2.5 md:p-3 rounded-lg text-xs md:text-sm font-black uppercase tracking-wider bg-red-900/50 text-red-200 border border-red-500/40 hover:bg-red-900/80 transition active:scale-[0.97]"
              >
                Error Rival
              </button>
           </div>
 
           {/* Cards Section */}
-          <div className="flex gap-2 border-t border-white/10 pt-2 md:pt-4">
+          <div className="flex gap-2 border-t border-white/10 pt-2.5 md:pt-4">
               <button 
                 onClick={() => setSelectedAction('yellow_card')}
-                className={`flex-1 bg-yellow-500/20 hover:bg-yellow-500/40 text-yellow-300 border border-yellow-500/50 p-1 md:p-2 rounded text-[9px] md:text-[10px] font-black uppercase tracking-widest transition ${selectedAction === 'yellow_card' ? 'bg-yellow-500 text-black' : ''}`}
+                className={`flex-1 min-h-[40px] bg-yellow-500/20 hover:bg-yellow-500/40 text-yellow-300 border border-yellow-500/50 p-2 rounded-lg text-[10px] font-black uppercase tracking-widest transition ${selectedAction === 'yellow_card' ? 'bg-yellow-500 text-black' : ''}`}
               >
                   🟨 Amarilla
               </button>
               <button 
                 onClick={() => setSelectedAction('red_card')}
-                className={`flex-1 bg-red-500/20 hover:bg-red-500/40 text-red-300 border border-red-500/50 p-1 md:p-2 rounded text-[9px] md:text-[10px] font-black uppercase tracking-widest transition ${selectedAction === 'red_card' ? 'bg-red-600 text-white' : ''}`}
+                className={`flex-1 min-h-[40px] bg-red-500/20 hover:bg-red-500/40 text-red-300 border border-red-500/50 p-2 rounded-lg text-[10px] font-black uppercase tracking-widest transition ${selectedAction === 'red_card' ? 'bg-red-600 text-white' : ''}`}
               >
                   🟥 Roja (+1)
               </button>
           </div>
 
           {selectedAction && (
-            <div className="bg-black/40 p-2 md:p-3 rounded border border-white/10 animate-in fade-in slide-in-from-top-2">
-              <div className="flex justify-between items-center mb-2 md:mb-3">
-                <p className="text-[9px] md:text-[10px] text-vnl-accent uppercase tracking-widest font-bold">Seleccionar Jugador</p>
-                <button onClick={() => setSelectedAction(null)} className="text-[9px] md:text-[10px] text-slate-500 font-bold uppercase hover:text-white">Cancelar</button>
+            <div className="bg-black/50 p-3 rounded-xl border border-white/15 animate-in fade-in slide-in-from-top-2">
+              <div className="flex justify-between items-center mb-2.5">
+                <p className="text-[10px] text-vnl-accent uppercase tracking-widest font-bold">Seleccionar Jugador</p>
+                <button onClick={() => setSelectedAction(null)} className="text-[11px] text-slate-400 font-bold uppercase hover:text-white px-2 py-1">Cancelar</button>
               </div>
-              <div className="grid grid-cols-4 md:grid-cols-5 gap-1 md:gap-2 max-h-32 md:max-h-48 overflow-y-auto pr-1 scrollbar-thin scrollbar-thumb-white/20 scrollbar-track-transparent">
+              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-1.5 md:gap-2 max-h-44 overflow-y-auto pr-1">
                 {players.map(p => (
                   <button
                     key={p.id}
@@ -269,11 +272,11 @@ export const ScoreControl: React.FC<ScoreControlProps> = ({
                       onPoint(teamId, selectedAction, p.id);
                       setSelectedAction(null);
                     }}
-                    className="bg-white/5 border border-white/10 hover:bg-vnl-accent hover:text-black hover:border-vnl-accent text-white font-black py-1.5 md:py-2 text-[9px] md:text-sm rounded transition flex flex-col items-center justify-center truncate"
+                    className="min-h-[44px] bg-white/5 border border-white/10 hover:bg-vnl-accent hover:text-black hover:border-vnl-accent text-white font-black py-2 text-xs md:text-sm rounded-lg transition flex flex-col items-center justify-center truncate active:scale-95"
                     title={p.name}
                   >
                     <span>#{p.number}</span>
-                    <span className="text-[7px] md:text-[9px] font-normal opacity-70 truncate w-full text-center px-1">{p.name.split(' ')[0]}</span>
+                    <span className="text-[9px] font-normal opacity-75 truncate w-full text-center px-1">{p.name.split(' ')[0]}</span>
                   </button>
                 ))}
               </div>

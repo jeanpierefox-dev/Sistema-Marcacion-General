@@ -173,7 +173,45 @@ export interface LiveMatchState {
     };
     timeoutCameraActive?: boolean;
     timeoutCameraTeam?: 'teamA' | 'teamB' | 'both';
+    roulette?: RouletteState;
+    scoreSyncCode?: string;
+    scoreSyncActive?: boolean;
   };
+}
+
+export interface RouletteState {
+  syncCode?: string;
+  isVisibleOnTV: boolean;
+  title: string;
+  items: string[];
+  isSpinning: boolean;
+  targetIndex?: number;
+  winner?: string | null;
+  spinTrigger?: number;
+  rotationDeg?: number;
+  updatedAt?: number | string;
+}
+
+export interface SyncedScoreboardPayload {
+  code: string;
+  matchId: string;
+  tournamentName: string;
+  tournamentLogo?: string;
+  status: 'warmup' | 'playing' | 'paused' | 'finished_set' | 'finished';
+  currentSet: number;
+  scoreA: number;
+  scoreB: number;
+  setsWonA: number;
+  setsWonB: number;
+  sets: { scoreA: number; scoreB: number }[];
+  servingTeamId: string;
+  timeoutsA: number;
+  timeoutsB: number;
+  substitutionsA: number;
+  substitutionsB: number;
+  teamA: { id: string; name: string; logoUrl?: string; color?: string };
+  teamB: { id: string; name: string; logoUrl?: string; color?: string };
+  updatedAt: number | string;
 }
 
 export interface VarChallengeState {
