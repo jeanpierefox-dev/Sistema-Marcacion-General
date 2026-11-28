@@ -102,7 +102,7 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
         }
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, `app_state/${path}`);
+        console.warn(`Firestore listener warning (app_state/${path}):`, error?.message || error);
       }
     );
     return unsubscribe;
@@ -161,24 +161,71 @@ export const checkForSyncLink = () => {
 };
 
 // --- CROSS-PAGE CODE SYNC (SCOREBOARD & ROULETTE) ---
-export const sanitizeSyncCode = (raw: string): string => {
-  let trimmed = (raw || '').trim();
-  // Support pasting a full URL with query params (?syncScore=..., ?code=..., ?ruleta=...)
-  if (trimmed.includes('http') || trimmed.includes('?')) {
+export const isHttpUrl = (raw: string): boolean => {
+  return /^https?:\/\//i.test((raw || '').trim());
+};
+
+export const extractSyncCodeFromUrl = (raw: string): string | null => {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return null;
+  if (trimmed.includes('http') || trimmed.includes('?') || trimmed.includes('#')) {
     try {
       const urlObj = new URL(trimmed.startsWith('http') ? trimmed : `${window.location.origin}/${trimmed.replace(/^\//, '')}`);
       const paramCode =
         urlObj.searchParams.get('syncScore') ||
+        urlObj.searchParams.get('scoreCode') ||
+        urlObj.searchParams.get('marcador') ||
         urlObj.searchParams.get('ruleta') ||
         urlObj.searchParams.get('roulette') ||
         urlObj.searchParams.get('code') ||
-        urlObj.searchParams.get('sync');
-      if (paramCode) trimmed = paramCode;
+        urlObj.searchParams.get('sync') ||
+        urlObj.searchParams.get('id') ||
+        urlObj.searchParams.get('room') ||
+        urlObj.searchParams.get('sala') ||
+        urlObj.searchParams.get('wheel') ||
+        urlObj.searchParams.get('session');
+      if (paramCode) {
+        return paramCode.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40).toUpperCase() || null;
+      }
+      if (urlObj.hash && urlObj.hash.length > 1) {
+        const hashVal = urlObj.hash.replace(/^#/, '');
+        const hashMatch = hashVal.match(/(?:syncScore|ruleta|roulette|code|sync)=([^&]+)/i);
+        const rawHash = hashMatch ? hashMatch[1] : hashVal;
+        const cleanHash = rawHash.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40).toUpperCase();
+        if (cleanHash && cleanHash.length >= 3) return cleanHash;
+      }
+      // If it's a pure external webpage URL with no sync param, do not fabricate a code from domain name
+      if (isHttpUrl(trimmed)) {
+        const segments = urlObj.pathname.split('/').filter(Boolean);
+        const lastSeg = segments[segments.length - 1] || '';
+        if (/^(MRC|RUL)-[A-Z0-9_-]{3,}$/i.test(lastSeg)) {
+          return lastSeg.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40).toUpperCase();
+        }
+        return null;
+      }
     } catch {
-      // Fallback to raw string cleanup
+      if (isHttpUrl(trimmed)) return null;
     }
   }
-  return trimmed.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48).toUpperCase();
+  const normalized = trimmed.replace(/^(MRC|RUL)\s+([A-Z0-9_-]{3,})$/i, '$1-$2');
+  const clean = normalized.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40).toUpperCase();
+  return clean || null;
+};
+
+export const sanitizeSyncCode = (raw: string): string => {
+  return extractSyncCodeFromUrl(raw) || '';
+};
+
+export const getShareableOrigins = (): { currentOrigin: string; sharedOrigin: string; isDevPreview: boolean } => {
+  if (typeof window === 'undefined') {
+    return { currentOrigin: '', sharedOrigin: '', isDevPreview: false };
+  }
+  const currentOrigin = window.location.origin;
+  const isDevPreview = window.location.hostname.startsWith('ais-dev-');
+  const sharedOrigin = isDevPreview
+    ? currentOrigin.replace('://ais-dev-', '://ais-pre-')
+    : currentOrigin;
+  return { currentOrigin, sharedOrigin, isDevPreview };
 };
 
 export const generateShortSyncCode = (prefix: string = 'MRC'): string => {
@@ -190,43 +237,83 @@ export const generateShortSyncCode = (prefix: string = 'MRC'): string => {
   return `${prefix}-${suffix}`;
 };
 
-export const publishScoreSync = async (code: string, payload: any): Promise<void> => {
+const safeLogoForCloud = (logo?: string): string | undefined => {
+  if (!logo) return undefined;
+  // Avoid exceeding Firestore 1MB doc limit if someone uploaded an uncompressed raw image
+  if (logo.startsWith('data:') && logo.length > 220000) return undefined;
+  return logo;
+};
+
+export const publishScoreSync = async (
+  code: string,
+  payload: any,
+  webhookUrl?: string
+): Promise<{ ok: boolean; error?: string }> => {
   const cleanCode = sanitizeSyncCode(code);
-  if (!cleanCode) return;
+  if (!cleanCode) return { ok: false, error: 'Código inválido' };
   const docId = `score_sync_${cleanCode}`;
+  const safePayload = {
+    ...payload,
+    tournamentLogo: safeLogoForCloud(payload?.tournamentLogo),
+    teamA: payload?.teamA ? { ...payload.teamA, logoUrl: safeLogoForCloud(payload.teamA.logoUrl) } : payload?.teamA,
+    teamB: payload?.teamB ? { ...payload.teamB, logoUrl: safeLogoForCloud(payload.teamB.logoUrl) } : payload?.teamB,
+  };
+
   try {
-    // 1. BroadcastChannel for instant same-browser tab sync
     if (typeof BroadcastChannel !== 'undefined') {
       const ch = new BroadcastChannel(`jsport_score_${cleanCode}`);
-      ch.postMessage(payload);
+      ch.postMessage(safePayload);
       ch.close();
     }
   } catch {}
+
   try {
-    // 2. Local server API for external REST/CORS consumers
     fetch(`/api/sync/score/${encodeURIComponent(cleanCode)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(safePayload),
     }).catch(() => {});
   } catch {}
-  // 3. Firestore cloud sync (app_state collection)
-  await pushData(docId, payload);
+
+  if (webhookUrl && isHttpUrl(webhookUrl)) {
+    try {
+      fetch(webhookUrl.trim(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(safePayload),
+      }).catch(() => {});
+    } catch {}
+  }
+
+  try {
+    await pushData(docId, safePayload);
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Error al sincronizar en Firestore' };
+  }
 };
 
 export const subscribeScoreSync = <T>(code: string, onData: (data: T | null) => void): (() => void) => {
   const cleanCode = sanitizeSyncCode(code);
-  if (!cleanCode) return () => {};
-  const docId = `score_sync_${cleanCode}`;
+  const rawId = (code || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  if (!cleanCode && !rawId) return () => {};
   let active = true;
 
-  const unsubFirestore = syncData<T>(docId, (data) => {
-    if (active && data) onData(data);
-  });
+  const unsubPrefixed = cleanCode
+    ? syncData<T>(`score_sync_${cleanCode}`, (data) => {
+        if (active && data) onData(data);
+      })
+    : () => {};
+
+  const unsubDirect = rawId && rawId !== `score_sync_${cleanCode}`
+    ? syncData<T>(rawId, (data) => {
+        if (active && data) onData(data);
+      })
+    : () => {};
 
   let ch: BroadcastChannel | null = null;
   try {
-    if (typeof BroadcastChannel !== 'undefined') {
+    if (typeof BroadcastChannel !== 'undefined' && cleanCode) {
       ch = new BroadcastChannel(`jsport_score_${cleanCode}`);
       ch.onmessage = (ev) => {
         if (active && ev.data) onData(ev.data as T);
@@ -234,7 +321,21 @@ export const subscribeScoreSync = <T>(code: string, onData: (data: T | null) => 
     }
   } catch {}
 
+  let es: EventSource | null = null;
+  try {
+    if (typeof EventSource !== 'undefined' && cleanCode) {
+      es = new EventSource(`/api/sync/score/${encodeURIComponent(cleanCode)}/stream`);
+      es.onmessage = (ev) => {
+        if (!active || !ev.data) return;
+        try {
+          onData(JSON.parse(ev.data) as T);
+        } catch {}
+      };
+    }
+  } catch {}
+
   const fetchLatest = () => {
+    if (!cleanCode) return;
     fetch(`/api/sync/score/${encodeURIComponent(cleanCode)}`)
       .then(r => (r.ok ? r.json() : null))
       .then(d => { if (active && d) onData(d as T); })
@@ -246,14 +347,16 @@ export const subscribeScoreSync = <T>(code: string, onData: (data: T | null) => 
   return () => {
     active = false;
     clearInterval(pollTimer);
-    unsubFirestore();
+    unsubPrefixed();
+    unsubDirect();
     try { ch?.close(); } catch {}
+    try { es?.close(); } catch {}
   };
 };
 
-export const publishRouletteSync = async (code: string, payload: any): Promise<void> => {
+export const publishRouletteSync = async (code: string, payload: any): Promise<{ ok: boolean; error?: string }> => {
   const cleanCode = sanitizeSyncCode(code);
-  if (!cleanCode) return;
+  if (!cleanCode) return { ok: false, error: 'Código inválido' };
   const docId = `roulette_sync_${cleanCode}`;
   try {
     if (typeof BroadcastChannel !== 'undefined') {
@@ -269,7 +372,12 @@ export const publishRouletteSync = async (code: string, payload: any): Promise<v
       body: JSON.stringify(payload),
     }).catch(() => {});
   } catch {}
-  await pushData(docId, payload);
+  try {
+    await pushData(docId, payload);
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Error al sincronizar ruleta' };
+  }
 };
 
 export const subscribeRouletteSync = <T>(code: string, onData: (data: T | null) => void): (() => void) => {
@@ -278,7 +386,6 @@ export const subscribeRouletteSync = <T>(code: string, onData: (data: T | null) 
   if (!cleanCode && !rawId) return () => {};
   let active = true;
 
-  // Listen to both `roulette_sync_<CODE>` and raw `<code/docId>` in app_state so external pages work flexibly
   const unsubPrefixed = cleanCode
     ? syncData<T>(`roulette_sync_${cleanCode}`, (data) => {
         if (active && data) onData(data);
@@ -301,13 +408,28 @@ export const subscribeRouletteSync = <T>(code: string, onData: (data: T | null) 
     }
   } catch {}
 
-  const pollTimer = setInterval(() => {
+  let es: EventSource | null = null;
+  try {
+    if (typeof EventSource !== 'undefined' && cleanCode) {
+      es = new EventSource(`/api/sync/roulette/${encodeURIComponent(cleanCode)}/stream`);
+      es.onmessage = (ev) => {
+        if (!active || !ev.data) return;
+        try {
+          onData(JSON.parse(ev.data) as T);
+        } catch {}
+      };
+    }
+  } catch {}
+
+  const fetchLatest = () => {
     if (!active || !cleanCode) return;
     fetch(`/api/sync/roulette/${encodeURIComponent(cleanCode)}`)
       .then(r => (r.ok ? r.json() : null))
       .then(d => { if (active && d) onData(d as T); })
       .catch(() => {});
-  }, 3000);
+  };
+  fetchLatest();
+  const pollTimer = setInterval(fetchLatest, 2500);
 
   return () => {
     active = false;
@@ -315,6 +437,58 @@ export const subscribeRouletteSync = <T>(code: string, onData: (data: T | null) 
     unsubDirect();
     clearInterval(pollTimer);
     try { ch?.close(); } catch {}
+    try { es?.close(); } catch {}
   };
+};
+
+export interface ExternalRouletteResponse {
+  kind: 'json' | 'html' | 'image' | 'error';
+  frameAllowed?: boolean;
+  title?: string;
+  imageUrl?: string;
+  winner?: string | null;
+  isSpinning?: boolean;
+  items?: string[];
+  data?: any;
+}
+
+export const fetchExternalRouletteData = async (url: string): Promise<ExternalRouletteResponse> => {
+  if (!isHttpUrl(url)) return { kind: 'error' };
+  if (/\.(png|jpe?g|webp|gif|svg)(\?.*)?$/i.test(url.trim())) {
+    return { kind: 'image', frameAllowed: true, imageUrl: url.trim() };
+  }
+  try {
+    const proxy = await fetch(`/api/sync/fetch-external?url=${encodeURIComponent(url)}`);
+    if (proxy.ok) {
+      const res = await proxy.json();
+      return {
+        kind: res.kind || 'html',
+        frameAllowed: typeof res.frameAllowed === 'boolean' ? res.frameAllowed : true,
+        title: res.title,
+        imageUrl: res.imageUrl,
+        winner: res.winner ?? null,
+        isSpinning: Boolean(res.isSpinning),
+        items: Array.isArray(res.items) ? res.items : undefined,
+        data: res.data,
+      };
+    }
+  } catch {}
+  try {
+    const direct = await fetch(url, { headers: { Accept: 'application/json' } });
+    const ct = direct.headers.get('content-type') || '';
+    if (direct.ok && ct.includes('application/json')) {
+      const jsonData = await direct.json();
+      return {
+        kind: 'json',
+        frameAllowed: true,
+        data: jsonData,
+        title: jsonData?.title || jsonData?.name,
+        imageUrl: jsonData?.imageUrl || jsonData?.image || jsonData?.wheelImage,
+        winner: jsonData?.winner || jsonData?.ganador || jsonData?.result || null,
+        isSpinning: Boolean(jsonData?.isSpinning || jsonData?.spinning),
+      };
+    }
+  } catch {}
+  return { kind: 'html', frameAllowed: true };
 };
 

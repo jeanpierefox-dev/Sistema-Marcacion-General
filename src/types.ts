@@ -176,14 +176,20 @@ export interface LiveMatchState {
     roulette?: RouletteState;
     scoreSyncCode?: string;
     scoreSyncActive?: boolean;
+    scoreWebhookUrl?: string;
   };
 }
 
 export interface RouletteState {
   syncCode?: string;
+  externalUrl?: string;
+  imageUrl?: string;
+  frameAllowed?: boolean;
+  displayMode?: 'wheel' | 'embed' | 'image';
   isVisibleOnTV: boolean;
   title: string;
   items: string[];
+  spunData?: Record<string, any> | string[];
   isSpinning: boolean;
   targetIndex?: number;
   winner?: string | null;

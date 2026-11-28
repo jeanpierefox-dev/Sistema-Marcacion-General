@@ -16,7 +16,6 @@ import { TournamentBracket } from './components/TournamentBracket';
 import { ProfileEditor } from './components/ProfileEditor';
 import { StreamGuideModal } from './components/StreamGuideModal';
 import { ImageSelectorModal } from './components/ImageSelectorModal';
-import { QRCodeSVG } from 'qrcode.react';
 import { 
   Tournament, Team, LiveMatchState, 
   Player, PlayerRole, MatchSet, RequestItem, User, MatchConfig,
@@ -25,8 +24,9 @@ import {
 import { generateSmartFixture, generateBasicFixture } from './services/geminiService';
 import { 
   initCloud, syncData, pushData, loadConfig, checkForSyncLink, resetCloudData,
-  sanitizeSyncCode, generateShortSyncCode, publishScoreSync, subscribeScoreSync,
-  publishRouletteSync, subscribeRouletteSync
+  sanitizeSyncCode, extractSyncCodeFromUrl, isHttpUrl,
+  generateShortSyncCode, publishScoreSync, subscribeScoreSync,
+  subscribeRouletteSync, fetchExternalRouletteData
 } from './services/cloud';
 
 // --- HELPERS ---
@@ -68,6 +68,7 @@ export const App: React.FC = () => {
   // Check for 'view', 'var', 'syncScore', or 'ruleta' params in URL on mount
   useEffect(() => {
       const params = new URLSearchParams(window.location.search);
+      const hashStr = window.location.hash || '';
       const viewMatchId = params.get('view');
       if (viewMatchId) {
           // Create a temporary guest viewer user
@@ -78,15 +79,34 @@ export const App: React.FC = () => {
       if (varParam) {
           setIsTransmitterMode(true);
       }
-      const syncScoreParam = params.get('syncScore') || params.get('scoreCode');
-      if (syncScoreParam) {
-          const clean = sanitizeSyncCode(syncScoreParam);
-          if (clean) setSyncedScoreViewCode(clean);
+      const hashRuleta = hashStr.match(/(?:ruleta|roulette)=([^&]+)/i)?.[1] || '';
+      const hashScore = hashStr.match(/(?:syncScore|scoreCode|marcador)=([^&]+)/i)?.[1] || '';
+      const hashGeneric = hashStr.match(/(?:^#|&)(?:sync|code)=([^&]+)/i)?.[1] || '';
+
+      const rawRuleta = params.get('ruleta') || params.get('roulette') || hashRuleta;
+      const rawScore = params.get('syncScore') || params.get('scoreCode') || params.get('marcador') || hashScore;
+      const rawGeneric = params.get('sync') || params.get('code') || hashGeneric;
+
+      if (rawRuleta) {
+          const clean = extractSyncCodeFromUrl(rawRuleta) || sanitizeSyncCode(rawRuleta);
+          if (clean) {
+              setSyncedRouletteViewCode(clean);
+              setRouletteCodeInput(clean);
+          }
       }
-      const ruletaParam = params.get('ruleta') || params.get('roulette');
-      if (ruletaParam) {
-          const clean = sanitizeSyncCode(ruletaParam);
-          if (clean) setRouletteCodeInput(clean);
+      if (rawScore) {
+          const clean = extractSyncCodeFromUrl(rawScore) || sanitizeSyncCode(rawScore);
+          if (clean) setSyncedScoreViewCode(clean);
+      } else if (!rawRuleta && rawGeneric) {
+          const clean = extractSyncCodeFromUrl(rawGeneric) || sanitizeSyncCode(rawGeneric);
+          if (clean) {
+              if (clean.startsWith('RUL-')) {
+                  setSyncedRouletteViewCode(clean);
+                  setRouletteCodeInput(clean);
+              } else {
+                  setSyncedScoreViewCode(clean);
+              }
+          }
       }
   }, []);
 
@@ -169,12 +189,16 @@ export const App: React.FC = () => {
   const [showScoreSyncModal, setShowScoreSyncModal] = useState(false);
   const [syncedScoreViewCode, setSyncedScoreViewCode] = useState<string | null>(null);
   const [syncedScorePayload, setSyncedScorePayload] = useState<SyncedScoreboardPayload | null>(null);
+  const [scoreSyncStatus, setScoreSyncStatus] = useState<{ ok: boolean; at: string; error?: string } | null>(null);
   const [copiedSyncToast, setCopiedSyncToast] = useState<string | null>(null);
   const [showRouletteModal, setShowRouletteModal] = useState(false);
+  const [syncedRouletteViewCode, setSyncedRouletteViewCode] = useState<string | null>(null);
+  const [syncedRoulettePayload, setSyncedRoulettePayload] = useState<RouletteState | null>(null);
   const [rouletteCodeInput, setRouletteCodeInput] = useState('');
-  const [rouletteTitleInput, setRouletteTitleInput] = useState('SORTEO EN VIVO');
-  const [rouletteItemsText, setRouletteItemsText] = useState('Premio Sorpresa\nBalón Oficial\nCamiseta Torneo\nPase Libre\nBebida Deportiva\nOtro Giro');
+  const [rouletteImageInput, setRouletteImageInput] = useState('');
   const [rouletteSyncStatus, setRouletteSyncStatus] = useState<'idle' | 'listening' | 'synced'>('idle');
+  const [rouletteConnectError, setRouletteConnectError] = useState<string | null>(null);
+  const [rouletteLoadingLink, setRouletteLoadingLink] = useState(false);
   const [showCloudConfig, setShowCloudConfig] = useState(false);
   const [isCloudConnected, setIsCloudConnected] = useState(false);
 
@@ -296,48 +320,87 @@ export const App: React.FC = () => {
       return () => unsub();
   }, [syncedScoreViewCode]);
 
-  // --- AUTO-PUBLISH SCOREBOARD DATA TO SYNC CODE (ONLY SCORING DATA) ---
+  // --- STANDALONE SYNCED ROULETTE SUBSCRIBER ---
   useEffect(() => {
-      const code = liveMatch?.tvSettings?.scoreSyncCode;
-      const isActive = liveMatch?.tvSettings?.scoreSyncActive;
-      if (!liveMatch || !activeTournament || !isActive || !code) return;
+      if (!syncedRouletteViewCode) {
+          setSyncedRoulettePayload(null);
+          return;
+      }
+      const unsub = subscribeRouletteSync<RouletteState>(syncedRouletteViewCode, (data) => {
+          if (data) setSyncedRoulettePayload(data);
+      });
+      return () => unsub();
+  }, [syncedRouletteViewCode]);
 
-      const fixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
-      const tA = activeTournament.teams?.find(t => t.id === fixture?.teamAId);
-      const tB = activeTournament.teams?.find(t => t.id === fixture?.teamBId);
-      if (!tA || !tB) return;
+  // Helper to build scoreboard sync payload reliably with fallback teams
+  const buildScoreSyncPayload = (match: LiveMatchState, code: string): SyncedScoreboardPayload => {
+      const fixture = activeTournament?.fixtures?.find(f => f.id === match.matchId);
+      const allKnownTeams = [...(activeTournament?.teams || []), ...registeredTeams];
+      const tA = allKnownTeams.find(t => t.id === fixture?.teamAId) || {
+          id: fixture?.teamAId || 'A',
+          name: 'Equipo A',
+          logoUrl: '',
+          color: '#06b6d4',
+      };
+      const tB = allKnownTeams.find(t => t.id === fixture?.teamBId) || {
+          id: fixture?.teamBId || 'B',
+          name: 'Equipo B',
+          logoUrl: '',
+          color: '#f43f5e',
+      };
 
       let setsWonA = 0;
       let setsWonB = 0;
-      (liveMatch.sets || []).forEach((s, idx) => {
-          if (idx + 1 < liveMatch.currentSet || liveMatch.status === 'finished') {
+      (match.sets || []).forEach((s, idx) => {
+          if (idx + 1 < match.currentSet || match.status === 'finished') {
               if (s.scoreA > s.scoreB) setsWonA++;
               else if (s.scoreB > s.scoreA) setsWonB++;
           }
       });
 
-      const payload: SyncedScoreboardPayload = {
+      return {
           code,
-          matchId: liveMatch.matchId,
-          tournamentName: activeTournament.name,
-          tournamentLogo: activeTournament.logoUrl,
-          currentSet: liveMatch.currentSet,
-          status: liveMatch.status,
-          scoreA: liveMatch.scoreA,
-          scoreB: liveMatch.scoreB,
+          matchId: match.matchId,
+          tournamentName: activeTournament?.name || 'Marcador Oficial en Vivo',
+          tournamentLogo: activeTournament?.logoUrl,
+          currentSet: match.currentSet,
+          status: match.status,
+          scoreA: match.scoreA,
+          scoreB: match.scoreB,
           setsWonA,
           setsWonB,
-          sets: (liveMatch.sets || []).map(s => ({ scoreA: s.scoreA, scoreB: s.scoreB })),
-          servingTeamId: liveMatch.servingTeamId,
-          timeoutsA: liveMatch.timeoutsA,
-          timeoutsB: liveMatch.timeoutsB,
-          substitutionsA: liveMatch.substitutionsA,
-          substitutionsB: liveMatch.substitutionsB,
+          sets: (match.sets || []).map(s => ({ scoreA: s.scoreA, scoreB: s.scoreB })),
+          servingTeamId: match.servingTeamId,
+          timeoutsA: match.timeoutsA,
+          timeoutsB: match.timeoutsB,
+          substitutionsA: match.substitutionsA,
+          substitutionsB: match.substitutionsB,
           teamA: { id: tA.id, name: tA.name, logoUrl: tA.logoUrl, color: tA.color },
           teamB: { id: tB.id, name: tB.name, logoUrl: tB.logoUrl, color: tB.color },
           updatedAt: Date.now(),
       };
-      publishScoreSync(code, payload).catch(() => {});
+  };
+
+  // --- AUTO-PUBLISH SCOREBOARD DATA TO SYNC CODE (ONLY SCORING DATA) ---
+  useEffect(() => {
+      const code = liveMatch?.tvSettings?.scoreSyncCode;
+      const isActive = liveMatch?.tvSettings?.scoreSyncActive;
+      if (!liveMatch || !isActive || !code) return;
+
+      const payload = buildScoreSyncPayload(liveMatch, code);
+      let cancelled = false;
+      publishScoreSync(code, payload, liveMatch.tvSettings?.scoreWebhookUrl)
+          .then((res) => {
+              if (!cancelled) {
+                  setScoreSyncStatus({ ok: res.ok, at: new Date().toLocaleTimeString(), error: res.error });
+              }
+          })
+          .catch((err: any) => {
+              if (!cancelled) {
+                  setScoreSyncStatus({ ok: false, at: new Date().toLocaleTimeString(), error: err?.message || 'Error de conexión' });
+              }
+          });
+      return () => { cancelled = true; };
   }, [
       liveMatch?.matchId,
       liveMatch?.currentSet,
@@ -352,6 +415,7 @@ export const App: React.FC = () => {
       liveMatch?.sets,
       liveMatch?.tvSettings?.scoreSyncActive,
       liveMatch?.tvSettings?.scoreSyncCode,
+      liveMatch?.tvSettings?.scoreWebhookUrl,
       activeTournament?.id,
   ]);
 
@@ -381,13 +445,17 @@ export const App: React.FC = () => {
               const mergedItems = parsedItems.length > 0 ? parsedItems : (cur?.items || ['Opción 1', 'Opción 2']);
               const nextRoulette: RouletteState = {
                   syncCode: activeRouletteSyncCode,
+                  externalUrl: remote.externalUrl ?? cur?.externalUrl,
+                  imageUrl: remote.imageUrl ?? cur?.imageUrl,
+                  frameAllowed: typeof remote.frameAllowed === 'boolean' ? remote.frameAllowed : cur?.frameAllowed,
+                  displayMode: remote.displayMode || cur?.displayMode || (remote.imageUrl ? 'image' : 'embed'),
                   isVisibleOnTV: typeof remote.isVisibleOnTV === 'boolean' ? remote.isVisibleOnTV : (cur?.isVisibleOnTV ?? true),
                   title: remote.title || cur?.title || 'RULETA SINCRONIZADA',
                   items: mergedItems,
                   isSpinning: Boolean(remote.isSpinning),
                   targetIndex: typeof remote.targetIndex === 'number' ? remote.targetIndex : cur?.targetIndex,
                   rotationDeg: typeof remote.rotationDeg === 'number' ? remote.rotationDeg : (cur?.rotationDeg || 0),
-                  winner: remote.winner ?? cur?.winner ?? null,
+                  winner: remote.winner ?? remote.ganador ?? cur?.winner ?? null,
                   spinTrigger: remote.spinTrigger ?? cur?.spinTrigger ?? Date.now(),
                   updatedAt: remote.updatedAt || Date.now(),
               };
@@ -404,6 +472,95 @@ export const App: React.FC = () => {
       });
       return () => unsub();
   }, [activeRouletteSyncCode]);
+
+  // Poll external roulette link periodically for spun data, image, and winner updates
+  const activeRouletteExternalUrl = liveMatch?.tvSettings?.roulette?.externalUrl || '';
+  const activeRouletteVisible = Boolean(liveMatch?.tvSettings?.roulette?.isVisibleOnTV);
+  useEffect(() => {
+      if (!activeRouletteExternalUrl || (!activeRouletteVisible && !showRouletteModal)) return;
+      let cancelled = false;
+      const pollExternal = async () => {
+          try {
+              const res = await fetchExternalRouletteData(activeRouletteExternalUrl);
+              if (cancelled || res.kind === 'error') return;
+              setLiveMatch(prev => {
+                  if (!prev || !prev.tvSettings?.roulette) return prev;
+                  const cur = prev.tvSettings.roulette;
+                  const nextWinner = res.winner !== undefined && res.winner !== null && res.winner !== '' ? String(res.winner) : cur.winner ?? null;
+                  const nextItems = res.items && res.items.length > 0 ? res.items : cur.items;
+                  const nextImage = res.imageUrl || cur.imageUrl;
+                  const nextTitle = res.title || cur.title;
+                  const nextSpinning = typeof res.isSpinning === 'boolean' ? res.isSpinning : cur.isSpinning;
+                  if (
+                      nextWinner === (cur.winner ?? null) &&
+                      nextImage === cur.imageUrl &&
+                      nextTitle === cur.title &&
+                      nextSpinning === cur.isSpinning &&
+                      JSON.stringify(nextItems) === JSON.stringify(cur.items)
+                  ) {
+                      return prev;
+                  }
+                  setRouletteSyncStatus('synced');
+                  const updated: LiveMatchState = {
+                      ...prev,
+                      tvSettings: {
+                          ...(prev.tvSettings || { style: 'horizontal' }),
+                          roulette: {
+                              ...cur,
+                              title: nextTitle,
+                              imageUrl: nextImage,
+                              items: nextItems,
+                              winner: nextWinner,
+                              isSpinning: nextSpinning,
+                              updatedAt: Date.now(),
+                          },
+                      },
+                  };
+                  pushData('liveMatch', updated).catch(() => {});
+                  return updated;
+              });
+          } catch {}
+      };
+      const timer = setInterval(pollExternal, 2500);
+      return () => { cancelled = true; clearInterval(timer); };
+  }, [activeRouletteExternalUrl, activeRouletteVisible, showRouletteModal]);
+
+  // Listen for postMessage events from embedded external roulette pages
+  useEffect(() => {
+      const onMessage = (ev: MessageEvent) => {
+          if (!ev.data || typeof ev.data !== 'object') return;
+          const d = ev.data as any;
+          if (d.type === 'ROULETTE_RESULT' || d.type === 'ROULETTE_STATE' || d.rouletteWinner || d.winner || d.ganador) {
+              const winnerName = d.winner || d.ganador || d.rouletteWinner || d.result;
+              const extItems = Array.isArray(d.items)
+                  ? d.items.map(String)
+                  : Array.isArray(d.options)
+                      ? d.options.map(String)
+                      : undefined;
+              const extImage = d.imageUrl || d.image || d.wheelImage;
+              setLiveMatch(prev => {
+                  if (!prev || !prev.tvSettings?.roulette) return prev;
+                  const nextRoulette: RouletteState = {
+                      ...prev.tvSettings.roulette,
+                      ...(extItems && extItems.length > 0 ? { items: extItems } : {}),
+                      ...(extImage ? { imageUrl: String(extImage) } : {}),
+                      ...(d.title ? { title: String(d.title) } : {}),
+                      ...(typeof d.isSpinning === 'boolean' ? { isSpinning: d.isSpinning } : {}),
+                      ...(winnerName ? { winner: String(winnerName), isSpinning: false } : {}),
+                      updatedAt: Date.now(),
+                  };
+                  const updated: LiveMatchState = {
+                      ...prev,
+                      tvSettings: { ...(prev.tvSettings || { style: 'horizontal' }), roulette: nextRoulette },
+                  };
+                  pushData('liveMatch', updated).catch(() => {});
+                  return updated;
+              });
+          }
+      };
+      window.addEventListener('message', onMessage);
+      return () => window.removeEventListener('message', onMessage);
+  }, []);
 
   // --- VIEWER AUTO-SYNC LOGIC ---
   useEffect(() => {
@@ -1578,6 +1735,101 @@ export const App: React.FC = () => {
       );
   }
 
+  // --- STANDALONE SYNCHRONIZED ROULETTE RECEIVER VIEW (IMAGE / EXTERNAL DATA + WINNER) ---
+  if (syncedRouletteViewCode) {
+      const r = syncedRoulettePayload;
+      const items = Array.isArray(r?.items) ? r.items.filter(Boolean) : [];
+      return (
+          <div className="min-h-screen bg-[#060913] text-white flex flex-col justify-between p-4 sm:p-8 relative overflow-hidden">
+              <div className="relative z-10 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4">
+                  <div>
+                      <div className="flex items-center gap-2">
+                          <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
+                          <span className="text-[11px] font-mono font-bold uppercase tracking-widest text-amber-300">
+                              Ruleta Externa • {syncedRouletteViewCode}
+                          </span>
+                      </div>
+                      <h1 className="text-xl sm:text-2xl font-black uppercase italic tracking-tight text-white">
+                          🎡 {r?.title || 'Ruleta Conectada'}
+                      </h1>
+                  </div>
+                  <button
+                      onClick={() => {
+                          setSyncedRouletteViewCode(null);
+                          if (window.location.search.includes('ruleta') || window.location.search.includes('roulette')) {
+                              window.history.replaceState({}, '', window.location.pathname);
+                          }
+                      }}
+                      className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-xs font-bold uppercase tracking-wider min-h-[42px]"
+                  >
+                      ✕ Salir
+                  </button>
+              </div>
+
+              <div className="relative z-10 my-auto py-6 w-full max-w-3xl mx-auto">
+                  {!r ? (
+                      <div className="bg-slate-900/70 border border-amber-500/30 rounded-3xl p-8 text-center space-y-3">
+                          <div className="text-3xl animate-pulse">🎡</div>
+                          <p className="text-sm font-bold text-slate-300">
+                              Esperando datos de la ruleta externa (<span className="text-amber-300 font-mono">{syncedRouletteViewCode}</span>)...
+                          </p>
+                      </div>
+                  ) : r.displayMode === 'embed' && r.externalUrl ? (
+                      <div className="bg-slate-900/90 border border-amber-500/40 rounded-3xl overflow-hidden shadow-2xl">
+                          <div className="flex items-center justify-between px-4 py-2.5 bg-amber-500/15 border-b border-amber-500/30">
+                              <span className="text-xs font-bold text-amber-300 truncate">{r.externalUrl}</span>
+                              <a href={r.externalUrl} target="_blank" rel="noopener noreferrer" className="px-3 py-1 rounded-lg bg-amber-400 text-slate-950 text-xs font-black uppercase">
+                                  ↗ Abrir
+                              </a>
+                          </div>
+                          <iframe src={r.externalUrl} title="Ruleta Externa" className="w-full h-[460px] bg-slate-950 border-0" />
+                          {r.winner && (
+                              <div className="bg-amber-500/20 border-t border-amber-400/50 p-4 text-center">
+                                  <span className="text-[10px] font-bold uppercase text-amber-300 block">🏆 Ganador</span>
+                                  <span className="text-2xl font-black text-white uppercase">{r.winner}</span>
+                              </div>
+                          )}
+                      </div>
+                  ) : (
+                      <div className="bg-slate-900/85 border border-amber-500/35 rounded-3xl p-6 space-y-5 shadow-2xl text-center">
+                          {r.imageUrl && (
+                              <div className="bg-black/40 border border-white/10 rounded-2xl p-3 flex justify-center">
+                                  <img src={r.imageUrl} alt={r.title} className="max-h-[360px] w-auto object-contain rounded-xl" />
+                              </div>
+                          )}
+                          {items.length > 0 && (
+                              <div className="flex flex-wrap justify-center gap-2">
+                                  {items.map((item, idx) => (
+                                      <span
+                                          key={idx}
+                                          className={`px-3 py-1 rounded-lg text-xs font-bold border ${
+                                              r.winner && r.winner.toLowerCase() === item.toLowerCase()
+                                                  ? 'bg-amber-400 text-slate-950 border-amber-300'
+                                                  : 'bg-white/5 text-slate-200 border-white/10'
+                                          }`}
+                                      >
+                                          {item}
+                                      </span>
+                                  ))}
+                              </div>
+                          )}
+                          {r.winner && (
+                              <div className="bg-amber-500/20 border border-amber-400 rounded-2xl p-4">
+                                  <span className="text-[11px] font-bold uppercase tracking-widest text-amber-300 block">🏆 Ganador de la Ruleta</span>
+                                  <span className="text-2xl sm:text-3xl font-black text-white uppercase">{r.winner}</span>
+                              </div>
+                          )}
+                      </div>
+                  )}
+              </div>
+
+              <div className="relative z-10 text-center text-[11px] text-slate-500 font-mono">
+                  Solo visualización • Datos recibidos desde la otra página
+              </div>
+          </div>
+      );
+  }
+
   if (!currentUser) {
       return (
           <Login 
@@ -1595,8 +1847,12 @@ export const App: React.FC = () => {
             onOpenCloudConfig={() => setShowCloudConfig(true)}
             onEnterTransmitter={() => setIsTransmitterMode(true)}
             onOpenScoreSync={(code) => {
-                const clean = sanitizeSyncCode(code);
+                const clean = extractSyncCodeFromUrl(code) || sanitizeSyncCode(code);
                 if (clean) setSyncedScoreViewCode(clean);
+            }}
+            onOpenRouletteSync={(code) => {
+                const clean = extractSyncCodeFromUrl(code) || sanitizeSyncCode(code);
+                if (clean) setSyncedRouletteViewCode(clean);
             }}
           />
       );
@@ -3610,22 +3866,30 @@ export const App: React.FC = () => {
           );
       })()}
 
-      {/* SCOREBOARD SYNC CODE GENERATOR MODAL (SHARES ONLY SCORING DATA) */}
+      {/* SCOREBOARD CONNECTION CODE MODAL (ONLY CODE TO CONNECT FROM ANOTHER PAGE) */}
       {showScoreSyncModal && liveMatch && (() => {
           const activeCode = liveMatch.tvSettings?.scoreSyncCode || '';
           const isSyncOn = Boolean(liveMatch.tvSettings?.scoreSyncActive && activeCode);
-          const shareUrl = activeCode ? `${window.location.origin}/?syncScore=${encodeURIComponent(activeCode)}` : '';
+
+          const publishNow = (codeToUse: string, matchObj: LiveMatchState) => {
+              const payload = buildScoreSyncPayload(matchObj, codeToUse);
+              publishScoreSync(codeToUse, payload)
+                  .then((res) => setScoreSyncStatus({ ok: res.ok, at: new Date().toLocaleTimeString(), error: res.error }))
+                  .catch((err: any) => setScoreSyncStatus({ ok: false, at: new Date().toLocaleTimeString(), error: err?.message || 'Error' }));
+          };
 
           const ensureCodeAndEnable = (forceNew = false) => {
               const code = (!activeCode || forceNew) ? generateShortSyncCode('MRC') : activeCode;
-              updateLiveMatch(prev => prev ? {
-                  ...prev,
+              const nextMatch: LiveMatchState = {
+                  ...liveMatch,
                   tvSettings: {
-                      ...(prev.tvSettings || { style: 'horizontal' }),
+                      ...(liveMatch.tvSettings || { style: 'horizontal' }),
                       scoreSyncCode: code,
                       scoreSyncActive: true,
                   }
-              } : null);
+              };
+              updateLiveMatch(() => nextMatch);
+              publishNow(code, nextMatch);
           };
 
           const toggleSyncActive = () => {
@@ -3633,13 +3897,16 @@ export const App: React.FC = () => {
                   ensureCodeAndEnable(true);
                   return;
               }
-              updateLiveMatch(prev => prev ? {
-                  ...prev,
+              const nextActive = !liveMatch.tvSettings?.scoreSyncActive;
+              const nextMatch: LiveMatchState = {
+                  ...liveMatch,
                   tvSettings: {
-                      ...(prev.tvSettings || { style: 'horizontal' }),
-                      scoreSyncActive: !prev.tvSettings?.scoreSyncActive,
+                      ...(liveMatch.tvSettings || { style: 'horizontal' }),
+                      scoreSyncActive: nextActive,
                   }
-              } : null);
+              };
+              updateLiveMatch(() => nextMatch);
+              if (nextActive) publishNow(activeCode, nextMatch);
           };
 
           const handleCopy = (val: string, label: string) => {
@@ -3653,28 +3920,28 @@ export const App: React.FC = () => {
                   <div className="bg-slate-900 border border-cyan-500/30 rounded-2xl w-full max-w-md p-5 sm:p-6 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto">
                       <div className="flex items-center justify-between border-b border-white/10 pb-3">
                           <div>
-                              <h3 className="text-lg font-black text-white uppercase italic tracking-tight">🔗 Código de Marcación</h3>
-                              <p className="text-[11px] text-slate-400">Comparte exclusivamente puntos, sets y saque en otra página</p>
+                              <h3 className="text-lg font-black text-white uppercase italic tracking-tight">🔗 Código de Conexión</h3>
+                              <p className="text-[11px] text-slate-400">Coloca este código en otra página para mostrar la marcación en vivo</p>
                           </div>
                           <button onClick={() => setShowScoreSyncModal(false)} className="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold">✕</button>
                       </div>
 
                       {!activeCode ? (
                           <div className="text-center py-6 space-y-4">
-                              <p className="text-xs text-slate-300">Genera un código único para sincronizar únicamente los datos de marcación en otro dispositivo o página web.</p>
+                              <p className="text-xs text-slate-300">Genera un código único de conexión para ingresarlo en la otra página y ver la marcación en vivo.</p>
                               <button
                                   onClick={() => ensureCodeAndEnable(true)}
                                   className="w-full py-3.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs uppercase tracking-widest min-h-[46px]"
                               >
-                                  ✨ Generar Código de Marcación
+                                  ✨ Generar Código de Conexión
                               </button>
                           </div>
                       ) : (
                           <>
-                              <div className="bg-black/50 border border-white/10 rounded-xl p-4 flex items-center justify-between gap-3">
+                              <div className="bg-black/50 border border-cyan-500/30 rounded-2xl p-5 flex items-center justify-between gap-3">
                                   <div>
-                                      <span className="text-[10px] font-bold uppercase tracking-widest text-slate-400 block">Código Activo</span>
-                                      <span className="text-2xl font-mono font-black text-cyan-300 tracking-wider">{activeCode}</span>
+                                      <span className="text-[10px] font-bold uppercase tracking-widest text-slate-400 block">Código de Conexión</span>
+                                      <span className="text-3xl font-mono font-black text-cyan-300 tracking-widest select-all">{activeCode}</span>
                                   </div>
                                   <button
                                       onClick={toggleSyncActive}
@@ -3682,43 +3949,59 @@ export const App: React.FC = () => {
                                           isSyncOn ? 'bg-emerald-500 text-slate-950' : 'bg-slate-700 text-slate-300'
                                       }`}
                                   >
-                                      {isSyncOn ? '● Activo' : 'Pausado'}
+                                      {isSyncOn ? '● En Vivo' : 'Pausado'}
                                   </button>
                               </div>
 
-                              <div className="flex flex-col items-center bg-white rounded-xl p-3 w-fit mx-auto">
-                                  <QRCodeSVG value={shareUrl} size={140} />
-                              </div>
+                              {isSyncOn && (
+                                  <div className={`px-3 py-2 rounded-xl border text-[11px] font-bold flex items-center justify-between ${
+                                      scoreSyncStatus?.ok
+                                          ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                                          : scoreSyncStatus?.error
+                                              ? 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+                                              : 'bg-cyan-500/10 border-cyan-500/30 text-cyan-200'
+                                  }`}>
+                                      <span>
+                                          {scoreSyncStatus?.ok
+                                              ? `🟢 Transmitiendo marcación (${scoreSyncStatus.at})`
+                                              : scoreSyncStatus?.error
+                                                  ? `⚠️ Error: ${scoreSyncStatus.error}`
+                                                  : '⏳ Conectando marcación...'}
+                                      </span>
+                                      <button
+                                          onClick={() => publishNow(activeCode, liveMatch)}
+                                          className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] uppercase"
+                                      >
+                                          Reenviar
+                                      </button>
+                                  </div>
+                              )}
 
-                              <div className="grid grid-cols-2 gap-2">
+                              <p className="text-[11px] text-slate-400 text-center bg-black/30 rounded-xl px-3 py-2.5 border border-white/5">
+                                  En la otra página, abre <span className="text-cyan-300 font-bold">«Ver Marcador en Vivo»</span> e ingresa este código para conectarse en tiempo real.
+                              </p>
+
+                              <div className="grid grid-cols-2 gap-2 pt-1">
                                   <button
                                       onClick={() => handleCopy(activeCode, 'Código copiado')}
-                                      className="py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-bold uppercase min-h-[42px]"
+                                      className="py-3 px-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-black uppercase min-h-[44px]"
                                   >
                                       📋 Copiar Código
                                   </button>
                                   <button
-                                      onClick={() => handleCopy(shareUrl, 'Enlace copiado')}
-                                      className="py-2.5 px-3 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold uppercase min-h-[42px]"
+                                      onClick={() => ensureCodeAndEnable(true)}
+                                      className="py-3 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold uppercase min-h-[44px]"
                                   >
-                                      🔗 Copiar Enlace
+                                      🔄 Nuevo Código
                                   </button>
                               </div>
 
-                              <div className="grid grid-cols-2 gap-2 pt-1">
-                                  <button
-                                      onClick={() => ensureCodeAndEnable(true)}
-                                      className="py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold uppercase min-h-[42px]"
-                                  >
-                                      🔄 Regenerar
-                                  </button>
-                                  <button
-                                      onClick={() => { setShowScoreSyncModal(false); setSyncedScoreViewCode(activeCode); }}
-                                      className="py-2.5 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold uppercase min-h-[42px]"
-                                  >
-                                      👁️ Ver Vista Sync
-                                  </button>
-                              </div>
+                              <button
+                                  onClick={() => { setShowScoreSyncModal(false); setSyncedScoreViewCode(activeCode); }}
+                                  className="w-full py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 text-xs font-bold uppercase min-h-[42px]"
+                              >
+                                  👁️ Probar Marcador en Esta Pantalla
+                              </button>
 
                               {copiedSyncToast && (
                                   <p className="text-center text-xs font-bold text-emerald-400">{copiedSyncToast}</p>
@@ -3730,30 +4013,22 @@ export const App: React.FC = () => {
           );
       })()}
 
-      {/* RULETA TV & EXTERNAL SYNC MODAL */}
-      {showRouletteModal && liveMatch && activeTournament && (() => {
+      {/* RULETA EXTERNA EN TV (SOLO TRAE RULETA / IMAGEN Y MUESTRA DATOS GIRADOS + GANADOR) */}
+      {showRouletteModal && liveMatch && (() => {
           const curRoulette = liveMatch.tvSettings?.roulette;
-          const curFixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
-          const curTeamA = activeTournament.teams?.find(t => t.id === curFixture?.teamAId);
-          const curTeamB = activeTournament.teams?.find(t => t.id === curFixture?.teamBId);
-
-          const getParsedItems = () => {
-              const list = rouletteItemsText.split('\n').map(l => l.trim()).filter(Boolean);
-              return list.length >= 2 ? list : ['Opción 1', 'Opción 2'];
-          };
 
           const updateRouletteState = (partial: Partial<RouletteState>) => {
-              const baseItems = curRoulette?.items?.length ? curRoulette.items : getParsedItems();
               const nextState: RouletteState = {
                   syncCode: curRoulette?.syncCode,
+                  externalUrl: curRoulette?.externalUrl,
+                  imageUrl: curRoulette?.imageUrl,
+                  frameAllowed: curRoulette?.frameAllowed,
+                  displayMode: curRoulette?.displayMode || 'image',
                   isVisibleOnTV: curRoulette?.isVisibleOnTV ?? true,
-                  title: curRoulette?.title || rouletteTitleInput || 'RULETA EN VIVO',
-                  items: baseItems,
+                  title: curRoulette?.title || 'Ruleta Externa',
+                  items: curRoulette?.items || [],
                   isSpinning: curRoulette?.isSpinning ?? false,
-                  targetIndex: curRoulette?.targetIndex,
-                  rotationDeg: curRoulette?.rotationDeg ?? 0,
                   winner: curRoulette?.winner ?? null,
-                  spinTrigger: curRoulette?.spinTrigger ?? Date.now(),
                   updatedAt: Date.now(),
                   ...partial,
               };
@@ -3764,67 +4039,70 @@ export const App: React.FC = () => {
                       roulette: nextState,
                   }
               } : null);
-              if (nextState.syncCode) {
-                  publishRouletteSync(nextState.syncCode, nextState).catch(() => {});
+          };
+
+          const handleFetchExternalRoulette = async (overrideUrl?: string) => {
+              const raw = (overrideUrl ?? rouletteCodeInput).trim();
+              if (!raw) return;
+              setRouletteConnectError(null);
+
+              const extractedCode = extractSyncCodeFromUrl(raw);
+              if (extractedCode && !isHttpUrl(raw)) {
+                  updateRouletteState({
+                      syncCode: extractedCode,
+                      externalUrl: undefined,
+                      displayMode: 'image',
+                      isVisibleOnTV: true,
+                  });
+                  return;
+              }
+
+              if (!isHttpUrl(raw)) {
+                  setRouletteConnectError('Pega el enlace completo de la otra página (ej: https://...)');
+                  return;
+              }
+
+              setRouletteLoadingLink(true);
+              try {
+                  const res = await fetchExternalRouletteData(raw);
+                  const manualImage = rouletteImageInput.trim();
+                  const resolvedImage = manualImage || res.imageUrl || curRoulette?.imageUrl;
+                  const frameOk = res.frameAllowed !== false;
+                  const preferredMode: 'image' | 'embed' =
+                      res.kind === 'image' ? 'image' : (resolvedImage ? 'image' : (frameOk ? 'embed' : 'image'));
+
+                  if (res.imageUrl && !manualImage) {
+                      setRouletteImageInput(res.imageUrl);
+                  }
+                  setRouletteSyncStatus('synced');
+                  updateRouletteState({
+                      syncCode: extractedCode || undefined,
+                      externalUrl: raw,
+                      imageUrl: resolvedImage,
+                      frameAllowed: frameOk,
+                      displayMode: preferredMode,
+                      title: res.title || curRoulette?.title || 'Ruleta Externa',
+                      items: res.items && res.items.length > 0 ? res.items : (curRoulette?.items || []),
+                      winner: res.winner ?? curRoulette?.winner ?? null,
+                      isSpinning: Boolean(res.isSpinning),
+                      isVisibleOnTV: true,
+                  });
+              } catch {
+                  setRouletteConnectError('No se pudo leer el enlace externo. Verifica que sea una URL válida.');
+              } finally {
+                  setRouletteLoadingLink(false);
               }
           };
 
-          const handleConnectRouletteCode = () => {
-              const clean = sanitizeSyncCode(rouletteCodeInput);
-              if (!clean) return;
-              updateRouletteState({
-                  syncCode: clean,
-                  isVisibleOnTV: true,
-              });
-          };
-
-          const handleSpinRoulette = () => {
-              const items = curRoulette?.syncCode && curRoulette.items?.length >= 2
-                  ? curRoulette.items
-                  : getParsedItems();
-              const targetIndex = Math.floor(Math.random() * items.length);
-              const sliceDeg = 360 / items.length;
-              const prevDeg = curRoulette?.rotationDeg || 0;
-              // Top pointer sits at 0 deg; slice i center is at i * sliceDeg + sliceDeg/2 clockwise
-              const desiredMod = (360 - ((targetIndex * sliceDeg + sliceDeg / 2) % 360) + 360) % 360;
-              const currentMod = ((prevDeg % 360) + 360) % 360;
-              const deltaMod = (desiredMod - currentMod + 360) % 360;
-              const extraSpins = (5 + Math.floor(Math.random() * 3)) * 360;
-              const nextRotationDeg = prevDeg + extraSpins + deltaMod;
-              const triggerId = Date.now();
-
-              updateRouletteState({
-                  title: rouletteTitleInput.trim() || curRoulette?.title || 'SORTEO EN VIVO',
-                  items,
-                  isVisibleOnTV: true,
-                  isSpinning: true,
-                  targetIndex,
-                  rotationDeg: nextRotationDeg,
-                  winner: null,
-                  spinTrigger: triggerId,
-              });
-
-              setTimeout(() => {
-                  updateLiveMatch(prev => {
-                      if (!prev || prev.tvSettings?.roulette?.spinTrigger !== triggerId) return prev;
-                      const doneState: RouletteState = {
-                          ...prev.tvSettings.roulette!,
-                          isSpinning: false,
-                          winner: items[targetIndex],
-                          updatedAt: Date.now(),
-                      };
-                      if (doneState.syncCode) {
-                          publishRouletteSync(doneState.syncCode, doneState).catch(() => {});
-                      }
-                      return {
-                          ...prev,
-                          tvSettings: {
-                              ...(prev.tvSettings || { style: 'horizontal' }),
-                              roulette: doneState,
-                          }
-                      };
+          const handleImageFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+              handleFileUpload(e, (compressedDataUrl) => {
+                  setRouletteImageInput(compressedDataUrl);
+                  updateRouletteState({
+                      imageUrl: compressedDataUrl,
+                      displayMode: 'image',
+                      isVisibleOnTV: true,
                   });
-              }, 4200);
+              });
           };
 
           return (
@@ -3832,126 +4110,176 @@ export const App: React.FC = () => {
                   <div className="bg-slate-900 border border-amber-500/30 rounded-2xl w-full max-w-lg p-5 sm:p-6 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto">
                       <div className="flex items-center justify-between border-b border-white/10 pb-3">
                           <div>
-                              <h3 className="text-lg font-black text-white uppercase italic tracking-tight">🎡 Ruleta en Pantalla TV</h3>
-                              <p className="text-[11px] text-slate-400">Sincroniza por código desde otra página o lanza la ruleta en vivo</p>
+                              <h3 className="text-lg font-black text-white uppercase italic tracking-tight">🎡 Ruleta de Otra Página</h3>
+                              <p className="text-[11px] text-slate-400">Trae la imagen y datos desde su enlace; gira allá y muestra el ganador en TV</p>
                           </div>
                           <button onClick={() => setShowRouletteModal(false)} className="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold">✕</button>
                       </div>
 
-                      {/* Código de sincronización externa */}
+                      {/* Enlace de la otra página */}
                       <div className="bg-black/40 border border-amber-500/25 rounded-xl p-3.5 space-y-2.5">
-                          <div className="flex items-center justify-between">
-                              <span className="text-[11px] font-black uppercase tracking-wider text-amber-300">🔗 Recibir Código de Otra Página</span>
-                              {curRoulette?.syncCode && (
-                                  <span className={`text-[10px] font-mono px-2 py-0.5 rounded font-bold ${
-                                      rouletteSyncStatus === 'synced' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'
-                                  }`}>
-                                      {rouletteSyncStatus === 'synced' ? `● SYNC: ${curRoulette.syncCode}` : `Esperando: ${curRoulette.syncCode}`}
+                          <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-black uppercase tracking-wider text-amber-300">🔗 Enlace de la Ruleta Externa</span>
+                              {curRoulette?.externalUrl && (
+                                  <span className="text-[10px] font-mono px-2 py-0.5 rounded font-bold bg-emerald-500/20 text-emerald-300">
+                                      ● ENLAZADA
                                   </span>
                               )}
                           </div>
                           <div className="flex gap-2">
                               <input
-                                  type="text"
+                                  type="url"
                                   value={rouletteCodeInput}
-                                  onChange={e => setRouletteCodeInput(e.target.value)}
-                                  placeholder="Pega el código o URL de la otra página"
-                                  className="flex-1 min-w-0 px-3 py-2.5 bg-black/50 border border-white/15 rounded-xl text-white text-xs font-mono uppercase focus:border-amber-400 outline-none"
+                                  onChange={e => { setRouletteCodeInput(e.target.value); setRouletteConnectError(null); }}
+                                  placeholder="https://otra-pagina.com/ruleta..."
+                                  className="flex-1 min-w-0 px-3 py-2.5 bg-black/50 border border-white/15 rounded-xl text-white text-xs font-mono focus:border-amber-400 outline-none"
                               />
                               <button
-                                  onClick={handleConnectRouletteCode}
-                                  disabled={!rouletteCodeInput.trim()}
+                                  onClick={() => handleFetchExternalRoulette()}
+                                  disabled={!rouletteCodeInput.trim() || rouletteLoadingLink}
                                   className="px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-slate-950 font-black text-xs uppercase shrink-0 min-h-[42px]"
                               >
-                                  Sincronizar
+                                  {rouletteLoadingLink ? '...' : 'Traer'}
                               </button>
                           </div>
-                          {curRoulette?.syncCode && (
-                              <button
-                                  onClick={() => updateRouletteState({ syncCode: undefined })}
-                                  className="text-[11px] text-rose-400 hover:text-rose-300 font-bold uppercase"
-                              >
-                                  Desvincular código externo
-                              </button>
+                          {rouletteConnectError && (
+                              <p className="text-[11px] text-rose-400 font-bold">{rouletteConnectError}</p>
                           )}
                       </div>
 
-                      {/* Contenido de Ruleta Local / Torneo */}
-                      <div className="space-y-2.5">
-                          <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider">Título en Pantalla</label>
+                      {/* Imagen de la ruleta traída o cargada */}
+                      <div className="bg-black/35 border border-white/10 rounded-xl p-3.5 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-300">🖼️ Imagen de la Ruleta (traída del enlace o captura)</span>
+                              <label className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[10px] font-bold uppercase cursor-pointer">
+                                  Subir Imagen
+                                  <input type="file" accept="image/*" onChange={handleImageFileChange} className="hidden" />
+                              </label>
+                          </div>
                           <input
-                              type="text"
-                              value={rouletteTitleInput}
-                              onChange={e => setRouletteTitleInput(e.target.value)}
-                              className="w-full px-3 py-2.5 bg-black/40 border border-white/15 rounded-xl text-white text-xs font-bold uppercase focus:border-amber-400 outline-none"
+                              type="url"
+                              value={rouletteImageInput}
+                              onChange={e => {
+                                  const val = e.target.value;
+                                  setRouletteImageInput(val);
+                                  if (curRoulette) {
+                                      updateRouletteState({ imageUrl: val.trim() || undefined });
+                                  }
+                              }}
+                              placeholder="URL de imagen de la ruleta (auto-detectada si el enlace la tiene)"
+                              className="w-full px-3 py-2 bg-black/50 border border-white/15 rounded-lg text-white text-[11px] font-mono outline-none focus:border-amber-400"
                           />
 
-                          <div className="flex items-center justify-between pt-1">
-                              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Opciones (1 por línea)</label>
-                              <div className="flex flex-wrap gap-1">
+                          {(curRoulette?.imageUrl || curRoulette?.externalUrl) && (
+                              <div className="grid grid-cols-2 gap-2 pt-1">
                                   <button
                                       type="button"
-                                      onClick={() => setRouletteItemsText((activeTournament.teams || []).map(t => t.name).join('\n'))}
-                                      className="px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold text-cyan-300"
+                                      onClick={() => updateRouletteState({ displayMode: 'image', isVisibleOnTV: true })}
+                                      className={`py-2 px-3 rounded-lg text-[11px] font-black uppercase border ${
+                                          curRoulette?.displayMode !== 'embed'
+                                              ? 'bg-amber-400 text-slate-950 border-amber-300'
+                                              : 'bg-white/5 text-slate-300 border-white/10 hover:bg-white/10'
+                                      }`}
                                   >
-                                      Equipos
+                                      🖼️ Solo Imagen + Datos
                                   </button>
-                                  {curTeamA && (
+                                  <button
+                                      type="button"
+                                      onClick={() => updateRouletteState({ displayMode: 'embed', isVisibleOnTV: true })}
+                                      disabled={curRoulette?.frameAllowed === false}
+                                      className={`py-2 px-3 rounded-lg text-[11px] font-black uppercase border disabled:opacity-40 ${
+                                          curRoulette?.displayMode === 'embed'
+                                              ? 'bg-amber-400 text-slate-950 border-amber-300'
+                                              : 'bg-white/5 text-slate-300 border-white/10 hover:bg-white/10'
+                                      }`}
+                                  >
+                                      🌐 Ver Página Enlace
+                                  </button>
+                              </div>
+                          )}
+                          {curRoulette?.frameAllowed === false && curRoulette?.externalUrl && (
+                              <p className="text-[10px] text-amber-300/90">
+                                  Nota: Esta página bloquea incrustación directa; se mostrará la imagen, los datos girados y el ganador.
+                              </p>
+                          )}
+                      </div>
+
+                      {/* Vista previa de imagen, datos recibidos y ganador */}
+                      {curRoulette && (
+                          <div className="bg-black/40 border border-white/10 rounded-xl p-3.5 space-y-3">
+                              <div className="flex items-center justify-between">
+                                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                      Datos traídos de la otra página
+                                  </span>
+                                  {curRoulette.externalUrl && (
                                       <button
                                           type="button"
-                                          onClick={() => setRouletteItemsText(curTeamA.players.map(p => `#${p.number} ${p.name}`).join('\n'))}
-                                          className="px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold text-cyan-300"
+                                          onClick={() => handleFetchExternalRoulette(curRoulette.externalUrl)}
+                                          disabled={rouletteLoadingLink}
+                                          className="px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold text-amber-300 uppercase"
                                       >
-                                          Jug. A
-                                      </button>
-                                  )}
-                                  {curTeamB && (
-                                      <button
-                                          type="button"
-                                          onClick={() => setRouletteItemsText(curTeamB.players.map(p => `#${p.number} ${p.name}`).join('\n'))}
-                                          className="px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold text-rose-300"
-                                      >
-                                          Jug. B
+                                          🔄 Actualizar Datos
                                       </button>
                                   )}
                               </div>
-                          </div>
-                          <textarea
-                              rows={4}
-                              value={rouletteItemsText}
-                              onChange={e => setRouletteItemsText(e.target.value)}
-                              className="w-full px-3 py-2 bg-black/40 border border-white/15 rounded-xl text-white text-xs focus:border-amber-400 outline-none"
-                          />
-                      </div>
 
-                      {curRoulette?.winner && (
-                          <div className="bg-amber-500/15 border border-amber-400/40 rounded-xl p-3 text-center">
-                              <span className="text-[10px] font-bold uppercase text-amber-300 block">Último Ganador</span>
-                              <span className="text-lg font-black text-white uppercase">{curRoulette.winner}</span>
+                              {curRoulette.imageUrl && (
+                                  <div className="flex justify-center bg-black/50 rounded-xl p-2 border border-white/5">
+                                      <img src={curRoulette.imageUrl} alt="Ruleta externa" className="max-h-36 object-contain rounded-lg" />
+                                  </div>
+                              )}
+
+                              {curRoulette.items && curRoulette.items.length > 0 && (
+                                  <div className="flex flex-wrap gap-1.5">
+                                      {curRoulette.items.slice(0, 12).map((item, idx) => (
+                                          <span key={idx} className="px-2 py-0.5 rounded bg-white/10 text-[11px] font-bold text-slate-200">
+                                              {item}
+                                          </span>
+                                      ))}
+                                  </div>
+                              )}
+
+                              {curRoulette.winner ? (
+                                  <div className="bg-amber-500/15 border border-amber-400/40 rounded-xl p-3 text-center">
+                                      <span className="text-[10px] font-bold uppercase text-amber-300 block">🏆 Ganador Recibido</span>
+                                      <span className="text-lg font-black text-white uppercase">{curRoulette.winner}</span>
+                                  </div>
+                              ) : (
+                                  <p className="text-[11px] text-slate-400 text-center">
+                                      Gira la ruleta en su página original; aquí se actualizarán los datos y el ganador automáticamente.
+                                  </p>
+                              )}
                           </div>
                       )}
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
                           <button
-                              onClick={() => updateRouletteState({
-                                  title: rouletteTitleInput.trim() || 'RULETA EN VIVO',
-                                  items: getParsedItems(),
-                                  isVisibleOnTV: !curRoulette?.isVisibleOnTV,
-                              })}
-                              className={`py-3 px-4 rounded-xl text-xs font-black uppercase tracking-wider min-h-[44px] ${
+                              onClick={() => updateRouletteState({ isVisibleOnTV: !curRoulette?.isVisibleOnTV })}
+                              disabled={!curRoulette?.externalUrl && !curRoulette?.imageUrl && !curRoulette?.syncCode}
+                              className={`py-3 px-4 rounded-xl text-xs font-black uppercase tracking-wider min-h-[44px] disabled:opacity-40 ${
                                   curRoulette?.isVisibleOnTV
                                       ? 'bg-red-500/20 hover:bg-red-500/30 text-red-300 border border-red-500/40'
-                                      : 'bg-white/10 hover:bg-white/20 text-white border border-white/15'
+                                      : 'bg-amber-400 hover:bg-amber-300 text-slate-950'
                               }`}
                           >
                               {curRoulette?.isVisibleOnTV ? 'Ocultar de Pantalla TV' : '📺 Mostrar en Pantalla TV'}
                           </button>
                           <button
-                              onClick={handleSpinRoulette}
-                              disabled={Boolean(curRoulette?.isSpinning)}
-                              className="py-3 px-4 rounded-xl bg-gradient-to-r from-amber-400 to-yellow-500 hover:from-amber-300 hover:to-yellow-400 disabled:opacity-50 text-slate-950 font-black text-xs uppercase tracking-wider shadow-lg min-h-[44px]"
+                              onClick={() => {
+                                  setRouletteCodeInput('');
+                                  setRouletteImageInput('');
+                                  updateLiveMatch(prev => prev ? {
+                                      ...prev,
+                                      tvSettings: {
+                                          ...(prev.tvSettings || { style: 'horizontal' }),
+                                          roulette: undefined,
+                                      }
+                                  } : null);
+                              }}
+                              disabled={!curRoulette}
+                              className="py-3 px-4 rounded-xl bg-white/10 hover:bg-white/20 disabled:opacity-40 text-slate-200 font-black text-xs uppercase tracking-wider min-h-[44px]"
                           >
-                              {curRoulette?.isSpinning ? 'Girando...' : '🎲 Girar Ruleta en TV'}
+                              🗑️ Quitar Ruleta
                           </button>
                       </div>
                   </div>
