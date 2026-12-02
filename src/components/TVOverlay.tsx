@@ -3470,129 +3470,108 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
   );
 };
 
-// --- BROADCAST ROULETTE OVERLAY (EXTERNAL LINK / IMAGE + WINNER) ---
+// --- BROADCAST ROULETTE OVERLAY (SOLO RULETA + ELEGIDO ARRIBA O ABAJO PARA ESPECTADORES) ---
 const BroadcastRouletteOverlay: React.FC<{ roulette: NonNullable<LiveMatchState['tvSettings']>['roulette'] }> = ({ roulette }) => {
-  const [embedKey, setEmbedKey] = useState(0);
+  const [embedKey] = useState(0);
   if (!roulette) return null;
 
   const hasExternalEmbed = roulette.displayMode === 'embed' && Boolean(roulette.externalUrl);
   const hasImage = Boolean(roulette.imageUrl);
-  const items = Array.isArray(roulette.items) ? roulette.items.filter(Boolean) : [];
+  const eliminated = Array.isArray(roulette.eliminated) ? roulette.eliminated.filter(Boolean) : [];
+  const chosenPerson = roulette.selectedPerson || roulette.winner || null;
+  const chosenStatus: 'eliminado' | 'ganador' | null =
+    roulette.selectedStatus ||
+    (roulette.winner ? 'ganador' : null);
+  const bannerPosition = roulette.bannerPosition || 'bottom';
+
+  const ResultBanner = (chosenPerson || eliminated.length > 0 || roulette.isSpinning) ? (
+    <div className={`w-full bg-[#070d1b]/95 px-4 sm:px-6 py-3 sm:py-3.5 ${
+      bannerPosition === 'top' ? 'border-b border-amber-400/40' : 'border-t border-amber-400/40'
+    }`}>
+      {roulette.isSpinning ? (
+        <div className="text-center py-1">
+          <span className="text-xs sm:text-sm font-black uppercase tracking-widest text-amber-300 animate-pulse">
+            🌀 Girando ruleta...
+          </span>
+        </div>
+      ) : chosenPerson && (
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-center sm:text-left">
+          <div className="flex items-center justify-center sm:justify-start gap-2.5 min-w-0">
+            <span className={`px-2.5 py-1 rounded-lg text-[10px] sm:text-xs font-black uppercase tracking-wider shrink-0 ${
+              chosenStatus === 'eliminado'
+                ? 'bg-rose-600 text-white'
+                : 'bg-amber-400 text-slate-950'
+            }`}>
+              {chosenStatus === 'eliminado' ? '❌ Eliminado' : '🏆 Ganador'}
+            </span>
+            <span className="text-lg sm:text-2xl font-black text-white uppercase tracking-wide truncate">
+              {chosenPerson}
+            </span>
+          </div>
+          {roulette.winner && chosenStatus === 'eliminado' && (
+            <div className="inline-flex items-center justify-center gap-1.5 px-3 py-1 rounded-lg bg-amber-400/20 border border-amber-400/50">
+              <span className="text-[10px] font-bold uppercase text-amber-300">🏆 Ganador:</span>
+              <span className="text-xs sm:text-sm font-black uppercase text-white">{roulette.winner}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {eliminated.length > 0 && (
+        <div className="mt-2 pt-2 border-t border-white/10 flex flex-wrap items-center justify-center sm:justify-start gap-1.5">
+          <span className="text-[10px] font-black uppercase tracking-wider text-rose-400 mr-1">
+            Eliminados ({eliminated.length}):
+          </span>
+          {eliminated.map((person, idx) => (
+            <span
+              key={`${person}-${idx}`}
+              className="px-2 py-0.5 rounded bg-rose-950/70 border border-rose-500/35 text-[11px] font-bold text-rose-200 line-through decoration-rose-400/80"
+            >
+              {idx + 1}. {person}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  ) : null;
 
   return (
     <div className="fixed inset-0 z-[125] flex items-center justify-center p-3 sm:p-6 bg-black/55 backdrop-blur-sm pointer-events-none animate-in fade-in zoom-in-95 duration-300">
-      <div className={`pointer-events-auto bg-[#0a1324]/95 border-2 border-amber-400/75 rounded-3xl overflow-hidden shadow-[0_25px_70px_rgba(0,0,0,0.9)] flex flex-col w-full ${
-        hasExternalEmbed ? 'max-w-3xl h-[76vh] max-h-[660px]' : 'max-w-lg max-h-[85vh]'
+      <div className={`pointer-events-auto bg-[#0a1324]/95 border-2 border-amber-400/80 rounded-3xl overflow-hidden shadow-[0_25px_70px_rgba(0,0,0,0.9)] flex flex-col w-full ${
+        hasExternalEmbed ? 'max-w-3xl h-[78vh] max-h-[680px]' : 'max-w-xl max-h-[86vh]'
       }`}>
-        {/* Header */}
-        <div className="flex items-center justify-between px-4 py-3 bg-black/60 border-b border-white/10 gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="text-lg shrink-0">🎡</span>
-            <div className="min-w-0">
-              <span className="text-[10px] font-bold uppercase tracking-widest text-amber-400 block">
-                {roulette.isSpinning ? 'Girando en página externa...' : 'Ruleta Externa en Vivo'}
-              </span>
-              <h3 className="text-xs sm:text-sm font-black text-white uppercase tracking-wider truncate">
-                {roulette.title || 'Ruleta Sincronizada'}
-              </h3>
+        {bannerPosition === 'top' && ResultBanner}
+
+        {/* Solo la Ruleta (página enlazada o imagen traída) */}
+        <div className="flex-1 min-h-0 flex items-center justify-center bg-slate-950/90 overflow-hidden">
+          {hasExternalEmbed && roulette.externalUrl ? (
+            <iframe
+              key={embedKey}
+              src={roulette.externalUrl}
+              title={roulette.title || 'Ruleta'}
+              className="w-full h-full bg-slate-950 border-0 min-h-[320px]"
+              allow="autoplay; fullscreen; clipboard-read; clipboard-write"
+            />
+          ) : hasImage ? (
+            <img
+              key={embedKey}
+              src={roulette.imageUrl}
+              alt={roulette.title || 'Ruleta'}
+              className={`w-full h-full max-h-[440px] object-contain p-2 transition-transform duration-700 ${
+                roulette.isSpinning ? 'animate-pulse scale-[0.98]' : ''
+              }`}
+            />
+          ) : (
+            <div className="p-10 text-center">
+              <div className="text-5xl mb-2">{roulette.isSpinning ? '🌀' : '🎡'}</div>
+              <p className="text-xs font-bold uppercase tracking-widest text-slate-300">
+                Ruleta Conectada
+              </p>
             </div>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {roulette.externalUrl && (
-              <>
-                <button
-                  onClick={() => setEmbedKey(k => k + 1)}
-                  className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold uppercase"
-                  title="Actualizar vista"
-                >
-                  ↻ Actualizar
-                </button>
-                <a
-                  href={roulette.externalUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-black uppercase"
-                >
-                  ↗ Abrir
-                </a>
-              </>
-            )}
-          </div>
+          )}
         </div>
 
-        {/* Brought Visual Content: Live External Webpage OR Brought Roulette Image */}
-        {hasExternalEmbed && roulette.externalUrl ? (
-          <iframe
-            key={embedKey}
-            src={roulette.externalUrl}
-            title={roulette.title || 'Ruleta Externa'}
-            className="w-full flex-1 bg-slate-950 border-0 min-h-[300px]"
-            allow="autoplay; fullscreen; clipboard-read; clipboard-write"
-          />
-        ) : (
-          <div className="p-4 sm:p-5 flex flex-col items-center gap-4 overflow-y-auto">
-            {hasImage ? (
-              <div className="w-full flex items-center justify-center bg-black/40 border border-white/10 rounded-2xl p-2 overflow-hidden">
-                <img
-                  key={embedKey}
-                  src={roulette.imageUrl}
-                  alt={roulette.title || 'Imagen de Ruleta'}
-                  className={`max-h-[340px] w-auto object-contain rounded-xl transition-transform duration-700 ${
-                    roulette.isSpinning ? 'animate-pulse scale-[0.98]' : ''
-                  }`}
-                />
-              </div>
-            ) : (
-              <div className="w-full rounded-2xl bg-black/40 border border-amber-500/25 p-5 text-center space-y-2">
-                <div className="text-3xl">{roulette.isSpinning ? '🌀' : '🎡'}</div>
-                <p className="text-xs font-bold text-slate-300 uppercase tracking-wider">
-                  {roulette.winner
-                    ? 'Resultado de la ruleta girada'
-                    : roulette.externalUrl
-                      ? 'Conectada al enlace externo — esperando giro y resultado'
-                      : 'Esperando datos e imagen desde el enlace externo'}
-                </p>
-              </div>
-            )}
-
-            {items.length > 0 && (
-              <div className="w-full space-y-1.5">
-                <span className="text-[10px] font-bold uppercase tracking-widest text-slate-400 block text-center">
-                  Datos recibidos de la ruleta ({items.length})
-                </span>
-                <div className="flex flex-wrap items-center justify-center gap-1.5">
-                  {items.slice(0, 14).map((item, idx) => {
-                    const isWin = roulette.winner && item.toLowerCase() === roulette.winner.toLowerCase();
-                    return (
-                      <span
-                        key={idx}
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
-                          isWin
-                            ? 'bg-amber-400 text-slate-950 border-amber-300 shadow-md scale-105'
-                            : 'bg-white/5 text-slate-200 border-white/10'
-                        }`}
-                      >
-                        {item}
-                      </span>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Winner Banner (shown when external page sends or updates a winner) */}
-        {roulette.winner && !roulette.isSpinning && (
-          <div className="bg-gradient-to-r from-amber-500/25 via-yellow-500/20 to-amber-500/25 border-t border-amber-400/50 px-5 py-3.5 text-center animate-in zoom-in duration-300">
-            <span className="text-[10px] font-bold uppercase tracking-widest text-amber-300 block">
-              🏆 Ganador de la Ruleta
-            </span>
-            <span className="text-xl sm:text-2xl font-black text-white uppercase tracking-wide">
-              {roulette.winner}
-            </span>
-          </div>
-        )}
+        {bannerPosition !== 'top' && ResultBanner}
       </div>
     </div>
   );

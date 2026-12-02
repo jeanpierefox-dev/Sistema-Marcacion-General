@@ -190,6 +190,10 @@ export interface RouletteState {
   title: string;
   items: string[];
   spunData?: Record<string, any> | string[];
+  selectedPerson?: string | null;
+  selectedStatus?: 'eliminado' | 'ganador' | null;
+  eliminated?: string[];
+  bannerPosition?: 'top' | 'bottom';
   isSpinning: boolean;
   targetIndex?: number;
   winner?: string | null;

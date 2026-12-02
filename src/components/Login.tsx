@@ -8,8 +8,6 @@ interface LoginProps {
   isCloudConnected: boolean; 
   onOpenCloudConfig: () => void;
   onEnterTransmitter?: () => void;
-  onOpenScoreSync?: (code: string) => void;
-  onOpenRouletteSync?: (code: string) => void;
 }
 
 const AppLogoLarge = () => (
@@ -28,12 +26,10 @@ const AppLogoLarge = () => (
     </svg>
 );
 
-export const Login: React.FC<LoginProps> = ({ onLogin, users, isCloudConnected, onOpenCloudConfig, onEnterTransmitter, onOpenScoreSync, onOpenRouletteSync }) => {
+export const Login: React.FC<LoginProps> = ({ onLogin, users, isCloudConnected, onOpenCloudConfig, onEnterTransmitter }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
-  const [syncCodeInput, setSyncCodeInput] = useState('');
-  const [rouletteSyncInput, setRouletteSyncInput] = useState('');
 
   const handleLogin = (e: React.FormEvent) => {
     e.preventDefault();
@@ -121,60 +117,6 @@ export const Login: React.FC<LoginProps> = ({ onLogin, users, isCloudConnected, 
               </button>
             )}
             </form>
-
-            {(onOpenScoreSync || onOpenRouletteSync) && (
-              <div className="mt-5 pt-5 border-t border-white/10 space-y-3">
-                {onOpenScoreSync && (
-                  <div>
-                    <p className="text-[11px] font-bold text-cyan-300 uppercase tracking-wider mb-1.5 flex items-center gap-1.5">
-                      <span>🔗</span> Ver Marcador en Vivo
-                    </p>
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        value={syncCodeInput}
-                        onChange={(e) => setSyncCodeInput(e.target.value)}
-                        placeholder="Ingresa el código (ej: MRC-4821)"
-                        className="flex-1 min-w-0 px-3 py-2.5 bg-black/30 border border-cyan-500/30 rounded-lg text-white text-xs font-mono placeholder-slate-500 focus:border-cyan-400 outline-none"
-                      />
-                      <button
-                        type="button"
-                        disabled={!syncCodeInput.trim()}
-                        onClick={() => onOpenScoreSync(syncCodeInput.trim())}
-                        className="px-4 py-2.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white font-black text-xs uppercase tracking-wider transition shrink-0 min-h-[42px]"
-                      >
-                        Conectar
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {onOpenRouletteSync && (
-                  <div>
-                    <p className="text-[11px] font-bold text-amber-300 uppercase tracking-wider mb-1.5 flex items-center gap-1.5">
-                      <span>🎡</span> Ver Ruleta Conectada
-                    </p>
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        value={rouletteSyncInput}
-                        onChange={(e) => setRouletteSyncInput(e.target.value)}
-                        placeholder="Enlace o código de ruleta"
-                        className="flex-1 min-w-0 px-3 py-2.5 bg-black/30 border border-amber-500/30 rounded-lg text-white text-xs font-mono placeholder-slate-500 focus:border-amber-400 outline-none"
-                      />
-                      <button
-                        type="button"
-                        disabled={!rouletteSyncInput.trim()}
-                        onClick={() => onOpenRouletteSync(rouletteSyncInput.trim())}
-                        className="px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 font-black text-xs uppercase tracking-wider transition shrink-0 min-h-[42px]"
-                      >
-                        Abrir
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
             
              <div className="mt-6 pt-4 border-t border-white/5 flex justify-between items-center text-xs text-slate-500">
                  <div className="flex items-center gap-2">

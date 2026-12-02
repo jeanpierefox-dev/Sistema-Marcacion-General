@@ -246,7 +246,19 @@ async function startServer() {
         const extractedImage = resolveUrl(
           jsonData?.imageUrl || jsonData?.image || jsonData?.wheelImage || jsonData?.imagen || jsonData?.logo || jsonData?.photo
         );
-        const extractedWinner = jsonData?.winner ?? jsonData?.ganador ?? jsonData?.result ?? jsonData?.resultado ?? jsonData?.selected ?? null;
+        const rawWinner = jsonData?.winner ?? jsonData?.ganador ?? null;
+        const rawSelected = jsonData?.selected ?? jsonData?.elegido ?? jsonData?.current ?? jsonData?.picked ?? jsonData?.result ?? jsonData?.resultado ?? rawWinner ?? null;
+        const rawEliminated = jsonData?.eliminated ?? jsonData?.eliminados ?? jsonData?.discarded ?? jsonData?.removed;
+        const eliminatedList = Array.isArray(rawEliminated)
+          ? rawEliminated.map((x: any) => (typeof x === "string" ? x : x?.name || x?.label || String(x))).map((s: string) => s.trim()).filter(Boolean)
+          : undefined;
+        const statusStr = String(jsonData?.status || jsonData?.tipo || jsonData?.resultType || "").toLowerCase();
+        const selectedStatus =
+          (jsonData?.isEliminated || jsonData?.eliminatedNow || statusStr.includes("elimin"))
+            ? "eliminado"
+            : (rawWinner || jsonData?.isWinner || statusStr.includes("win") || statusStr.includes("ganador"))
+              ? "ganador"
+              : null;
         return res.json({
           ok: resp.ok,
           kind: "json",
@@ -254,7 +266,10 @@ async function startServer() {
           data: jsonData,
           title: jsonData?.title || jsonData?.name || jsonData?.titulo,
           imageUrl: extractedImage,
-          winner: extractedWinner !== null && extractedWinner !== undefined ? String(extractedWinner) : null,
+          winner: rawWinner !== null && rawWinner !== undefined ? String(rawWinner) : null,
+          selectedPerson: rawSelected !== null && rawSelected !== undefined ? String(rawSelected) : null,
+          selectedStatus,
+          eliminated: eliminatedList,
           isSpinning: Boolean(jsonData?.isSpinning || jsonData?.spinning || jsonData?.girando),
           items: extractItemsList(jsonData),
         });
@@ -270,7 +285,7 @@ async function startServer() {
         const rawImage = ogImageMatch?.[1] || imgTagMatch?.[1];
         const imageUrl = resolveUrl(rawImage);
 
-        const winnerMatch = text.match(/"(?:winner|ganador|result)"\s*:\s*"([^"]+)"/i);
+        const winnerMatch = text.match(/"(?:winner|ganador|result|selected|elegido)"\s*:\s*"([^"]+)"/i);
         return res.json({
           ok: resp.ok,
           kind: "html",
@@ -278,6 +293,7 @@ async function startServer() {
           title: titleMatch?.[1]?.trim(),
           imageUrl,
           winner: winnerMatch?.[1]?.trim() || null,
+          selectedPerson: winnerMatch?.[1]?.trim() || null,
           items: [],
           status: resp.status,
         });

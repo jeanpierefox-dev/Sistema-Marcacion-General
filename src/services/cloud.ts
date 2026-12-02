@@ -447,6 +447,9 @@ export interface ExternalRouletteResponse {
   title?: string;
   imageUrl?: string;
   winner?: string | null;
+  selectedPerson?: string | null;
+  selectedStatus?: 'eliminado' | 'ganador' | null;
+  eliminated?: string[];
   isSpinning?: boolean;
   items?: string[];
   data?: any;
@@ -467,6 +470,9 @@ export const fetchExternalRouletteData = async (url: string): Promise<ExternalRo
         title: res.title,
         imageUrl: res.imageUrl,
         winner: res.winner ?? null,
+        selectedPerson: res.selectedPerson ?? res.winner ?? null,
+        selectedStatus: res.selectedStatus ?? null,
+        eliminated: Array.isArray(res.eliminated) ? res.eliminated : undefined,
         isSpinning: Boolean(res.isSpinning),
         items: Array.isArray(res.items) ? res.items : undefined,
         data: res.data,
@@ -478,13 +484,17 @@ export const fetchExternalRouletteData = async (url: string): Promise<ExternalRo
     const ct = direct.headers.get('content-type') || '';
     if (direct.ok && ct.includes('application/json')) {
       const jsonData = await direct.json();
+      const rawElim = jsonData?.eliminated ?? jsonData?.eliminados ?? jsonData?.discarded;
       return {
         kind: 'json',
         frameAllowed: true,
         data: jsonData,
         title: jsonData?.title || jsonData?.name,
         imageUrl: jsonData?.imageUrl || jsonData?.image || jsonData?.wheelImage,
-        winner: jsonData?.winner || jsonData?.ganador || jsonData?.result || null,
+        winner: jsonData?.winner || jsonData?.ganador || null,
+        selectedPerson: jsonData?.selected || jsonData?.elegido || jsonData?.result || jsonData?.winner || null,
+        selectedStatus: (jsonData?.isEliminated || jsonData?.eliminatedNow) ? 'eliminado' : (jsonData?.winner || jsonData?.ganador ? 'ganador' : null),
+        eliminated: Array.isArray(rawElim) ? rawElim.map(String) : undefined,
         isSpinning: Boolean(jsonData?.isSpinning || jsonData?.spinning),
       };
     }

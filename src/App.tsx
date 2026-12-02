@@ -196,6 +196,7 @@ export const App: React.FC = () => {
   const [syncedRoulettePayload, setSyncedRoulettePayload] = useState<RouletteState | null>(null);
   const [rouletteCodeInput, setRouletteCodeInput] = useState('');
   const [rouletteImageInput, setRouletteImageInput] = useState('');
+  const [roulettePersonInput, setRoulettePersonInput] = useState('');
   const [rouletteSyncStatus, setRouletteSyncStatus] = useState<'idle' | 'listening' | 'synced'>('idle');
   const [rouletteConnectError, setRouletteConnectError] = useState<string | null>(null);
   const [rouletteLoadingLink, setRouletteLoadingLink] = useState(false);
@@ -452,6 +453,10 @@ export const App: React.FC = () => {
                   isVisibleOnTV: typeof remote.isVisibleOnTV === 'boolean' ? remote.isVisibleOnTV : (cur?.isVisibleOnTV ?? true),
                   title: remote.title || cur?.title || 'RULETA SINCRONIZADA',
                   items: mergedItems,
+                  selectedPerson: remote.selectedPerson ?? remote.winner ?? remote.ganador ?? cur?.selectedPerson ?? null,
+                  selectedStatus: remote.selectedStatus ?? cur?.selectedStatus ?? null,
+                  eliminated: Array.isArray(remote.eliminated) ? remote.eliminated : (cur?.eliminated || []),
+                  bannerPosition: remote.bannerPosition || cur?.bannerPosition || 'bottom',
                   isSpinning: Boolean(remote.isSpinning),
                   targetIndex: typeof remote.targetIndex === 'number' ? remote.targetIndex : cur?.targetIndex,
                   rotationDeg: typeof remote.rotationDeg === 'number' ? remote.rotationDeg : (cur?.rotationDeg || 0),
@@ -473,7 +478,7 @@ export const App: React.FC = () => {
       return () => unsub();
   }, [activeRouletteSyncCode]);
 
-  // Poll external roulette link periodically for spun data, image, and winner updates
+  // Poll external roulette link periodically for spun data, image, eliminations, and winner updates
   const activeRouletteExternalUrl = liveMatch?.tvSettings?.roulette?.externalUrl || '';
   const activeRouletteVisible = Boolean(liveMatch?.tvSettings?.roulette?.isVisibleOnTV);
   useEffect(() => {
@@ -487,15 +492,25 @@ export const App: React.FC = () => {
                   if (!prev || !prev.tvSettings?.roulette) return prev;
                   const cur = prev.tvSettings.roulette;
                   const nextWinner = res.winner !== undefined && res.winner !== null && res.winner !== '' ? String(res.winner) : cur.winner ?? null;
+                  const incomingSelected = res.selectedPerson || (nextWinner !== cur.winner ? nextWinner : null);
+                  const nextSelected = incomingSelected || cur.selectedPerson || null;
+                  const nextStatus = res.selectedStatus || (nextWinner && nextWinner !== cur.winner ? 'ganador' : cur.selectedStatus ?? null);
+                  let nextEliminated = Array.isArray(res.eliminated) ? res.eliminated : (cur.eliminated || []);
+                  if (incomingSelected && nextStatus === 'eliminado' && !nextEliminated.includes(incomingSelected)) {
+                      nextEliminated = [...nextEliminated, incomingSelected];
+                  }
                   const nextItems = res.items && res.items.length > 0 ? res.items : cur.items;
                   const nextImage = res.imageUrl || cur.imageUrl;
                   const nextTitle = res.title || cur.title;
                   const nextSpinning = typeof res.isSpinning === 'boolean' ? res.isSpinning : cur.isSpinning;
                   if (
                       nextWinner === (cur.winner ?? null) &&
+                      nextSelected === (cur.selectedPerson ?? null) &&
+                      nextStatus === (cur.selectedStatus ?? null) &&
                       nextImage === cur.imageUrl &&
                       nextTitle === cur.title &&
                       nextSpinning === cur.isSpinning &&
+                      JSON.stringify(nextEliminated) === JSON.stringify(cur.eliminated || []) &&
                       JSON.stringify(nextItems) === JSON.stringify(cur.items)
                   ) {
                       return prev;
@@ -510,6 +525,9 @@ export const App: React.FC = () => {
                               title: nextTitle,
                               imageUrl: nextImage,
                               items: nextItems,
+                              selectedPerson: nextSelected,
+                              selectedStatus: nextStatus,
+                              eliminated: nextEliminated,
                               winner: nextWinner,
                               isSpinning: nextSpinning,
                               updatedAt: Date.now(),
@@ -530,23 +548,36 @@ export const App: React.FC = () => {
       const onMessage = (ev: MessageEvent) => {
           if (!ev.data || typeof ev.data !== 'object') return;
           const d = ev.data as any;
-          if (d.type === 'ROULETTE_RESULT' || d.type === 'ROULETTE_STATE' || d.rouletteWinner || d.winner || d.ganador) {
-              const winnerName = d.winner || d.ganador || d.rouletteWinner || d.result;
+          if (d.type === 'ROULETTE_RESULT' || d.type === 'ROULETTE_STATE' || d.rouletteWinner || d.winner || d.ganador || d.eliminated || d.selected) {
+              const pickedName = d.selected || d.elegido || d.winner || d.ganador || d.rouletteWinner || d.result;
+              const isElim = Boolean(d.isEliminated || d.eliminatedNow || d.status === 'eliminado' || d.status === 'eliminated');
               const extItems = Array.isArray(d.items)
                   ? d.items.map(String)
                   : Array.isArray(d.options)
                       ? d.options.map(String)
                       : undefined;
+              const extElim = Array.isArray(d.eliminated) ? d.eliminated.map(String) : undefined;
               const extImage = d.imageUrl || d.image || d.wheelImage;
               setLiveMatch(prev => {
                   if (!prev || !prev.tvSettings?.roulette) return prev;
+                  const cur = prev.tvSettings.roulette;
+                  let nextElim = extElim || (cur.eliminated || []);
+                  if (pickedName && isElim && !nextElim.includes(String(pickedName))) {
+                      nextElim = [...nextElim, String(pickedName)];
+                  }
                   const nextRoulette: RouletteState = {
-                      ...prev.tvSettings.roulette,
+                      ...cur,
                       ...(extItems && extItems.length > 0 ? { items: extItems } : {}),
                       ...(extImage ? { imageUrl: String(extImage) } : {}),
                       ...(d.title ? { title: String(d.title) } : {}),
                       ...(typeof d.isSpinning === 'boolean' ? { isSpinning: d.isSpinning } : {}),
-                      ...(winnerName ? { winner: String(winnerName), isSpinning: false } : {}),
+                      eliminated: nextElim,
+                      ...(pickedName ? {
+                          selectedPerson: String(pickedName),
+                          selectedStatus: isElim ? 'eliminado' : 'ganador',
+                          ...(isElim ? {} : { winner: String(pickedName) }),
+                          isSpinning: false,
+                      } : {}),
                       updatedAt: Date.now(),
                   };
                   const updated: LiveMatchState = {
@@ -1846,14 +1877,6 @@ export const App: React.FC = () => {
             isCloudConnected={isCloudConnected}
             onOpenCloudConfig={() => setShowCloudConfig(true)}
             onEnterTransmitter={() => setIsTransmitterMode(true)}
-            onOpenScoreSync={(code) => {
-                const clean = extractSyncCodeFromUrl(code) || sanitizeSyncCode(code);
-                if (clean) setSyncedScoreViewCode(clean);
-            }}
-            onOpenRouletteSync={(code) => {
-                const clean = extractSyncCodeFromUrl(code) || sanitizeSyncCode(code);
-                if (clean) setSyncedRouletteViewCode(clean);
-            }}
           />
       );
   }
@@ -2930,7 +2953,7 @@ export const App: React.FC = () => {
                                                 }`}
                                             >
                                                 <span>🎡</span>
-                                                <span>{liveMatch.tvSettings?.roulette?.isVisibleOnTV ? 'Ruleta Activa en TV' : 'Ruleta / Sync Código'}</span>
+                                                <span>{liveMatch.tvSettings?.roulette?.isVisibleOnTV ? 'Ruleta Activa en TV' : 'Ruleta'}</span>
                                             </button>
                                             <button
                                                 onClick={() => setShowScoreSyncModal(true)}
@@ -4013,9 +4036,11 @@ export const App: React.FC = () => {
           );
       })()}
 
-      {/* RULETA EXTERNA EN TV (SOLO TRAE RULETA / IMAGEN Y MUESTRA DATOS GIRADOS + GANADOR) */}
+      {/* RULETA EN TV (SOLO MUESTRA LA RULETA + PERSONA ELEGIDA ARRIBA/ABAJO PARA ELIMINADOS Y GANADOR) */}
       {showRouletteModal && liveMatch && (() => {
           const curRoulette = liveMatch.tvSettings?.roulette;
+          const eliminatedList = Array.isArray(curRoulette?.eliminated) ? curRoulette.eliminated : [];
+          const bannerPos = curRoulette?.bannerPosition || 'bottom';
 
           const updateRouletteState = (partial: Partial<RouletteState>) => {
               const nextState: RouletteState = {
@@ -4023,10 +4048,14 @@ export const App: React.FC = () => {
                   externalUrl: curRoulette?.externalUrl,
                   imageUrl: curRoulette?.imageUrl,
                   frameAllowed: curRoulette?.frameAllowed,
-                  displayMode: curRoulette?.displayMode || 'image',
+                  displayMode: curRoulette?.displayMode || (curRoulette?.externalUrl && curRoulette?.frameAllowed !== false ? 'embed' : 'image'),
                   isVisibleOnTV: curRoulette?.isVisibleOnTV ?? true,
                   title: curRoulette?.title || 'Ruleta Externa',
                   items: curRoulette?.items || [],
+                  selectedPerson: curRoulette?.selectedPerson ?? null,
+                  selectedStatus: curRoulette?.selectedStatus ?? null,
+                  eliminated: curRoulette?.eliminated || [],
+                  bannerPosition: curRoulette?.bannerPosition || 'bottom',
                   isSpinning: curRoulette?.isSpinning ?? false,
                   winner: curRoulette?.winner ?? null,
                   updatedAt: Date.now(),
@@ -4058,7 +4087,7 @@ export const App: React.FC = () => {
               }
 
               if (!isHttpUrl(raw)) {
-                  setRouletteConnectError('Pega el enlace completo de la otra página (ej: https://...)');
+                  setRouletteConnectError('Pega el enlace completo de la ruleta (ej: https://...)');
                   return;
               }
 
@@ -4069,7 +4098,7 @@ export const App: React.FC = () => {
                   const resolvedImage = manualImage || res.imageUrl || curRoulette?.imageUrl;
                   const frameOk = res.frameAllowed !== false;
                   const preferredMode: 'image' | 'embed' =
-                      res.kind === 'image' ? 'image' : (resolvedImage ? 'image' : (frameOk ? 'embed' : 'image'));
+                      res.kind === 'image' ? 'image' : (frameOk ? 'embed' : 'image');
 
                   if (res.imageUrl && !manualImage) {
                       setRouletteImageInput(res.imageUrl);
@@ -4083,12 +4112,15 @@ export const App: React.FC = () => {
                       displayMode: preferredMode,
                       title: res.title || curRoulette?.title || 'Ruleta Externa',
                       items: res.items && res.items.length > 0 ? res.items : (curRoulette?.items || []),
+                      selectedPerson: res.selectedPerson || curRoulette?.selectedPerson || null,
+                      selectedStatus: res.selectedStatus || curRoulette?.selectedStatus || null,
+                      eliminated: res.eliminated || curRoulette?.eliminated || [],
                       winner: res.winner ?? curRoulette?.winner ?? null,
                       isSpinning: Boolean(res.isSpinning),
                       isVisibleOnTV: true,
                   });
               } catch {
-                  setRouletteConnectError('No se pudo leer el enlace externo. Verifica que sea una URL válida.');
+                  setRouletteConnectError('No se pudo cargar el enlace externo. Verifica que sea una URL válida.');
               } finally {
                   setRouletteLoadingLink(false);
               }
@@ -4105,183 +4137,182 @@ export const App: React.FC = () => {
               });
           };
 
-          return (
-              <div className="fixed inset-0 bg-black/85 z-[130] flex items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto">
-                  <div className="bg-slate-900 border border-amber-500/30 rounded-2xl w-full max-w-lg p-5 sm:p-6 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto">
-                      <div className="flex items-center justify-between border-b border-white/10 pb-3">
-                          <div>
-                              <h3 className="text-lg font-black text-white uppercase italic tracking-tight">🎡 Ruleta de Otra Página</h3>
-                              <p className="text-[11px] text-slate-400">Trae la imagen y datos desde su enlace; gira allá y muestra el ganador en TV</p>
-                          </div>
-                          <button onClick={() => setShowRouletteModal(false)} className="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold">✕</button>
-                      </div>
+          const handleMarkSelected = (status: 'eliminado' | 'ganador', personOverride?: string) => {
+              const name = (personOverride ?? roulettePersonInput).trim();
+              if (!name) return;
+              const nextElim = status === 'eliminado'
+                  ? (eliminatedList.includes(name) ? eliminatedList : [...eliminatedList, name])
+                  : eliminatedList;
+              updateRouletteState({
+                  selectedPerson: name,
+                  selectedStatus: status,
+                  eliminated: nextElim,
+                  winner: status === 'ganador' ? name : curRoulette?.winner ?? null,
+                  isSpinning: false,
+                  isVisibleOnTV: true,
+              });
+              if (!personOverride) setRoulettePersonInput('');
+          };
 
-                      {/* Enlace de la otra página */}
-                      <div className="bg-black/40 border border-amber-500/25 rounded-xl p-3.5 space-y-2.5">
-                          <div className="flex items-center justify-between gap-2">
-                              <span className="text-[11px] font-black uppercase tracking-wider text-amber-300">🔗 Enlace de la Ruleta Externa</span>
-                              {curRoulette?.externalUrl && (
-                                  <span className="text-[10px] font-mono px-2 py-0.5 rounded font-bold bg-emerald-500/20 text-emerald-300">
-                                      ● ENLAZADA
-                                  </span>
-                              )}
-                          </div>
-                          <div className="flex gap-2">
-                              <input
-                                  type="url"
-                                  value={rouletteCodeInput}
-                                  onChange={e => { setRouletteCodeInput(e.target.value); setRouletteConnectError(null); }}
-                                  placeholder="https://otra-pagina.com/ruleta..."
-                                  className="flex-1 min-w-0 px-3 py-2.5 bg-black/50 border border-white/15 rounded-xl text-white text-xs font-mono focus:border-amber-400 outline-none"
-                              />
-                              <button
-                                  onClick={() => handleFetchExternalRoulette()}
-                                  disabled={!rouletteCodeInput.trim() || rouletteLoadingLink}
-                                  className="px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-slate-950 font-black text-xs uppercase shrink-0 min-h-[42px]"
-                              >
-                                  {rouletteLoadingLink ? '...' : 'Traer'}
-                              </button>
-                          </div>
-                          {rouletteConnectError && (
-                              <p className="text-[11px] text-rose-400 font-bold">{rouletteConnectError}</p>
-                          )}
-                      </div>
-
-                      {/* Imagen de la ruleta traída o cargada */}
-                      <div className="bg-black/35 border border-white/10 rounded-xl p-3.5 space-y-2.5">
-                          <div className="flex items-center justify-between gap-2">
-                              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-300">🖼️ Imagen de la Ruleta (traída del enlace o captura)</span>
-                              <label className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[10px] font-bold uppercase cursor-pointer">
-                                  Subir Imagen
-                                  <input type="file" accept="image/*" onChange={handleImageFileChange} className="hidden" />
-                              </label>
-                          </div>
-                          <input
-                              type="url"
-                              value={rouletteImageInput}
-                              onChange={e => {
-                                  const val = e.target.value;
-                                  setRouletteImageInput(val);
-                                  if (curRoulette) {
-                                      updateRouletteState({ imageUrl: val.trim() || undefined });
-                                  }
-                              }}
-                              placeholder="URL de imagen de la ruleta (auto-detectada si el enlace la tiene)"
-                              className="w-full px-3 py-2 bg-black/50 border border-white/15 rounded-lg text-white text-[11px] font-mono outline-none focus:border-amber-400"
-                          />
-
-                          {(curRoulette?.imageUrl || curRoulette?.externalUrl) && (
-                              <div className="grid grid-cols-2 gap-2 pt-1">
-                                  <button
-                                      type="button"
-                                      onClick={() => updateRouletteState({ displayMode: 'image', isVisibleOnTV: true })}
-                                      className={`py-2 px-3 rounded-lg text-[11px] font-black uppercase border ${
-                                          curRoulette?.displayMode !== 'embed'
-                                              ? 'bg-amber-400 text-slate-950 border-amber-300'
-                                              : 'bg-white/5 text-slate-300 border-white/10 hover:bg-white/10'
-                                      }`}
-                                  >
-                                      🖼️ Solo Imagen + Datos
-                                  </button>
-                                  <button
-                                      type="button"
-                                      onClick={() => updateRouletteState({ displayMode: 'embed', isVisibleOnTV: true })}
-                                      disabled={curRoulette?.frameAllowed === false}
-                                      className={`py-2 px-3 rounded-lg text-[11px] font-black uppercase border disabled:opacity-40 ${
-                                          curRoulette?.displayMode === 'embed'
-                                              ? 'bg-amber-400 text-slate-950 border-amber-300'
-                                              : 'bg-white/5 text-slate-300 border-white/10 hover:bg-white/10'
-                                      }`}
-                                  >
-                                      🌐 Ver Página Enlace
-                                  </button>
-                              </div>
-                          )}
-                          {curRoulette?.frameAllowed === false && curRoulette?.externalUrl && (
-                              <p className="text-[10px] text-amber-300/90">
-                                  Nota: Esta página bloquea incrustación directa; se mostrará la imagen, los datos girados y el ganador.
-                              </p>
-                          )}
-                      </div>
-
-                      {/* Vista previa de imagen, datos recibidos y ganador */}
-                      {curRoulette && (
-                          <div className="bg-black/40 border border-white/10 rounded-xl p-3.5 space-y-3">
-                              <div className="flex items-center justify-between">
-                                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                                      Datos traídos de la otra página
-                                  </span>
-                                  {curRoulette.externalUrl && (
-                                      <button
-                                          type="button"
-                                          onClick={() => handleFetchExternalRoulette(curRoulette.externalUrl)}
-                                          disabled={rouletteLoadingLink}
-                                          className="px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold text-amber-300 uppercase"
-                                      >
-                                          🔄 Actualizar Datos
-                                      </button>
-                                  )}
-                              </div>
-
-                              {curRoulette.imageUrl && (
-                                  <div className="flex justify-center bg-black/50 rounded-xl p-2 border border-white/5">
-                                      <img src={curRoulette.imageUrl} alt="Ruleta externa" className="max-h-36 object-contain rounded-lg" />
-                                  </div>
-                              )}
-
-                              {curRoulette.items && curRoulette.items.length > 0 && (
-                                  <div className="flex flex-wrap gap-1.5">
-                                      {curRoulette.items.slice(0, 12).map((item, idx) => (
-                                          <span key={idx} className="px-2 py-0.5 rounded bg-white/10 text-[11px] font-bold text-slate-200">
-                                              {item}
-                                          </span>
-                                      ))}
-                                  </div>
-                              )}
-
-                              {curRoulette.winner ? (
-                                  <div className="bg-amber-500/15 border border-amber-400/40 rounded-xl p-3 text-center">
-                                      <span className="text-[10px] font-bold uppercase text-amber-300 block">🏆 Ganador Recibido</span>
-                                      <span className="text-lg font-black text-white uppercase">{curRoulette.winner}</span>
-                                  </div>
-                              ) : (
-                                  <p className="text-[11px] text-slate-400 text-center">
-                                      Gira la ruleta en su página original; aquí se actualizarán los datos y el ganador automáticamente.
-                                  </p>
-                              )}
-                          </div>
-                      )}
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+          const ResultControlBar = (
+              <div className="bg-black/60 border border-amber-500/25 rounded-xl p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-black uppercase tracking-wider text-amber-300">
+                          Persona elegida en la ruleta
+                      </span>
+                      <div className="flex items-center gap-1 bg-black/50 p-0.5 rounded-lg border border-white/10">
                           <button
-                              onClick={() => updateRouletteState({ isVisibleOnTV: !curRoulette?.isVisibleOnTV })}
-                              disabled={!curRoulette?.externalUrl && !curRoulette?.imageUrl && !curRoulette?.syncCode}
-                              className={`py-3 px-4 rounded-xl text-xs font-black uppercase tracking-wider min-h-[44px] disabled:opacity-40 ${
-                                  curRoulette?.isVisibleOnTV
-                                      ? 'bg-red-500/20 hover:bg-red-500/30 text-red-300 border border-red-500/40'
-                                      : 'bg-amber-400 hover:bg-amber-300 text-slate-950'
+                              type="button"
+                              onClick={() => updateRouletteState({ bannerPosition: 'top' })}
+                              className={`px-2.5 py-1 rounded-md text-[10px] font-black uppercase ${
+                                  bannerPos === 'top' ? 'bg-amber-400 text-slate-950' : 'text-slate-300 hover:text-white'
                               }`}
                           >
-                              {curRoulette?.isVisibleOnTV ? 'Ocultar de Pantalla TV' : '📺 Mostrar en Pantalla TV'}
+                              ↑ Arriba
                           </button>
                           <button
-                              onClick={() => {
-                                  setRouletteCodeInput('');
-                                  setRouletteImageInput('');
-                                  updateLiveMatch(prev => prev ? {
-                                      ...prev,
-                                      tvSettings: {
-                                          ...(prev.tvSettings || { style: 'horizontal' }),
-                                          roulette: undefined,
-                                      }
-                                  } : null);
-                              }}
-                              disabled={!curRoulette}
-                              className="py-3 px-4 rounded-xl bg-white/10 hover:bg-white/20 disabled:opacity-40 text-slate-200 font-black text-xs uppercase tracking-wider min-h-[44px]"
+                              type="button"
+                              onClick={() => updateRouletteState({ bannerPosition: 'bottom' })}
+                              className={`px-2.5 py-1 rounded-md text-[10px] font-black uppercase ${
+                                  bannerPos !== 'top' ? 'bg-amber-400 text-slate-950' : 'text-slate-300 hover:text-white'
+                              }`}
                           >
-                              🗑️ Quitar Ruleta
+                              ↓ Abajo
                           </button>
                       </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                      <input
+                          type="text"
+                          value={roulettePersonInput}
+                          onChange={e => setRoulettePersonInput(e.target.value)}
+                          placeholder="Nombre elegido que salió..."
+                          className="flex-1 min-w-[160px] px-3 py-2 bg-black/60 border border-white/15 rounded-xl text-white text-xs font-bold outline-none focus:border-amber-400"
+                      />
+                      <button
+                          type="button"
+                          onClick={() => handleMarkSelected('eliminado')}
+                          disabled={!roulettePersonInput.trim()}
+                          className="px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white text-[11px] font-black uppercase min-h-[38px]"
+                      >
+                          ❌ Eliminado
+                      </button>
+                      <button
+                          type="button"
+                          onClick={() => handleMarkSelected('ganador')}
+                          disabled={!roulettePersonInput.trim()}
+                          className="px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-slate-950 text-[11px] font-black uppercase min-h-[38px]"
+                      >
+                          🏆 Ganador
+                      </button>
+                  </div>
+
+                  {(curRoulette?.selectedPerson || curRoulette?.winner || eliminatedList.length > 0) && (
+                      <div className="pt-1.5 border-t border-white/10 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                              {curRoulette?.selectedPerson && (
+                                  <span className="font-bold text-white">
+                                      Último:{' '}
+                                      <span className={curRoulette.selectedStatus === 'eliminado' ? 'text-rose-400' : 'text-amber-300'}>
+                                          {curRoulette.selectedPerson} ({curRoulette.selectedStatus === 'eliminado' ? 'Eliminado' : 'Ganador'})
+                                      </span>
+                                  </span>
+                              )}
+                              <button
+                                  type="button"
+                                  onClick={() => updateRouletteState({ selectedPerson: null, selectedStatus: null, eliminated: [], winner: null })}
+                                  className="text-[10px] font-bold uppercase text-slate-400 hover:text-rose-300"
+                              >
+                                  Limpiar resultados
+                              </button>
+                          </div>
+                          {eliminatedList.length > 0 && (
+                              <div className="flex flex-wrap gap-1">
+                                  {eliminatedList.map((p, i) => (
+                                      <span key={`${p}-${i}`} className="px-2 py-0.5 rounded bg-rose-950/60 border border-rose-500/30 text-[10px] font-bold text-rose-200 line-through">
+                                          {i + 1}. {p}
+                                      </span>
+                                  ))}
+                              </div>
+                          )}
+                      </div>
+                  )}
+              </div>
+          );
+
+          const hasRouletteSource = Boolean(curRoulette?.externalUrl || curRoulette?.imageUrl);
+
+          return (
+              <div className="fixed inset-0 bg-black/85 z-[130] flex items-center justify-center p-2 sm:p-5 backdrop-blur-md overflow-y-auto">
+                  <div className="bg-[#0a1324] border border-amber-400/50 rounded-2xl w-full max-w-3xl p-4 sm:p-5 shadow-2xl space-y-3 max-h-[94vh] flex flex-col">
+                      {/* Barra superior mínima para enlace y mostrar en TV */}
+                      <div className="flex flex-wrap items-center gap-2 border-b border-white/10 pb-3">
+                          <span className="text-lg">🎡</span>
+                          <input
+                              type="url"
+                              value={rouletteCodeInput}
+                              onChange={e => { setRouletteCodeInput(e.target.value); setRouletteConnectError(null); }}
+                              placeholder="Pega el enlace de la ruleta (https://...)"
+                              className="flex-1 min-w-[180px] px-3 py-2 bg-black/60 border border-white/15 rounded-xl text-white text-xs font-mono focus:border-amber-400 outline-none"
+                          />
+                          <button
+                              onClick={() => handleFetchExternalRoulette()}
+                              disabled={!rouletteCodeInput.trim() || rouletteLoadingLink}
+                              className="px-3.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-slate-950 font-black text-xs uppercase shrink-0 min-h-[38px]"
+                          >
+                              {rouletteLoadingLink ? '...' : 'Traer'}
+                          </button>
+                          <label className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold uppercase cursor-pointer shrink-0">
+                              🖼️ Imagen
+                              <input type="file" accept="image/*" onChange={handleImageFileChange} className="hidden" />
+                          </label>
+                          <button
+                              onClick={() => updateRouletteState({ isVisibleOnTV: !curRoulette?.isVisibleOnTV })}
+                              disabled={!hasRouletteSource}
+                              className={`px-3 py-2 rounded-xl text-[11px] font-black uppercase min-h-[38px] disabled:opacity-40 shrink-0 ${
+                                  curRoulette?.isVisibleOnTV
+                                      ? 'bg-red-500/25 text-red-200 border border-red-500/40'
+                                      : 'bg-emerald-500 text-slate-950'
+                              }`}
+                          >
+                              {curRoulette?.isVisibleOnTV ? 'Ocultar TV' : '📺 Mostrar TV'}
+                          </button>
+                          <button onClick={() => setShowRouletteModal(false)} className="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold shrink-0">✕</button>
+                      </div>
+
+                      {rouletteConnectError && (
+                          <p className="text-[11px] text-rose-400 font-bold">{rouletteConnectError}</p>
+                      )}
+
+                      {bannerPos === 'top' && ResultControlBar}
+
+                      {/* Solo la Ruleta */}
+                      <div className="flex-1 min-h-[260px] bg-slate-950 border border-white/10 rounded-2xl overflow-hidden flex items-center justify-center relative">
+                          {curRoulette?.displayMode === 'embed' && curRoulette?.externalUrl ? (
+                              <iframe
+                                  src={curRoulette.externalUrl}
+                                  title={curRoulette.title || 'Ruleta'}
+                                  className="w-full h-[420px] bg-slate-950 border-0"
+                                  allow="autoplay; fullscreen; clipboard-read; clipboard-write"
+                              />
+                          ) : curRoulette?.imageUrl ? (
+                              <img
+                                  src={curRoulette.imageUrl}
+                                  alt="Ruleta"
+                                  className="max-h-[380px] w-auto object-contain p-2"
+                              />
+                          ) : (
+                              <div className="p-8 text-center space-y-2">
+                                  <div className="text-4xl">🎡</div>
+                                  <p className="text-xs text-slate-400">
+                                      Pega el enlace de la otra ruleta arriba y presiona <span className="text-amber-300 font-bold">Traer</span> para mostrar solo la ruleta aquí y en la pantalla TV.
+                                  </p>
+                              </div>
+                          )}
+                      </div>
+
+                      {bannerPos !== 'top' && ResultControlBar}
                   </div>
               </div>
           );
