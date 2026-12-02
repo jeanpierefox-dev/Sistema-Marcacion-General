@@ -207,7 +207,10 @@ export const extractSyncCodeFromUrl = (raw: string): string | null => {
       if (isHttpUrl(trimmed)) return null;
     }
   }
-  const normalized = trimmed.replace(/^(MRC|RUL)\s+([A-Z0-9_-]{3,})$/i, '$1-$2');
+  const normalized = trimmed
+    .replace(/^(SCORE_SYNC_|ROULETTE_SYNC_)/i, '')
+    .replace(/^(MRC|RUL)\s+([A-Z0-9_-]{3,})$/i, '$1-$2')
+    .replace(/^(MRC|RUL)([A-Z0-9]{4,})$/i, '$1-$2');
   const clean = normalized.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40).toUpperCase();
   return clean || null;
 };
@@ -254,6 +257,8 @@ export const publishScoreSync = async (
   const docId = `score_sync_${cleanCode}`;
   const safePayload = {
     ...payload,
+    code: cleanCode,
+    updatedAt: payload?.updatedAt || Date.now(),
     tournamentLogo: safeLogoForCloud(payload?.tournamentLogo),
     teamA: payload?.teamA ? { ...payload.teamA, logoUrl: safeLogoForCloud(payload.teamA.logoUrl) } : payload?.teamA,
     teamB: payload?.teamB ? { ...payload.teamB, logoUrl: safeLogoForCloud(payload.teamB.logoUrl) } : payload?.teamB,
@@ -298,16 +303,26 @@ export const subscribeScoreSync = <T>(code: string, onData: (data: T | null) => 
   const rawId = (code || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
   if (!cleanCode && !rawId) return () => {};
   let active = true;
+  let lastTs = 0;
+
+  const deliver = (candidate: any) => {
+    if (!active || !candidate || typeof candidate !== 'object' || candidate.error) return;
+    const rawTs = candidate.updatedAt;
+    const ts = typeof rawTs === 'number' ? rawTs : (rawTs ? Date.parse(String(rawTs)) || 0 : 0);
+    if (ts && ts < lastTs) return;
+    if (ts) lastTs = ts;
+    onData(candidate as T);
+  };
 
   const unsubPrefixed = cleanCode
     ? syncData<T>(`score_sync_${cleanCode}`, (data) => {
-        if (active && data) onData(data);
+        if (data) deliver(data);
       })
     : () => {};
 
   const unsubDirect = rawId && rawId !== `score_sync_${cleanCode}`
     ? syncData<T>(rawId, (data) => {
-        if (active && data) onData(data);
+        if (data) deliver(data);
       })
     : () => {};
 
@@ -316,7 +331,7 @@ export const subscribeScoreSync = <T>(code: string, onData: (data: T | null) => 
     if (typeof BroadcastChannel !== 'undefined' && cleanCode) {
       ch = new BroadcastChannel(`jsport_score_${cleanCode}`);
       ch.onmessage = (ev) => {
-        if (active && ev.data) onData(ev.data as T);
+        if (ev.data) deliver(ev.data);
       };
     }
   } catch {}
@@ -328,7 +343,7 @@ export const subscribeScoreSync = <T>(code: string, onData: (data: T | null) => 
       es.onmessage = (ev) => {
         if (!active || !ev.data) return;
         try {
-          onData(JSON.parse(ev.data) as T);
+          deliver(JSON.parse(ev.data));
         } catch {}
       };
     }
@@ -336,9 +351,9 @@ export const subscribeScoreSync = <T>(code: string, onData: (data: T | null) => 
 
   const fetchLatest = () => {
     if (!cleanCode) return;
-    fetch(`/api/sync/score/${encodeURIComponent(cleanCode)}`)
+    fetch(`/api/sync/score/${encodeURIComponent(cleanCode)}`, { cache: 'no-store' })
       .then(r => (r.ok ? r.json() : null))
-      .then(d => { if (active && d) onData(d as T); })
+      .then(d => { if (d) deliver(d); })
       .catch(() => {});
   };
   fetchLatest();

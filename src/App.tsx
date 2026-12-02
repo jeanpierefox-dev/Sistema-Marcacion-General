@@ -24,7 +24,7 @@ import {
 import { generateSmartFixture, generateBasicFixture } from './services/geminiService';
 import { 
   initCloud, syncData, pushData, loadConfig, checkForSyncLink, resetCloudData,
-  sanitizeSyncCode, extractSyncCodeFromUrl, isHttpUrl,
+  sanitizeSyncCode, extractSyncCodeFromUrl, isHttpUrl, getShareableOrigins,
   generateShortSyncCode, publishScoreSync, subscribeScoreSync,
   subscribeRouletteSync, fetchExternalRouletteData
 } from './services/cloud';
@@ -190,8 +190,11 @@ export const App: React.FC = () => {
   const [syncedScoreViewCode, setSyncedScoreViewCode] = useState<string | null>(null);
   const [syncedScorePayload, setSyncedScorePayload] = useState<SyncedScoreboardPayload | null>(null);
   const [scoreSyncStatus, setScoreSyncStatus] = useState<{ ok: boolean; at: string; error?: string } | null>(null);
+  const [customScoreCodeInput, setCustomScoreCodeInput] = useState('');
+  const [scoreWebhookInput, setScoreWebhookInput] = useState('');
   const [copiedSyncToast, setCopiedSyncToast] = useState<string | null>(null);
   const [showRouletteModal, setShowRouletteModal] = useState(false);
+  const [showRouletteCrop, setShowRouletteCrop] = useState(false);
   const [syncedRouletteViewCode, setSyncedRouletteViewCode] = useState<string | null>(null);
   const [syncedRoulettePayload, setSyncedRoulettePayload] = useState<RouletteState | null>(null);
   const [rouletteCodeInput, setRouletteCodeInput] = useState('');
@@ -418,6 +421,10 @@ export const App: React.FC = () => {
       liveMatch?.tvSettings?.scoreSyncCode,
       liveMatch?.tvSettings?.scoreWebhookUrl,
       activeTournament?.id,
+      activeTournament?.name,
+      activeTournament?.logoUrl,
+      activeTournament?.teams,
+      registeredTeams,
   ]);
 
   // --- EXTERNAL ROULETTE SYNC SUBSCRIBER ---
@@ -457,6 +464,9 @@ export const App: React.FC = () => {
                   selectedStatus: remote.selectedStatus ?? cur?.selectedStatus ?? null,
                   eliminated: Array.isArray(remote.eliminated) ? remote.eliminated : (cur?.eliminated || []),
                   bannerPosition: remote.bannerPosition || cur?.bannerPosition || 'bottom',
+                  cropTop: typeof remote.cropTop === 'number' ? remote.cropTop : cur?.cropTop,
+                  cropBottom: typeof remote.cropBottom === 'number' ? remote.cropBottom : cur?.cropBottom,
+                  zoom: typeof remote.zoom === 'number' ? remote.zoom : cur?.zoom,
                   isSpinning: Boolean(remote.isSpinning),
                   targetIndex: typeof remote.targetIndex === 'number' ? remote.targetIndex : cur?.targetIndex,
                   rotationDeg: typeof remote.rotationDeg === 'number' ? remote.rotationDeg : (cur?.rotationDeg || 0),
@@ -1766,96 +1776,119 @@ export const App: React.FC = () => {
       );
   }
 
-  // --- STANDALONE SYNCHRONIZED ROULETTE RECEIVER VIEW (IMAGE / EXTERNAL DATA + WINNER) ---
+  // --- STANDALONE SYNCHRONIZED ROULETTE RECEIVER VIEW (SOLO RULETA + ELEGIDO EN ÉNFASIS) ---
   if (syncedRouletteViewCode) {
       const r = syncedRoulettePayload;
-      const items = Array.isArray(r?.items) ? r.items.filter(Boolean) : [];
-      return (
-          <div className="min-h-screen bg-[#060913] text-white flex flex-col justify-between p-4 sm:p-8 relative overflow-hidden">
-              <div className="relative z-10 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4">
-                  <div>
-                      <div className="flex items-center gap-2">
-                          <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
-                          <span className="text-[11px] font-mono font-bold uppercase tracking-widest text-amber-300">
-                              Ruleta Externa • {syncedRouletteViewCode}
+      const eliminated = Array.isArray(r?.eliminated) ? r.eliminated.filter(Boolean) : [];
+      const chosenPerson = r?.selectedPerson || r?.winner || null;
+      const chosenStatus: 'eliminado' | 'ganador' | null =
+          r?.selectedStatus || (r?.winner ? 'ganador' : null);
+      const isEliminated = chosenStatus === 'eliminado';
+      const bannerPosition = r?.bannerPosition || 'bottom';
+      const cropTop = Math.max(0, Math.min(45, Number(r?.cropTop || 0)));
+      const cropBottom = Math.max(0, Math.min(45, Number(r?.cropBottom || 0)));
+      const zoom = Math.max(1, Math.min(2.4, Number(r?.zoom || 1)));
+
+      const StandaloneBanner = (chosenPerson || eliminated.length > 0) ? (
+          <div className={`w-full px-4 sm:px-6 py-3.5 ${
+              isEliminated
+                  ? 'bg-gradient-to-r from-rose-950/95 via-[#2a0912]/95 to-rose-950/95'
+                  : 'bg-gradient-to-r from-[#1a1304]/95 via-[#0e172a]/95 to-[#1a1304]/95'
+          } ${bannerPosition === 'top' ? 'border-b-2 border-amber-400/70' : 'border-t-2 border-amber-400/70'}`}>
+              {chosenPerson && (
+                  <div className={`rounded-2xl px-4 py-3 border-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 shadow-2xl ${
+                      isEliminated
+                          ? 'bg-rose-600/20 border-rose-400 shadow-[0_0_24px_rgba(244,63,94,0.4)]'
+                          : 'bg-amber-400/20 border-amber-300 shadow-[0_0_28px_rgba(251,191,36,0.5)]'
+                  }`}>
+                      <div className="flex flex-col sm:flex-row items-center justify-center sm:justify-start gap-2.5 min-w-0">
+                          <span className={`px-3 py-1 rounded-lg text-xs font-black uppercase tracking-widest shrink-0 ${
+                              isEliminated ? 'bg-rose-600 text-white' : 'bg-amber-400 text-slate-950'
+                          }`}>
+                              {isEliminated ? '✨ ELEGIDO • ❌ ELIMINADO' : '✨ ELEGIDO • 🏆 GANADOR'}
+                          </span>
+                          <span className={`text-2xl sm:text-4xl font-black uppercase tracking-wide truncate ${
+                              isEliminated ? 'text-rose-100' : 'text-amber-200'
+                          }`}>
+                              {chosenPerson}
                           </span>
                       </div>
-                      <h1 className="text-xl sm:text-2xl font-black uppercase italic tracking-tight text-white">
-                          🎡 {r?.title || 'Ruleta Conectada'}
-                      </h1>
-                  </div>
-                  <button
-                      onClick={() => {
-                          setSyncedRouletteViewCode(null);
-                          if (window.location.search.includes('ruleta') || window.location.search.includes('roulette')) {
-                              window.history.replaceState({}, '', window.location.pathname);
-                          }
-                      }}
-                      className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-xs font-bold uppercase tracking-wider min-h-[42px]"
-                  >
-                      ✕ Salir
-                  </button>
-              </div>
-
-              <div className="relative z-10 my-auto py-6 w-full max-w-3xl mx-auto">
-                  {!r ? (
-                      <div className="bg-slate-900/70 border border-amber-500/30 rounded-3xl p-8 text-center space-y-3">
-                          <div className="text-3xl animate-pulse">🎡</div>
-                          <p className="text-sm font-bold text-slate-300">
-                              Esperando datos de la ruleta externa (<span className="text-amber-300 font-mono">{syncedRouletteViewCode}</span>)...
-                          </p>
-                      </div>
-                  ) : r.displayMode === 'embed' && r.externalUrl ? (
-                      <div className="bg-slate-900/90 border border-amber-500/40 rounded-3xl overflow-hidden shadow-2xl">
-                          <div className="flex items-center justify-between px-4 py-2.5 bg-amber-500/15 border-b border-amber-500/30">
-                              <span className="text-xs font-bold text-amber-300 truncate">{r.externalUrl}</span>
-                              <a href={r.externalUrl} target="_blank" rel="noopener noreferrer" className="px-3 py-1 rounded-lg bg-amber-400 text-slate-950 text-xs font-black uppercase">
-                                  ↗ Abrir
-                              </a>
+                      {r?.winner && isEliminated && (
+                          <div className="inline-flex items-center justify-center gap-1.5 px-3 py-1 rounded-xl bg-amber-400 text-slate-950 shrink-0">
+                              <span className="text-[10px] font-black uppercase">🏆 Ganador:</span>
+                              <span className="text-xs font-black uppercase">{r.winner}</span>
                           </div>
-                          <iframe src={r.externalUrl} title="Ruleta Externa" className="w-full h-[460px] bg-slate-950 border-0" />
-                          {r.winner && (
-                              <div className="bg-amber-500/20 border-t border-amber-400/50 p-4 text-center">
-                                  <span className="text-[10px] font-bold uppercase text-amber-300 block">🏆 Ganador</span>
-                                  <span className="text-2xl font-black text-white uppercase">{r.winner}</span>
-                              </div>
-                          )}
-                      </div>
-                  ) : (
-                      <div className="bg-slate-900/85 border border-amber-500/35 rounded-3xl p-6 space-y-5 shadow-2xl text-center">
-                          {r.imageUrl && (
-                              <div className="bg-black/40 border border-white/10 rounded-2xl p-3 flex justify-center">
-                                  <img src={r.imageUrl} alt={r.title} className="max-h-[360px] w-auto object-contain rounded-xl" />
-                              </div>
-                          )}
-                          {items.length > 0 && (
-                              <div className="flex flex-wrap justify-center gap-2">
-                                  {items.map((item, idx) => (
-                                      <span
-                                          key={idx}
-                                          className={`px-3 py-1 rounded-lg text-xs font-bold border ${
-                                              r.winner && r.winner.toLowerCase() === item.toLowerCase()
-                                                  ? 'bg-amber-400 text-slate-950 border-amber-300'
-                                                  : 'bg-white/5 text-slate-200 border-white/10'
-                                          }`}
-                                      >
-                                          {item}
-                                      </span>
-                                  ))}
-                              </div>
-                          )}
-                          {r.winner && (
-                              <div className="bg-amber-500/20 border border-amber-400 rounded-2xl p-4">
-                                  <span className="text-[11px] font-bold uppercase tracking-widest text-amber-300 block">🏆 Ganador de la Ruleta</span>
-                                  <span className="text-2xl sm:text-3xl font-black text-white uppercase">{r.winner}</span>
-                              </div>
-                          )}
-                      </div>
-                  )}
-              </div>
+                      )}
+                  </div>
+              )}
+              {eliminated.length > 0 && (
+                  <div className="mt-2 pt-2 border-t border-white/10 flex flex-wrap items-center justify-center sm:justify-start gap-1.5">
+                      <span className="text-[10px] font-black uppercase tracking-wider text-rose-300 mr-1">
+                          Eliminados ({eliminated.length}):
+                      </span>
+                      {eliminated.map((person, idx) => (
+                          <span key={`${person}-${idx}`} className="px-2 py-0.5 rounded bg-rose-950/80 border border-rose-500/40 text-[11px] font-bold text-rose-200 line-through">
+                              {idx + 1}. {person}
+                          </span>
+                      ))}
+                  </div>
+              )}
+          </div>
+      ) : null;
 
-              <div className="relative z-10 text-center text-[11px] text-slate-500 font-mono">
-                  Solo visualización • Datos recibidos desde la otra página
+      return (
+          <div className="min-h-screen bg-[#060913] text-white flex flex-col items-center justify-center p-3 sm:p-6 relative overflow-hidden">
+              <button
+                  onClick={() => {
+                      setSyncedRouletteViewCode(null);
+                      if (window.location.search.includes('ruleta') || window.location.search.includes('roulette')) {
+                          window.history.replaceState({}, '', window.location.pathname);
+                      }
+                  }}
+                  className="fixed top-3 right-3 z-20 w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-xs font-bold flex items-center justify-center"
+                  title="Salir"
+              >
+                  ✕
+              </button>
+
+              <div className="w-full max-w-3xl bg-[#0a1324]/95 border-2 border-amber-400/75 rounded-3xl overflow-hidden shadow-2xl flex flex-col">
+                  {bannerPosition === 'top' && StandaloneBanner}
+
+                  <div className="flex-1 min-h-[380px] flex items-center justify-center bg-slate-950 relative overflow-hidden">
+                      {!r ? (
+                          <div className="p-10 text-center">
+                              <div className="text-4xl animate-pulse">🎡</div>
+                          </div>
+                      ) : r.displayMode === 'embed' && r.externalUrl ? (
+                          <div className="relative w-full h-[500px] overflow-hidden">
+                              <iframe
+                                  src={r.externalUrl}
+                                  title="Ruleta"
+                                  className="w-full bg-slate-950 border-0 absolute left-0 right-0"
+                                  style={{
+                                      height: `${100 + cropTop + cropBottom}%`,
+                                      top: `-${cropTop}%`,
+                                      transform: zoom > 1 ? `scale(${zoom})` : undefined,
+                                      transformOrigin: 'center center',
+                                  }}
+                                  allow="autoplay; fullscreen; clipboard-read; clipboard-write"
+                              />
+                          </div>
+                      ) : r.imageUrl ? (
+                          <img
+                              src={r.imageUrl}
+                              alt="Ruleta"
+                              className="max-h-[460px] w-auto object-contain p-2"
+                              style={zoom > 1 ? { transform: `scale(${zoom})` } : undefined}
+                          />
+                      ) : (
+                          <div className="p-10 text-center">
+                              <div className="text-5xl">🎡</div>
+                          </div>
+                      )}
+                  </div>
+
+                  {bannerPosition !== 'top' && StandaloneBanner}
               </div>
           </div>
       );
@@ -3889,20 +3922,24 @@ export const App: React.FC = () => {
           );
       })()}
 
-      {/* SCOREBOARD CONNECTION CODE MODAL (ONLY CODE TO CONNECT FROM ANOTHER PAGE) */}
+      {/* SCOREBOARD CONNECTION CODE MODAL */}
       {showScoreSyncModal && liveMatch && (() => {
           const activeCode = liveMatch.tvSettings?.scoreSyncCode || '';
           const isSyncOn = Boolean(liveMatch.tvSettings?.scoreSyncActive && activeCode);
+          const { sharedOrigin } = getShareableOrigins();
+          const sharePageUrl = activeCode ? `${sharedOrigin}/?syncScore=${encodeURIComponent(activeCode)}` : '';
+          const apiJsonUrl = activeCode ? `${sharedOrigin}/api/sync/score/${encodeURIComponent(activeCode)}` : '';
 
-          const publishNow = (codeToUse: string, matchObj: LiveMatchState) => {
+          const publishNow = (codeToUse: string, matchObj: LiveMatchState, webhookOverride?: string) => {
               const payload = buildScoreSyncPayload(matchObj, codeToUse);
-              publishScoreSync(codeToUse, payload)
+              publishScoreSync(codeToUse, payload, webhookOverride ?? matchObj.tvSettings?.scoreWebhookUrl)
                   .then((res) => setScoreSyncStatus({ ok: res.ok, at: new Date().toLocaleTimeString(), error: res.error }))
                   .catch((err: any) => setScoreSyncStatus({ ok: false, at: new Date().toLocaleTimeString(), error: err?.message || 'Error' }));
           };
 
-          const ensureCodeAndEnable = (forceNew = false) => {
-              const code = (!activeCode || forceNew) ? generateShortSyncCode('MRC') : activeCode;
+          const ensureCodeAndEnable = (forceNew = false, customCode?: string) => {
+              const sanitizedCustom = customCode ? sanitizeSyncCode(customCode) : '';
+              const code = sanitizedCustom || ((!activeCode || forceNew) ? generateShortSyncCode('MRC') : activeCode);
               const nextMatch: LiveMatchState = {
                   ...liveMatch,
                   tvSettings: {
@@ -3913,6 +3950,7 @@ export const App: React.FC = () => {
               };
               updateLiveMatch(() => nextMatch);
               publishNow(code, nextMatch);
+              if (sanitizedCustom) setCustomScoreCodeInput('');
           };
 
           const toggleSyncActive = () => {
@@ -3932,6 +3970,23 @@ export const App: React.FC = () => {
               if (nextActive) publishNow(activeCode, nextMatch);
           };
 
+          const saveWebhookUrl = () => {
+              const trimmed = scoreWebhookInput.trim();
+              const nextMatch: LiveMatchState = {
+                  ...liveMatch,
+                  tvSettings: {
+                      ...(liveMatch.tvSettings || { style: 'horizontal' }),
+                      scoreWebhookUrl: trimmed || undefined,
+                      scoreSyncCode: activeCode || generateShortSyncCode('MRC'),
+                      scoreSyncActive: true,
+                  }
+              };
+              updateLiveMatch(() => nextMatch);
+              publishNow(nextMatch.tvSettings!.scoreSyncCode!, nextMatch, trimmed || undefined);
+              setCopiedSyncToast(trimmed ? 'URL de envío guardada y sincronizada' : 'URL de envío eliminada');
+              setTimeout(() => setCopiedSyncToast(null), 2200);
+          };
+
           const handleCopy = (val: string, label: string) => {
               navigator.clipboard?.writeText(val).catch(() => {});
               setCopiedSyncToast(label);
@@ -3943,25 +3998,42 @@ export const App: React.FC = () => {
                   <div className="bg-slate-900 border border-cyan-500/30 rounded-2xl w-full max-w-md p-5 sm:p-6 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto">
                       <div className="flex items-center justify-between border-b border-white/10 pb-3">
                           <div>
-                              <h3 className="text-lg font-black text-white uppercase italic tracking-tight">🔗 Código de Conexión</h3>
-                              <p className="text-[11px] text-slate-400">Coloca este código en otra página para mostrar la marcación en vivo</p>
+                              <h3 className="text-lg font-black text-white uppercase italic tracking-tight">🔗 Compartir Marcador en Vivo</h3>
+                              <p className="text-[11px] text-slate-400">Conecta el marcador en vivo con otra página o dispositivo</p>
                           </div>
                           <button onClick={() => setShowScoreSyncModal(false)} className="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold">✕</button>
                       </div>
 
                       {!activeCode ? (
-                          <div className="text-center py-6 space-y-4">
-                              <p className="text-xs text-slate-300">Genera un código único de conexión para ingresarlo en la otra página y ver la marcación en vivo.</p>
+                          <div className="text-center py-4 space-y-4">
+                              <p className="text-xs text-slate-300">Genera un código o ingresa el código de tu otra página para transmitir los puntos en tiempo real.</p>
                               <button
                                   onClick={() => ensureCodeAndEnable(true)}
                                   className="w-full py-3.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs uppercase tracking-widest min-h-[46px]"
                               >
                                   ✨ Generar Código de Conexión
                               </button>
+                              <div className="flex gap-2 pt-1">
+                                  <input
+                                      type="text"
+                                      value={customScoreCodeInput}
+                                      onChange={e => setCustomScoreCodeInput(e.target.value)}
+                                      placeholder="O escribe un código (ej: MRC-1234)"
+                                      className="flex-1 px-3 py-2 bg-black/60 border border-white/15 rounded-xl text-white text-xs font-mono uppercase outline-none focus:border-cyan-400"
+                                  />
+                                  <button
+                                      type="button"
+                                      onClick={() => ensureCodeAndEnable(false, customScoreCodeInput)}
+                                      disabled={!sanitizeSyncCode(customScoreCodeInput)}
+                                      className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white text-xs font-bold uppercase"
+                                  >
+                                      Usar
+                                  </button>
+                              </div>
                           </div>
                       ) : (
                           <>
-                              <div className="bg-black/50 border border-cyan-500/30 rounded-2xl p-5 flex items-center justify-between gap-3">
+                              <div className="bg-black/50 border border-cyan-500/30 rounded-2xl p-4 flex items-center justify-between gap-3">
                                   <div>
                                       <span className="text-[10px] font-bold uppercase tracking-widest text-slate-400 block">Código de Conexión</span>
                                       <span className="text-3xl font-mono font-black text-cyan-300 tracking-widest select-all">{activeCode}</span>
@@ -4000,31 +4072,119 @@ export const App: React.FC = () => {
                                   </div>
                               )}
 
-                              <p className="text-[11px] text-slate-400 text-center bg-black/30 rounded-xl px-3 py-2.5 border border-white/5">
-                                  En la otra página, abre <span className="text-cyan-300 font-bold">«Ver Marcador en Vivo»</span> e ingresa este código para conectarse en tiempo real.
-                              </p>
-
-                              <div className="grid grid-cols-2 gap-2 pt-1">
+                              <div className="grid grid-cols-2 gap-2">
                                   <button
                                       onClick={() => handleCopy(activeCode, 'Código copiado')}
-                                      className="py-3 px-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-black uppercase min-h-[44px]"
+                                      className="py-2.5 px-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-black uppercase min-h-[42px]"
                                   >
                                       📋 Copiar Código
                                   </button>
                                   <button
                                       onClick={() => ensureCodeAndEnable(true)}
-                                      className="py-3 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold uppercase min-h-[44px]"
+                                      className="py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold uppercase min-h-[42px]"
                                   >
                                       🔄 Nuevo Código
                                   </button>
                               </div>
 
-                              <button
-                                  onClick={() => { setShowScoreSyncModal(false); setSyncedScoreViewCode(activeCode); }}
-                                  className="w-full py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 text-xs font-bold uppercase min-h-[42px]"
-                              >
-                                  👁️ Probar Marcador en Esta Pantalla
-                              </button>
+                              {/* Enlace directo & API para conectar otra página */}
+                              <div className="bg-black/40 border border-white/10 rounded-xl p-3 space-y-2.5">
+                                  <div>
+                                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
+                                          Enlace Directo (para abrir en otra pestaña / OBS / iframe)
+                                      </span>
+                                      <div className="flex gap-1.5">
+                                          <input
+                                              type="text"
+                                              readOnly
+                                              value={sharePageUrl}
+                                              className="flex-1 px-2.5 py-1.5 bg-black/60 border border-white/10 rounded-lg text-[11px] font-mono text-cyan-200 select-all"
+                                          />
+                                          <button
+                                              type="button"
+                                              onClick={() => handleCopy(sharePageUrl, 'Enlace directo copiado')}
+                                              className="px-2.5 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 text-[10px] font-black uppercase shrink-0"
+                                          >
+                                              Copiar
+                                          </button>
+                                      </div>
+                                  </div>
+
+                                  <div>
+                                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
+                                          Endpoint JSON en Tiempo Real (para conectar otra app)
+                                      </span>
+                                      <div className="flex gap-1.5">
+                                          <input
+                                              type="text"
+                                              readOnly
+                                              value={apiJsonUrl}
+                                              className="flex-1 px-2.5 py-1.5 bg-black/60 border border-white/10 rounded-lg text-[11px] font-mono text-emerald-200 select-all"
+                                          />
+                                          <button
+                                              type="button"
+                                              onClick={() => handleCopy(apiJsonUrl, 'URL API copiada')}
+                                              className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 text-[10px] font-black uppercase shrink-0"
+                                          >
+                                              Copiar
+                                          </button>
+                                      </div>
+                                  </div>
+                              </div>
+
+                              {/* Usar código específico o Webhook de la otra página */}
+                              <div className="bg-black/30 border border-white/10 rounded-xl p-3 space-y-2">
+                                  <div className="flex gap-1.5">
+                                      <input
+                                          type="text"
+                                          value={customScoreCodeInput}
+                                          onChange={e => setCustomScoreCodeInput(e.target.value)}
+                                          placeholder="Cambiar a código de la otra página..."
+                                          className="flex-1 px-2.5 py-1.5 bg-black/60 border border-white/10 rounded-lg text-white text-[11px] font-mono uppercase outline-none focus:border-cyan-400"
+                                      />
+                                      <button
+                                          type="button"
+                                          onClick={() => ensureCodeAndEnable(false, customScoreCodeInput)}
+                                          disabled={!sanitizeSyncCode(customScoreCodeInput)}
+                                          className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white text-[10px] font-bold uppercase"
+                                      >
+                                          Conectar
+                                      </button>
+                                  </div>
+                                  <div className="flex gap-1.5">
+                                      <input
+                                          type="url"
+                                          value={scoreWebhookInput || liveMatch.tvSettings?.scoreWebhookUrl || ''}
+                                          onChange={e => setScoreWebhookInput(e.target.value)}
+                                          placeholder="URL receptora externa opcional (https://...)"
+                                          className="flex-1 px-2.5 py-1.5 bg-black/60 border border-white/10 rounded-lg text-white text-[11px] font-mono outline-none focus:border-cyan-400"
+                                      />
+                                      <button
+                                          type="button"
+                                          onClick={saveWebhookUrl}
+                                          className="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 text-[10px] font-bold uppercase"
+                                      >
+                                          Guardar
+                                      </button>
+                                  </div>
+                              </div>
+
+                              <div className="grid grid-cols-2 gap-2">
+                                  <a
+                                      href={sharePageUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="py-2.5 px-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 text-xs font-bold uppercase text-center min-h-[42px] flex items-center justify-center"
+                                  >
+                                      ↗ Abrir Otra Página
+                                  </a>
+                                  <button
+                                      onClick={() => { setShowScoreSyncModal(false); setSyncedScoreViewCode(activeCode); }}
+                                      className="py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 text-xs font-bold uppercase min-h-[42px]"
+                                  >
+                                      👁️ Vista Previa
+                                  </button>
+                              </div>
 
                               {copiedSyncToast && (
                                   <p className="text-center text-xs font-bold text-emerald-400">{copiedSyncToast}</p>
@@ -4036,11 +4196,14 @@ export const App: React.FC = () => {
           );
       })()}
 
-      {/* RULETA EN TV (SOLO MUESTRA LA RULETA + PERSONA ELEGIDA ARRIBA/ABAJO PARA ELIMINADOS Y GANADOR) */}
+      {/* RULETA EN TV (SOLO RULETA + ELEGIDO EN ÉNFASIS ARRIBA O ABAJO, SIN TÍTULOS NI BOTONES EXTRA) */}
       {showRouletteModal && liveMatch && (() => {
           const curRoulette = liveMatch.tvSettings?.roulette;
           const eliminatedList = Array.isArray(curRoulette?.eliminated) ? curRoulette.eliminated : [];
           const bannerPos = curRoulette?.bannerPosition || 'bottom';
+          const cropTop = Math.max(0, Math.min(45, Number(curRoulette?.cropTop || 0)));
+          const cropBottom = Math.max(0, Math.min(45, Number(curRoulette?.cropBottom || 0)));
+          const zoom = Math.max(1, Math.min(2.4, Number(curRoulette?.zoom || 1)));
 
           const updateRouletteState = (partial: Partial<RouletteState>) => {
               const nextState: RouletteState = {
@@ -4050,12 +4213,15 @@ export const App: React.FC = () => {
                   frameAllowed: curRoulette?.frameAllowed,
                   displayMode: curRoulette?.displayMode || (curRoulette?.externalUrl && curRoulette?.frameAllowed !== false ? 'embed' : 'image'),
                   isVisibleOnTV: curRoulette?.isVisibleOnTV ?? true,
-                  title: curRoulette?.title || 'Ruleta Externa',
+                  title: '',
                   items: curRoulette?.items || [],
                   selectedPerson: curRoulette?.selectedPerson ?? null,
                   selectedStatus: curRoulette?.selectedStatus ?? null,
                   eliminated: curRoulette?.eliminated || [],
                   bannerPosition: curRoulette?.bannerPosition || 'bottom',
+                  cropTop: curRoulette?.cropTop ?? 0,
+                  cropBottom: curRoulette?.cropBottom ?? 0,
+                  zoom: curRoulette?.zoom ?? 1,
                   isSpinning: curRoulette?.isSpinning ?? false,
                   winner: curRoulette?.winner ?? null,
                   updatedAt: Date.now(),
@@ -4110,7 +4276,7 @@ export const App: React.FC = () => {
                       imageUrl: resolvedImage,
                       frameAllowed: frameOk,
                       displayMode: preferredMode,
-                      title: res.title || curRoulette?.title || 'Ruleta Externa',
+                      title: '',
                       items: res.items && res.items.length > 0 ? res.items : (curRoulette?.items || []),
                       selectedPerson: res.selectedPerson || curRoulette?.selectedPerson || null,
                       selectedStatus: res.selectedStatus || curRoulette?.selectedStatus || null,
@@ -4158,7 +4324,7 @@ export const App: React.FC = () => {
               <div className="bg-black/60 border border-amber-500/25 rounded-xl p-3 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[11px] font-black uppercase tracking-wider text-amber-300">
-                          Persona elegida en la ruleta
+                          Elegido en la ruleta
                       </span>
                       <div className="flex items-center gap-1 bg-black/50 p-0.5 rounded-lg border border-white/10">
                           <button
@@ -4187,6 +4353,12 @@ export const App: React.FC = () => {
                           type="text"
                           value={roulettePersonInput}
                           onChange={e => setRoulettePersonInput(e.target.value)}
+                          onKeyDown={e => {
+                              if (e.key === 'Enter' && roulettePersonInput.trim()) {
+                                  e.preventDefault();
+                                  handleMarkSelected('eliminado');
+                              }
+                          }}
                           placeholder="Nombre elegido que salió..."
                           className="flex-1 min-w-[160px] px-3 py-2 bg-black/60 border border-white/15 rounded-xl text-white text-xs font-bold outline-none focus:border-amber-400"
                       />
@@ -4209,31 +4381,51 @@ export const App: React.FC = () => {
                   </div>
 
                   {(curRoulette?.selectedPerson || curRoulette?.winner || eliminatedList.length > 0) && (
-                      <div className="pt-1.5 border-t border-white/10 space-y-1.5">
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                              {curRoulette?.selectedPerson && (
-                                  <span className="font-bold text-white">
-                                      Último:{' '}
-                                      <span className={curRoulette.selectedStatus === 'eliminado' ? 'text-rose-400' : 'text-amber-300'}>
-                                          {curRoulette.selectedPerson} ({curRoulette.selectedStatus === 'eliminado' ? 'Eliminado' : 'Ganador'})
+                      <div className="pt-2 border-t border-white/10 space-y-2">
+                          {curRoulette?.selectedPerson && (
+                              <div className={`px-3 py-2 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+                                  curRoulette.selectedStatus === 'eliminado'
+                                      ? 'bg-rose-600/20 border-rose-400/60'
+                                      : 'bg-amber-400/20 border-amber-300/70'
+                              }`}>
+                                  <div className="flex items-center gap-2 min-w-0">
+                                      <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase ${
+                                          curRoulette.selectedStatus === 'eliminado'
+                                              ? 'bg-rose-600 text-white'
+                                              : 'bg-amber-400 text-slate-950'
+                                      }`}>
+                                          {curRoulette.selectedStatus === 'eliminado' ? '✨ ELEGIDO • ❌ ELIMINADO' : '✨ ELEGIDO • 🏆 GANADOR'}
                                       </span>
-                                  </span>
-                              )}
-                              <button
-                                  type="button"
-                                  onClick={() => updateRouletteState({ selectedPerson: null, selectedStatus: null, eliminated: [], winner: null })}
-                                  className="text-[10px] font-bold uppercase text-slate-400 hover:text-rose-300"
-                              >
-                                  Limpiar resultados
-                              </button>
-                          </div>
+                                      <span className="text-base sm:text-lg font-black uppercase text-white truncate">
+                                          {curRoulette.selectedPerson}
+                                      </span>
+                                  </div>
+                                  <button
+                                      type="button"
+                                      onClick={() => updateRouletteState({ selectedPerson: null, selectedStatus: null, eliminated: [], winner: null })}
+                                      className="text-[10px] font-bold uppercase text-slate-300 hover:text-rose-300"
+                                  >
+                                      Limpiar
+                                  </button>
+                              </div>
+                          )}
                           {eliminatedList.length > 0 && (
-                              <div className="flex flex-wrap gap-1">
+                              <div className="flex flex-wrap items-center gap-1">
+                                  <span className="text-[10px] font-bold uppercase text-rose-400 mr-1">Eliminados:</span>
                                   {eliminatedList.map((p, i) => (
                                       <span key={`${p}-${i}`} className="px-2 py-0.5 rounded bg-rose-950/60 border border-rose-500/30 text-[10px] font-bold text-rose-200 line-through">
                                           {i + 1}. {p}
                                       </span>
                                   ))}
+                                  {!curRoulette?.selectedPerson && (
+                                      <button
+                                          type="button"
+                                          onClick={() => updateRouletteState({ selectedPerson: null, selectedStatus: null, eliminated: [], winner: null })}
+                                          className="ml-auto text-[10px] font-bold uppercase text-slate-400 hover:text-rose-300"
+                                      >
+                                          Limpiar
+                                      </button>
+                                  )}
                               </div>
                           )}
                       </div>
@@ -4246,27 +4438,41 @@ export const App: React.FC = () => {
           return (
               <div className="fixed inset-0 bg-black/85 z-[130] flex items-center justify-center p-2 sm:p-5 backdrop-blur-md overflow-y-auto">
                   <div className="bg-[#0a1324] border border-amber-400/50 rounded-2xl w-full max-w-3xl p-4 sm:p-5 shadow-2xl space-y-3 max-h-[94vh] flex flex-col">
-                      {/* Barra superior mínima para enlace y mostrar en TV */}
+                      {/* Barra superior mínima */}
                       <div className="flex flex-wrap items-center gap-2 border-b border-white/10 pb-3">
                           <span className="text-lg">🎡</span>
                           <input
                               type="url"
                               value={rouletteCodeInput}
                               onChange={e => { setRouletteCodeInput(e.target.value); setRouletteConnectError(null); }}
-                              placeholder="Pega el enlace de la ruleta (https://...)"
-                              className="flex-1 min-w-[180px] px-3 py-2 bg-black/60 border border-white/15 rounded-xl text-white text-xs font-mono focus:border-amber-400 outline-none"
+                              placeholder="Enlace de la ruleta (https://...)"
+                              className="flex-1 min-w-[160px] px-3 py-2 bg-black/60 border border-white/15 rounded-xl text-white text-xs font-mono focus:border-amber-400 outline-none"
                           />
                           <button
                               onClick={() => handleFetchExternalRoulette()}
                               disabled={!rouletteCodeInput.trim() || rouletteLoadingLink}
-                              className="px-3.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-slate-950 font-black text-xs uppercase shrink-0 min-h-[38px]"
+                              className="px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-slate-950 font-black text-xs uppercase shrink-0 min-h-[38px]"
                           >
                               {rouletteLoadingLink ? '...' : 'Traer'}
                           </button>
-                          <label className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold uppercase cursor-pointer shrink-0">
+                          <label className="px-2.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold uppercase cursor-pointer shrink-0">
                               🖼️ Imagen
                               <input type="file" accept="image/*" onChange={handleImageFileChange} className="hidden" />
                           </label>
+                          {hasRouletteSource && (
+                              <button
+                                  type="button"
+                                  onClick={() => setShowRouletteCrop(v => !v)}
+                                  className={`px-2.5 py-2 rounded-xl text-[11px] font-bold uppercase shrink-0 min-h-[38px] ${
+                                      showRouletteCrop || cropTop > 0 || cropBottom > 0 || zoom > 1
+                                          ? 'bg-amber-500/25 text-amber-200 border border-amber-400/40'
+                                          : 'bg-white/10 text-slate-200 hover:bg-white/20'
+                                  }`}
+                                  title="Recortar títulos y botones para mostrar solo la ruleta"
+                              >
+                                  ✂️ Enmarcar
+                              </button>
+                          )}
                           <button
                               onClick={() => updateRouletteState({ isVisibleOnTV: !curRoulette?.isVisibleOnTV })}
                               disabled={!hasRouletteSource}
@@ -4281,6 +4487,65 @@ export const App: React.FC = () => {
                           <button onClick={() => setShowRouletteModal(false)} className="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold shrink-0">✕</button>
                       </div>
 
+                      {showRouletteCrop && hasRouletteSource && (
+                          <div className="bg-black/50 border border-amber-400/30 rounded-xl p-3 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="text-[10px] font-black uppercase tracking-wider text-amber-300">
+                                      Recortar textos externos (solo ruleta en TV)
+                                  </span>
+                                  <div className="flex items-center gap-1.5">
+                                      <button
+                                          type="button"
+                                          onClick={() => updateRouletteState({ cropTop: 18, cropBottom: 24, zoom: 1.18 })}
+                                          className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 text-[10px] font-black uppercase"
+                                      >
+                                          Ocultar títulos y botones
+                                      </button>
+                                      <button
+                                          type="button"
+                                          onClick={() => updateRouletteState({ cropTop: 0, cropBottom: 0, zoom: 1 })}
+                                          className="px-2.5 py-1 rounded-lg bg-white/10 text-slate-300 text-[10px] font-bold uppercase"
+                                      >
+                                          Restablecer
+                                      </button>
+                                  </div>
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[10px] text-slate-300">
+                                  <label className="flex flex-col gap-1">
+                                      <span>Arriba: {cropTop}%</span>
+                                      <input
+                                          type="range"
+                                          min={0}
+                                          max={40}
+                                          value={cropTop}
+                                          onChange={e => updateRouletteState({ cropTop: Number(e.target.value) })}
+                                      />
+                                  </label>
+                                  <label className="flex flex-col gap-1">
+                                      <span>Abajo: {cropBottom}%</span>
+                                      <input
+                                          type="range"
+                                          min={0}
+                                          max={40}
+                                          value={cropBottom}
+                                          onChange={e => updateRouletteState({ cropBottom: Number(e.target.value) })}
+                                      />
+                                  </label>
+                                  <label className="flex flex-col gap-1">
+                                      <span>Zoom: {zoom.toFixed(2)}x</span>
+                                      <input
+                                          type="range"
+                                          min={1}
+                                          max={2.2}
+                                          step={0.05}
+                                          value={zoom}
+                                          onChange={e => updateRouletteState({ zoom: Number(e.target.value) })}
+                                      />
+                                  </label>
+                              </div>
+                          </div>
+                      )}
+
                       {rouletteConnectError && (
                           <p className="text-[11px] text-rose-400 font-bold">{rouletteConnectError}</p>
                       )}
@@ -4288,26 +4553,32 @@ export const App: React.FC = () => {
                       {bannerPos === 'top' && ResultControlBar}
 
                       {/* Solo la Ruleta */}
-                      <div className="flex-1 min-h-[260px] bg-slate-950 border border-white/10 rounded-2xl overflow-hidden flex items-center justify-center relative">
+                      <div className="flex-1 min-h-[280px] bg-slate-950 border border-white/10 rounded-2xl overflow-hidden flex items-center justify-center relative">
                           {curRoulette?.displayMode === 'embed' && curRoulette?.externalUrl ? (
-                              <iframe
-                                  src={curRoulette.externalUrl}
-                                  title={curRoulette.title || 'Ruleta'}
-                                  className="w-full h-[420px] bg-slate-950 border-0"
-                                  allow="autoplay; fullscreen; clipboard-read; clipboard-write"
-                              />
+                              <div className="relative w-full h-[420px] overflow-hidden">
+                                  <iframe
+                                      src={curRoulette.externalUrl}
+                                      title="Ruleta"
+                                      className="w-full bg-slate-950 border-0 absolute left-0 right-0"
+                                      style={{
+                                          height: `${100 + cropTop + cropBottom}%`,
+                                          top: `-${cropTop}%`,
+                                          transform: zoom > 1 ? `scale(${zoom})` : undefined,
+                                          transformOrigin: 'center center',
+                                      }}
+                                      allow="autoplay; fullscreen; clipboard-read; clipboard-write"
+                                  />
+                              </div>
                           ) : curRoulette?.imageUrl ? (
                               <img
                                   src={curRoulette.imageUrl}
                                   alt="Ruleta"
-                                  className="max-h-[380px] w-auto object-contain p-2"
+                                  className="max-h-[380px] w-auto object-contain p-2 transition-transform"
+                                  style={zoom > 1 ? { transform: `scale(${zoom})` } : undefined}
                               />
                           ) : (
-                              <div className="p-8 text-center space-y-2">
+                              <div className="p-8 text-center">
                                   <div className="text-4xl">🎡</div>
-                                  <p className="text-xs text-slate-400">
-                                      Pega el enlace de la otra ruleta arriba y presiona <span className="text-amber-300 font-bold">Traer</span> para mostrar solo la ruleta aquí y en la pantalla TV.
-                                  </p>
                               </div>
                           )}
                       </div>

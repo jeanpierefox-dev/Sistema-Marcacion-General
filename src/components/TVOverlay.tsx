@@ -3470,7 +3470,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
   );
 };
 
-// --- BROADCAST ROULETTE OVERLAY (SOLO RULETA + ELEGIDO ARRIBA O ABAJO PARA ESPECTADORES) ---
+// --- BROADCAST ROULETTE OVERLAY (SOLO RULETA + ELEGIDO EN ÉNFASIS ARRIBA O ABAJO PARA ESPECTADORES) ---
 const BroadcastRouletteOverlay: React.FC<{ roulette: NonNullable<LiveMatchState['tvSettings']>['roulette'] }> = ({ roulette }) => {
   const [embedKey] = useState(0);
   if (!roulette) return null;
@@ -3483,49 +3483,60 @@ const BroadcastRouletteOverlay: React.FC<{ roulette: NonNullable<LiveMatchState[
     roulette.selectedStatus ||
     (roulette.winner ? 'ganador' : null);
   const bannerPosition = roulette.bannerPosition || 'bottom';
+  const cropTop = Math.max(0, Math.min(45, Number(roulette.cropTop || 0)));
+  const cropBottom = Math.max(0, Math.min(45, Number(roulette.cropBottom || 0)));
+  const zoom = Math.max(1, Math.min(2.4, Number(roulette.zoom || 1)));
+  const isEliminated = chosenStatus === 'eliminado';
 
-  const ResultBanner = (chosenPerson || eliminated.length > 0 || roulette.isSpinning) ? (
-    <div className={`w-full bg-[#070d1b]/95 px-4 sm:px-6 py-3 sm:py-3.5 ${
-      bannerPosition === 'top' ? 'border-b border-amber-400/40' : 'border-t border-amber-400/40'
+  const ResultBanner = (chosenPerson || eliminated.length > 0) ? (
+    <div className={`w-full px-4 sm:px-7 py-3.5 sm:py-4 transition-all duration-300 ${
+      isEliminated
+        ? 'bg-gradient-to-r from-rose-950/95 via-[#2a0912]/95 to-rose-950/95'
+        : 'bg-gradient-to-r from-[#1a1304]/95 via-[#0e172a]/95 to-[#1a1304]/95'
+    } ${
+      bannerPosition === 'top' ? 'border-b-2 border-amber-400/70' : 'border-t-2 border-amber-400/70'
     }`}>
-      {roulette.isSpinning ? (
-        <div className="text-center py-1">
-          <span className="text-xs sm:text-sm font-black uppercase tracking-widest text-amber-300 animate-pulse">
-            🌀 Girando ruleta...
-          </span>
-        </div>
-      ) : chosenPerson && (
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-center sm:text-left">
-          <div className="flex items-center justify-center sm:justify-start gap-2.5 min-w-0">
-            <span className={`px-2.5 py-1 rounded-lg text-[10px] sm:text-xs font-black uppercase tracking-wider shrink-0 ${
-              chosenStatus === 'eliminado'
+      {chosenPerson && (
+        <div
+          key={`${chosenPerson}-${chosenStatus || 'elegido'}`}
+          className={`animate-in zoom-in-95 fade-in duration-300 rounded-2xl px-4 sm:px-6 py-3 border-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 shadow-2xl ${
+            isEliminated
+              ? 'bg-rose-600/20 border-rose-400 shadow-[0_0_28px_rgba(244,63,94,0.45)]'
+              : 'bg-amber-400/20 border-amber-300 shadow-[0_0_32px_rgba(251,191,36,0.55)]'
+          }`}
+        >
+          <div className="flex flex-col sm:flex-row items-center justify-center sm:justify-start gap-2.5 min-w-0">
+            <span className={`px-3 py-1 rounded-lg text-[11px] sm:text-xs font-black uppercase tracking-widest shrink-0 shadow ${
+              isEliminated
                 ? 'bg-rose-600 text-white'
                 : 'bg-amber-400 text-slate-950'
             }`}>
-              {chosenStatus === 'eliminado' ? '❌ Eliminado' : '🏆 Ganador'}
+              {isEliminated ? '✨ ELEGIDO • ❌ ELIMINADO' : '✨ ELEGIDO • 🏆 GANADOR'}
             </span>
-            <span className="text-lg sm:text-2xl font-black text-white uppercase tracking-wide truncate">
+            <span className={`text-2xl sm:text-4xl font-black uppercase tracking-wide truncate drop-shadow-[0_2px_14px_rgba(0,0,0,0.8)] ${
+              isEliminated ? 'text-rose-100' : 'text-amber-200'
+            }`}>
               {chosenPerson}
             </span>
           </div>
-          {roulette.winner && chosenStatus === 'eliminado' && (
-            <div className="inline-flex items-center justify-center gap-1.5 px-3 py-1 rounded-lg bg-amber-400/20 border border-amber-400/50">
-              <span className="text-[10px] font-bold uppercase text-amber-300">🏆 Ganador:</span>
-              <span className="text-xs sm:text-sm font-black uppercase text-white">{roulette.winner}</span>
+          {roulette.winner && isEliminated && (
+            <div className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-400 text-slate-950 shrink-0 shadow">
+              <span className="text-[10px] font-black uppercase">🏆 Ganador:</span>
+              <span className="text-xs sm:text-sm font-black uppercase">{roulette.winner}</span>
             </div>
           )}
         </div>
       )}
 
       {eliminated.length > 0 && (
-        <div className="mt-2 pt-2 border-t border-white/10 flex flex-wrap items-center justify-center sm:justify-start gap-1.5">
-          <span className="text-[10px] font-black uppercase tracking-wider text-rose-400 mr-1">
+        <div className="mt-2.5 pt-2 border-t border-white/10 flex flex-wrap items-center justify-center sm:justify-start gap-1.5">
+          <span className="text-[10px] font-black uppercase tracking-wider text-rose-300 mr-1">
             Eliminados ({eliminated.length}):
           </span>
           {eliminated.map((person, idx) => (
             <span
               key={`${person}-${idx}`}
-              className="px-2 py-0.5 rounded bg-rose-950/70 border border-rose-500/35 text-[11px] font-bold text-rose-200 line-through decoration-rose-400/80"
+              className="px-2.5 py-0.5 rounded-md bg-rose-950/80 border border-rose-500/40 text-[11px] font-bold text-rose-200 line-through decoration-rose-400"
             >
               {idx + 1}. {person}
             </span>
@@ -3535,6 +3546,8 @@ const BroadcastRouletteOverlay: React.FC<{ roulette: NonNullable<LiveMatchState[
     </div>
   ) : null;
 
+  const iframeHeightPercent = 100 + cropTop + cropBottom;
+
   return (
     <div className="fixed inset-0 z-[125] flex items-center justify-center p-3 sm:p-6 bg-black/55 backdrop-blur-sm pointer-events-none animate-in fade-in zoom-in-95 duration-300">
       <div className={`pointer-events-auto bg-[#0a1324]/95 border-2 border-amber-400/80 rounded-3xl overflow-hidden shadow-[0_25px_70px_rgba(0,0,0,0.9)] flex flex-col w-full ${
@@ -3542,31 +3555,35 @@ const BroadcastRouletteOverlay: React.FC<{ roulette: NonNullable<LiveMatchState[
       }`}>
         {bannerPosition === 'top' && ResultBanner}
 
-        {/* Solo la Ruleta (página enlazada o imagen traída) */}
-        <div className="flex-1 min-h-0 flex items-center justify-center bg-slate-950/90 overflow-hidden">
+        {/* Solo la Ruleta (sin títulos ni controles extra) */}
+        <div className="flex-1 min-h-0 flex items-center justify-center bg-slate-950/90 overflow-hidden relative">
           {hasExternalEmbed && roulette.externalUrl ? (
-            <iframe
-              key={embedKey}
-              src={roulette.externalUrl}
-              title={roulette.title || 'Ruleta'}
-              className="w-full h-full bg-slate-950 border-0 min-h-[320px]"
-              allow="autoplay; fullscreen; clipboard-read; clipboard-write"
-            />
+            <div className="relative w-full h-full overflow-hidden">
+              <iframe
+                key={embedKey}
+                src={roulette.externalUrl}
+                title="Ruleta"
+                className="w-full bg-slate-950 border-0 absolute left-0 right-0"
+                style={{
+                  height: `${iframeHeightPercent}%`,
+                  top: `-${cropTop}%`,
+                  transform: zoom > 1 ? `scale(${zoom})` : undefined,
+                  transformOrigin: 'center center',
+                }}
+                allow="autoplay; fullscreen; clipboard-read; clipboard-write"
+              />
+            </div>
           ) : hasImage ? (
             <img
               key={embedKey}
               src={roulette.imageUrl}
-              alt={roulette.title || 'Ruleta'}
-              className={`w-full h-full max-h-[440px] object-contain p-2 transition-transform duration-700 ${
-                roulette.isSpinning ? 'animate-pulse scale-[0.98]' : ''
-              }`}
+              alt="Ruleta"
+              className="w-full h-full max-h-[440px] object-contain p-2 transition-transform duration-500"
+              style={zoom > 1 ? { transform: `scale(${zoom})` } : undefined}
             />
           ) : (
             <div className="p-10 text-center">
-              <div className="text-5xl mb-2">{roulette.isSpinning ? '🌀' : '🎡'}</div>
-              <p className="text-xs font-bold uppercase tracking-widest text-slate-300">
-                Ruleta Conectada
-              </p>
+              <div className="text-5xl">{roulette.isSpinning ? '🌀' : '🎡'}</div>
             </div>
           )}
         </div>

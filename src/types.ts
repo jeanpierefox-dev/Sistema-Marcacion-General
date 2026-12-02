@@ -194,6 +194,9 @@ export interface RouletteState {
   selectedStatus?: 'eliminado' | 'ganador' | null;
   eliminated?: string[];
   bannerPosition?: 'top' | 'bottom';
+  cropTop?: number;
+  cropBottom?: number;
+  zoom?: number;
   isSpinning: boolean;
   targetIndex?: number;
   winner?: string | null;

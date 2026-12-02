@@ -3,6 +3,103 @@ import { createServer as createViteServer } from "vite";
 import { WebSocketServer, WebSocket } from "ws";
 import http from "http";
 import path from "path";
+import fs from "fs";
+
+function loadFirebaseConfig(): { projectId?: string; firestoreDatabaseId?: string } {
+  try {
+    const raw = fs.readFileSync(path.resolve("firebase-applet-config.json"), "utf8");
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}
+
+const fbConfig = loadFirebaseConfig();
+const FB_PROJECT_ID = fbConfig.projectId || "";
+const FB_DATABASE_ID = fbConfig.firestoreDatabaseId || "(default)";
+const FB_BASE_URL = FB_PROJECT_ID
+  ? `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(FB_PROJECT_ID)}/databases/${encodeURIComponent(FB_DATABASE_ID)}/documents/app_state`
+  : "";
+
+function fromFirestoreValue(val: any): any {
+  if (!val || typeof val !== "object") return undefined;
+  if ("nullValue" in val) return null;
+  if ("booleanValue" in val) return Boolean(val.booleanValue);
+  if ("integerValue" in val) return Number(val.integerValue);
+  if ("doubleValue" in val) return Number(val.doubleValue);
+  if ("stringValue" in val) return String(val.stringValue);
+  if ("timestampValue" in val) return String(val.timestampValue);
+  if ("arrayValue" in val) {
+    const values = val.arrayValue?.values || [];
+    return values.map(fromFirestoreValue);
+  }
+  if ("mapValue" in val) {
+    const fields = val.mapValue?.fields || {};
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(fields)) {
+      const decoded = fromFirestoreValue(v);
+      if (decoded !== undefined) out[k] = decoded;
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function toFirestoreValue(val: any): any {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === "boolean") return { booleanValue: val };
+  if (typeof val === "number") {
+    return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+  }
+  if (typeof val === "string") return { stringValue: val };
+  if (Array.isArray(val)) {
+    return { arrayValue: { values: val.map((item) => toFirestoreValue(item)) } };
+  }
+  if (typeof val === "object") {
+    const fields: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (v !== undefined) fields[k] = toFirestoreValue(v);
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+async function readFirestoreAppState(docId: string): Promise<any | null> {
+  if (!FB_BASE_URL || !docId) return null;
+  try {
+    const resp = await fetch(`${FB_BASE_URL}/${encodeURIComponent(docId)}`);
+    if (!resp.ok) return null;
+    const json: any = await resp.json();
+    const dataField = json?.fields?.data;
+    if (!dataField) return null;
+    return fromFirestoreValue(dataField);
+  } catch {
+    return null;
+  }
+}
+
+async function writeFirestoreAppState(docId: string, data: any): Promise<boolean> {
+  if (!FB_BASE_URL || !docId) return false;
+  try {
+    const cleanData = JSON.parse(JSON.stringify(data === undefined ? null : data));
+    const body = {
+      fields: {
+        id: { stringValue: docId.slice(0, 64) },
+        updatedAt: { stringValue: new Date().toISOString() },
+        data: toFirestoreValue(cleanData),
+      },
+    };
+    const resp = await fetch(`${FB_BASE_URL}/${encodeURIComponent(docId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
 
 async function startServer() {
   const app = express();
@@ -60,6 +157,7 @@ async function startServer() {
     res.header("Access-Control-Allow-Origin", "*");
     res.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     res.header("Access-Control-Allow-Headers", "Content-Type");
+    res.header("Cache-Control", "no-store, no-cache, must-revalidate");
     if (_req.method === "OPTIONS") {
       return res.sendStatus(204);
     }
@@ -75,6 +173,78 @@ async function startServer() {
     roulette: {},
   };
 
+  const normalizeRoomCode = (raw: string) => {
+    let clean = String(raw || "").trim().replace(/[^a-zA-Z0-9_-]/g, "").toUpperCase();
+    clean = clean.replace(/^(SCORE_SYNC_|ROULETTE_SYNC_)/, "");
+    if (/^MRC[A-Z0-9]{4,}$/.test(clean)) clean = `MRC-${clean.slice(3)}`;
+    if (/^RUL[A-Z0-9]{4,}$/.test(clean)) clean = `RUL-${clean.slice(3)}`;
+    return clean;
+  };
+
+  const getTimestampMs = (obj: any): number => {
+    if (!obj || obj.updatedAt === undefined || obj.updatedAt === null) return 0;
+    if (typeof obj.updatedAt === "number") return obj.updatedAt;
+    const parsed = Date.parse(String(obj.updatedAt));
+    return Number.isNaN(parsed) ? 0 : parsed;
+  };
+
+  const resolveScoreRoom = async (code: string) => {
+    const local = syncRooms.score[code];
+    const remote = await readFirestoreAppState(`score_sync_${code}`);
+    if (remote && (!local || getTimestampMs(remote) >= getTimestampMs(local))) {
+      syncRooms.score[code] = remote;
+      return remote;
+    }
+    if (local) return local;
+    // Fallback: if liveMatch in Firestore is currently publishing this code, build minimal live scoreboard payload
+    const liveMatch = await readFirestoreAppState("liveMatch");
+    if (liveMatch && liveMatch?.tvSettings?.scoreSyncCode && normalizeRoomCode(liveMatch.tvSettings.scoreSyncCode) === code) {
+      const sets: any[] = Array.isArray(liveMatch.sets) ? liveMatch.sets : [];
+      const curSet = Number(liveMatch.currentSet || 1);
+      let setsWonA = 0;
+      let setsWonB = 0;
+      sets.forEach((s: any, idx: number) => {
+        if (idx + 1 < curSet || liveMatch.status === "finished") {
+          if (Number(s.scoreA) > Number(s.scoreB)) setsWonA++;
+          else if (Number(s.scoreB) > Number(s.scoreA)) setsWonB++;
+        }
+      });
+      const fallbackPayload = {
+        code,
+        matchId: liveMatch.matchId || "",
+        tournamentName: "Marcador Oficial en Vivo",
+        currentSet: curSet,
+        status: liveMatch.status || "playing",
+        scoreA: Number(liveMatch.scoreA || 0),
+        scoreB: Number(liveMatch.scoreB || 0),
+        setsWonA,
+        setsWonB,
+        sets: sets.map((s: any) => ({ scoreA: Number(s.scoreA || 0), scoreB: Number(s.scoreB || 0) })),
+        servingTeamId: liveMatch.servingTeamId || "",
+        timeoutsA: Number(liveMatch.timeoutsA || 0),
+        timeoutsB: Number(liveMatch.timeoutsB || 0),
+        substitutionsA: Number(liveMatch.substitutionsA || 0),
+        substitutionsB: Number(liveMatch.substitutionsB || 0),
+        teamA: { id: "A", name: "Equipo A", color: "#06b6d4" },
+        teamB: { id: "B", name: "Equipo B", color: "#f43f5e" },
+        updatedAt: Date.now(),
+      };
+      syncRooms.score[code] = fallbackPayload;
+      return fallbackPayload;
+    }
+    return null;
+  };
+
+  const resolveRouletteRoom = async (code: string) => {
+    const local = syncRooms.roulette[code];
+    const remote = await readFirestoreAppState(`roulette_sync_${code}`);
+    if (remote && (!local || getTimestampMs(remote) >= getTimestampMs(local))) {
+      syncRooms.roulette[code] = remote;
+      return remote;
+    }
+    return local || null;
+  };
+
   const broadcastSse = (kind: 'score' | 'roulette', code: string, payload: any) => {
     const clients = sseClients[kind][code];
     if (!clients) return;
@@ -88,16 +258,26 @@ async function startServer() {
     });
   };
 
-  app.get("/api/sync/score/:code", (req, res) => {
-    const code = String(req.params.code || "").replace(/[^a-zA-Z0-9_-]/g, "").toUpperCase();
-    if (!code || !syncRooms.score[code]) {
-      return res.status(404).json({ error: "Sync code not found" });
-    }
-    res.json(syncRooms.score[code]);
+  app.get("/api/sync/score", async (req, res) => {
+    const code = normalizeRoomCode(String(req.query.code || req.query.syncScore || ""));
+    if (!code) return res.status(400).json({ error: "Missing code" });
+    const data = await resolveScoreRoom(code);
+    if (!data) return res.status(404).json({ error: "Sync code not found" });
+    res.json(data);
   });
 
-  app.get("/api/sync/score/:code/stream", (req, res) => {
-    const code = String(req.params.code || "").replace(/[^a-zA-Z0-9_-]/g, "").toUpperCase();
+  app.get("/api/sync/score/:code", async (req, res) => {
+    const code = normalizeRoomCode(req.params.code);
+    if (!code) return res.status(400).json({ error: "Invalid code" });
+    const data = await resolveScoreRoom(code);
+    if (!data) {
+      return res.status(404).json({ error: "Sync code not found" });
+    }
+    res.json(data);
+  });
+
+  app.get("/api/sync/score/:code/stream", async (req, res) => {
+    const code = normalizeRoomCode(req.params.code);
     if (!code) return res.status(400).end();
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache");
@@ -105,41 +285,60 @@ async function startServer() {
     res.flushHeaders?.();
     if (!sseClients.score[code]) sseClients.score[code] = new Set();
     sseClients.score[code].add(res);
-    if (syncRooms.score[code]) {
-      res.write(`data: ${JSON.stringify(syncRooms.score[code])}\n\n`);
+    let lastSentTs = 0;
+    const initial = await resolveScoreRoom(code);
+    if (initial) {
+      lastSentTs = getTimestampMs(initial);
+      res.write(`data: ${JSON.stringify(initial)}\n\n`);
     }
+    const syncWatcher = setInterval(async () => {
+      const latest = await readFirestoreAppState(`score_sync_${code}`);
+      if (latest) {
+        const latestTs = getTimestampMs(latest);
+        if (latestTs > lastSentTs) {
+          lastSentTs = latestTs;
+          syncRooms.score[code] = latest;
+          try { res.write(`data: ${JSON.stringify(latest)}\n\n`); } catch {}
+        }
+      }
+    }, 2500);
     const keepAlive = setInterval(() => {
       try { res.write(": ping\n\n"); } catch {}
     }, 20000);
     req.on("close", () => {
+      clearInterval(syncWatcher);
       clearInterval(keepAlive);
       sseClients.score[code]?.delete(res);
     });
   });
 
   app.post("/api/sync/score/:code", (req, res) => {
-    const code = String(req.params.code || "").replace(/[^a-zA-Z0-9_-]/g, "").toUpperCase();
+    const code = normalizeRoomCode(req.params.code);
     if (!code) return res.status(400).json({ error: "Invalid code" });
-    syncRooms.score[code] = req.body;
-    broadcastSse('score', code, req.body);
+    const payload = { ...req.body, code, updatedAt: req.body?.updatedAt || Date.now() };
+    syncRooms.score[code] = payload;
+    broadcastSse('score', code, payload);
     wss.clients.forEach((client) => {
       if (client.readyState === WebSocket.OPEN) {
-        client.send(JSON.stringify({ type: 'SYNC_SCORE', code, data: req.body }));
+        client.send(JSON.stringify({ type: 'SYNC_SCORE', code, data: payload }));
       }
     });
+    writeFirestoreAppState(`score_sync_${code}`, payload).catch(() => {});
     res.json({ ok: true, code });
   });
 
-  app.get("/api/sync/roulette/:code", (req, res) => {
-    const code = String(req.params.code || "").replace(/[^a-zA-Z0-9_-]/g, "").toUpperCase();
-    if (!code || !syncRooms.roulette[code]) {
+  app.get("/api/sync/roulette/:code", async (req, res) => {
+    const code = normalizeRoomCode(req.params.code);
+    if (!code) return res.status(400).json({ error: "Invalid code" });
+    const data = await resolveRouletteRoom(code);
+    if (!data) {
       return res.status(404).json({ error: "Roulette code not found" });
     }
-    res.json(syncRooms.roulette[code]);
+    res.json(data);
   });
 
-  app.get("/api/sync/roulette/:code/stream", (req, res) => {
-    const code = String(req.params.code || "").replace(/[^a-zA-Z0-9_-]/g, "").toUpperCase();
+  app.get("/api/sync/roulette/:code/stream", async (req, res) => {
+    const code = normalizeRoomCode(req.params.code);
     if (!code) return res.status(400).end();
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache");
@@ -147,28 +346,45 @@ async function startServer() {
     res.flushHeaders?.();
     if (!sseClients.roulette[code]) sseClients.roulette[code] = new Set();
     sseClients.roulette[code].add(res);
-    if (syncRooms.roulette[code]) {
-      res.write(`data: ${JSON.stringify(syncRooms.roulette[code])}\n\n`);
+    let lastSentTs = 0;
+    const initial = await resolveRouletteRoom(code);
+    if (initial) {
+      lastSentTs = getTimestampMs(initial);
+      res.write(`data: ${JSON.stringify(initial)}\n\n`);
     }
+    const syncWatcher = setInterval(async () => {
+      const latest = await readFirestoreAppState(`roulette_sync_${code}`);
+      if (latest) {
+        const latestTs = getTimestampMs(latest);
+        if (latestTs > lastSentTs) {
+          lastSentTs = latestTs;
+          syncRooms.roulette[code] = latest;
+          try { res.write(`data: ${JSON.stringify(latest)}\n\n`); } catch {}
+        }
+      }
+    }, 2500);
     const keepAlive = setInterval(() => {
       try { res.write(": ping\n\n"); } catch {}
     }, 20000);
     req.on("close", () => {
+      clearInterval(syncWatcher);
       clearInterval(keepAlive);
       sseClients.roulette[code]?.delete(res);
     });
   });
 
   app.post("/api/sync/roulette/:code", (req, res) => {
-    const code = String(req.params.code || "").replace(/[^a-zA-Z0-9_-]/g, "").toUpperCase();
+    const code = normalizeRoomCode(req.params.code);
     if (!code) return res.status(400).json({ error: "Invalid code" });
-    syncRooms.roulette[code] = req.body;
-    broadcastSse('roulette', code, req.body);
+    const payload = { ...req.body, syncCode: code, updatedAt: req.body?.updatedAt || Date.now() };
+    syncRooms.roulette[code] = payload;
+    broadcastSse('roulette', code, payload);
     wss.clients.forEach((client) => {
       if (client.readyState === WebSocket.OPEN) {
-        client.send(JSON.stringify({ type: 'SYNC_ROULETTE', code, data: req.body }));
+        client.send(JSON.stringify({ type: 'SYNC_ROULETTE', code, data: payload }));
       }
     });
+    writeFirestoreAppState(`roulette_sync_${code}`, payload).catch(() => {});
     res.json({ ok: true, code });
   });
 
