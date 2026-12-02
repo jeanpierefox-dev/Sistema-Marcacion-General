@@ -203,6 +203,7 @@ export interface RouletteState {
   spinTrigger?: number;
   rotationDeg?: number;
   updatedAt?: number | string;
+  explicitlyActivatedAt?: number;
 }
 
 export interface SyncedScoreboardPayload {
@@ -224,6 +225,7 @@ export interface SyncedScoreboardPayload {
   substitutionsB: number;
   teamA: { id: string; name: string; logoUrl?: string; color?: string };
   teamB: { id: string; name: string; logoUrl?: string; color?: string };
+  swapSides?: boolean;
   updatedAt: number | string;
 }
 
@@ -233,10 +235,12 @@ export interface VarChallengeState {
   requestingTeamName?: string;
   challengeType: 'attack_touch' | 'net_touch' | 'in_out' | 'serve_foot' | 'general';
   challengeLabel: string;
-  cameraAngle: 'attack' | 'serve' | 'halcon' | 'crowd' | 'wireless' | 'timeout';
+  sectionId?: string;
+  cameraAngle: 'attack' | 'serve' | 'halcon' | 'crowd' | 'wireless' | 'timeout' | string;
   cameraLabel?: string;
   assignedWirelessPeerId?: string;
   replayDataUrl?: string;
+  selectedRegion?: { x: number; y: number; w: number; h: number } | null;
   verdict?: 'IN_PROGRESS' | 'BALL_IN' | 'BALL_OUT' | 'TOUCH_NET' | 'TOUCH_BLOCK' | 'CONFIRMED' | 'OVERTURNED' | null;
   slowMoSpeed: number;
   replayFrameIndex?: number;

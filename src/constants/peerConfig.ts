@@ -32,10 +32,24 @@ export function getVarPeerId(matchId: string): string {
  */
 export function getVarDirectUrl(matchId: string, section?: string, label?: string): string {
   if (typeof window === 'undefined') return '';
-  const origin = window.location.origin;
+  const origin = window.location.origin.includes('://ais-dev-')
+    ? window.location.origin.replace('://ais-dev-', '://ais-pre-')
+    : window.location.origin;
   const path = window.location.pathname;
   let url = `${origin}${path}?var=${encodeURIComponent(matchId.trim())}`;
   if (section) url += `&section=${encodeURIComponent(section)}`;
   if (label) url += `&label=${encodeURIComponent(label)}`;
   return url;
+}
+
+/**
+ * Genera un ID determinista de PeerJS para sincronizar el marcador entre cualquier página web sin depender de cuota en la nube
+ */
+export function getScorePeerId(code: string): string {
+  const clean = (code || '')
+    .toString()
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '-');
+  return `jsport-score-${clean}`;
 }

@@ -150,7 +150,7 @@ export const Layout: React.FC<LayoutProps> = ({
       </header>
 
       {/* --- MAIN CONTENT --- */}
-      <main className="flex-grow p-2.5 sm:p-6 md:p-8 max-w-7xl mx-auto w-full relative z-10 pb-24 md:pb-8">
+      <main className="flex-grow p-2.5 sm:p-6 md:p-8 max-w-7xl mx-auto w-full relative pb-24 md:pb-8">
         {children}
       </main>
 

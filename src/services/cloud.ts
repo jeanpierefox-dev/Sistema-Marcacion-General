@@ -1,7 +1,9 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
 import { getFirestore, doc, onSnapshot, setDoc, getDocFromServer } from 'firebase/firestore';
+import Peer, { DataConnection } from 'peerjs';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { PEER_CONFIG, getScorePeerId } from '../constants/peerConfig';
 
 // Initialize Firebase App
 export const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
@@ -87,8 +89,149 @@ export const initCloud = (_config?: any, _organizationId?: string): boolean => {
   return true;
 };
 
+const APP_STATE_CHANNEL = 'jsport_app_state';
+const QUOTA_PAUSE_STORAGE_KEY = 'vnl_fs_write_pause_until';
+
+const getQuotaPauseUntil = (): number => {
+  try {
+    const raw = localStorage.getItem(QUOTA_PAUSE_STORAGE_KEY);
+    return raw ? Number(raw) || 0 : 0;
+  } catch {
+    return 0;
+  }
+};
+
+const setQuotaPauseUntil = (untilMs: number) => {
+  try {
+    localStorage.setItem(QUOTA_PAUSE_STORAGE_KEY, String(untilMs));
+  } catch {}
+};
+
+const toFirestoreValue = (val: any): any => {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return { nullValue: null };
+    return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+  }
+  if (typeof val === 'string') return { stringValue: val };
+  if (Array.isArray(val)) {
+    return { arrayValue: { values: val.map((item) => toFirestoreValue(item)) } };
+  }
+  if (typeof val === 'object') {
+    const fields: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (v !== undefined) fields[k] = toFirestoreValue(v);
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+};
+
+const APP_STATE_PREFIX = 'vnl_app_state_';
+const APP_STATE_TS_PREFIX = 'vnl_app_state_ts_';
+
+const getLocalAppStateTs = (path: string): number => {
+  try {
+    return Number(localStorage.getItem(`${APP_STATE_TS_PREFIX}${path}`) || 0) || 0;
+  } catch {
+    return 0;
+  }
+};
+
+const saveLocalAppState = (path: string, data: any, ts: number) => {
+  try {
+    localStorage.setItem(`${APP_STATE_PREFIX}${path}`, JSON.stringify(data));
+    localStorage.setItem(`${APP_STATE_TS_PREFIX}${path}`, String(ts));
+  } catch {}
+};
+
+const loadLocalAppState = (path: string): { data: any; ts: number } | null => {
+  try {
+    const raw = localStorage.getItem(`${APP_STATE_PREFIX}${path}`);
+    if (!raw) return null;
+    const ts = getLocalAppStateTs(path);
+    return { data: JSON.parse(raw), ts };
+  } catch {
+    return null;
+  }
+};
+
+const lastLocalPushTs: Record<string, number> = {};
+
 // Real-time synchronization listener for any path (users, teams, tournaments, liveMatch)
 export const syncData = <T>(path: string, onData: (data: T | null) => void): (() => void) => {
+  let active = true;
+  let latestTs = getLocalAppStateTs(path);
+  let lastDeliveredSerialized = '';
+  const safePath = path.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+
+  const deliverIfFresh = (data: any, incomingTs?: number) => {
+    if (!active) return;
+    const ts = typeof incomingTs === 'number' && incomingTs > 0 ? incomingTs : Date.now();
+    const guardTs = Math.max(latestTs, lastLocalPushTs[path] || 0);
+    if (ts < guardTs) return;
+    const serialized = JSON.stringify(data === undefined ? null : data);
+    if (serialized === lastDeliveredSerialized && ts <= guardTs) return;
+    latestTs = ts;
+    lastDeliveredSerialized = serialized;
+    saveLocalAppState(path, data, ts);
+    onData(data !== undefined ? (data as T) : null);
+  };
+
+  // Deliver cached local state immediately if available
+  const cached = loadLocalAppState(path);
+  if (cached) {
+    lastDeliveredSerialized = JSON.stringify(cached.data === undefined ? null : cached.data);
+    onData(cached.data !== undefined ? (cached.data as T) : null);
+  }
+
+  let ch: BroadcastChannel | null = null;
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      ch = new BroadcastChannel(APP_STATE_CHANNEL);
+      ch.onmessage = (ev) => {
+        if (ev.data?.path === path) {
+          deliverIfFresh(ev.data.data ?? null, Number(ev.data.ts) || Date.now());
+        }
+      };
+    }
+  } catch {}
+
+  let es: EventSource | null = null;
+  try {
+    if (typeof EventSource !== 'undefined' && safePath) {
+      es = new EventSource(`/api/state/${encodeURIComponent(safePath)}/stream`);
+      es.onmessage = (ev) => {
+        if (!active || !ev.data) return;
+        try {
+          const parsed = JSON.parse(ev.data);
+          deliverIfFresh(parsed?.data ?? null, Number(parsed?.updatedAt) || 0);
+        } catch {}
+      };
+    }
+  } catch {}
+
+  // Initial check against server relay for cross-tab/cross-device updates while quota is paused
+  if (safePath && typeof fetch !== 'undefined') {
+    const origins = Array.from(new Set([
+      window.location.origin,
+      window.location.hostname.startsWith('ais-dev-')
+        ? window.location.origin.replace('://ais-dev-', '://ais-pre-')
+        : window.location.origin,
+    ].filter(Boolean)));
+    origins.forEach((origin) => {
+      fetch(`${origin}/api/state/${encodeURIComponent(safePath)}`, { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((entry) => {
+          if (entry && 'data' in entry) {
+            deliverIfFresh(entry.data ?? null, Number(entry.updatedAt) || 0);
+          }
+        })
+        .catch(() => {});
+    });
+  }
+
   try {
     const docRef = doc(db, 'app_state', path);
     const unsubscribe = onSnapshot(
@@ -96,8 +239,17 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
       (snapshot) => {
         if (snapshot.exists()) {
           const docData = snapshot.data();
+          const docUpdatedMs = docData?.updatedAt ? (Date.parse(String(docData.updatedAt)) || 0) : 0;
+          const localGuardTs = Math.max(latestTs, lastLocalPushTs[path] || 0, getLocalAppStateTs(path));
+          // Do not let a stale Firestore document revert newer local/server edits (e.g. while write quota is paused)
+          if (localGuardTs > docUpdatedMs) {
+            return;
+          }
+          latestTs = docUpdatedMs || Date.now();
+          lastDeliveredSerialized = JSON.stringify(docData?.data ?? null);
+          saveLocalAppState(path, docData?.data ?? null, latestTs);
           onData(docData?.data !== undefined ? (docData.data as T) : null);
-        } else {
+        } else if (latestTs === 0) {
           onData(null);
         }
       },
@@ -105,17 +257,132 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
         console.warn(`Firestore listener warning (app_state/${path}):`, error?.message || error);
       }
     );
-    return unsubscribe;
+    return () => {
+      active = false;
+      unsubscribe();
+      try { ch?.close(); } catch {}
+      try { es?.close(); } catch {}
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, `app_state/${path}`);
-    return () => {};
+    return () => {
+      active = false;
+      try { ch?.close(); } catch {}
+      try { es?.close(); } catch {}
+    };
   }
 };
 
-// Real-time data push to Cloud Firestore
+// Track last pushed serialized payloads and Firestore write-quota backoff window
+const lastPushedSerialized: Record<string, string> = {};
+let firestoreQuotaCooldownUntil = getQuotaPauseUntil();
+let quotaWarningLogged = false;
+
+const isQuotaError = (error: unknown): boolean => {
+  const msg = error instanceof Error ? error.message : String(error || '');
+  const code = (error as any)?.code || '';
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('Quota limit exceeded') ||
+    msg.includes('Quota exceeded')
+  );
+};
+
+// Real-time data push to Cloud Firestore (single-shot REST PATCH avoids SDK WriteStream backoff spam)
 export const pushData = async (path: string, data: any): Promise<void> => {
+  const serialized = JSON.stringify(data === undefined ? null : data);
+  if (lastPushedSerialized[path] === serialized) {
+    return;
+  }
+  lastPushedSerialized[path] = serialized;
+
+  const cleanData = JSON.parse(serialized);
+  const nowTs = Date.now();
+  lastLocalPushTs[path] = nowTs;
+  saveLocalAppState(path, cleanData, nowTs);
+
+  // Always broadcast across tabs/windows locally
   try {
-    const cleanData = JSON.parse(JSON.stringify(data === undefined ? null : data));
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel(APP_STATE_CHANNEL);
+      ch.postMessage({ path, data: cleanData, ts: nowTs });
+      ch.close();
+    }
+  } catch {}
+
+  // Also relay through Express server state endpoint so other tabs/browsers sync even when Firestore write quota is paused
+  const safePath = path.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  if (safePath && typeof window !== 'undefined' && typeof fetch !== 'undefined') {
+    const origins = Array.from(new Set([
+      window.location.origin,
+      window.location.hostname.startsWith('ais-dev-')
+        ? window.location.origin.replace('://ais-dev-', '://ais-pre-')
+        : window.location.origin,
+    ].filter(Boolean)));
+    origins.forEach((origin) => {
+      fetch(`${origin}/api/state/${encodeURIComponent(safePath)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data: cleanData, updatedAt: nowTs }),
+      }).catch(() => {});
+    });
+  }
+
+  const now = Date.now();
+  if (now < firestoreQuotaCooldownUntil || now < getQuotaPauseUntil()) {
+    return;
+  }
+
+  try {
+    const projectId = firebaseConfig.projectId;
+    const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+    const apiKey = firebaseConfig.apiKey;
+
+    if (projectId && apiKey) {
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/app_state/${encodeURIComponent(path)}?key=${encodeURIComponent(apiKey)}`;
+      const body = {
+        fields: {
+          id: { stringValue: path.slice(0, 64) },
+          updatedAt: { stringValue: new Date().toISOString() },
+          data: toFirestoreValue(cleanData),
+        },
+      };
+      const resp = await fetch(url, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+      if (resp.status === 429) {
+        const pauseUntil = Date.now() + 30 * 60 * 1000;
+        firestoreQuotaCooldownUntil = pauseUntil;
+        setQuotaPauseUntil(pauseUntil);
+        if (!quotaWarningLogged) {
+          quotaWarningLogged = true;
+          console.warn('Firestore daily write quota exceeded; pausing cloud writes and keeping local/server sync active.');
+        }
+        return;
+      }
+
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        if (errText.includes('RESOURCE_EXHAUSTED') || errText.includes('Quota')) {
+          const pauseUntil = Date.now() + 30 * 60 * 1000;
+          firestoreQuotaCooldownUntil = pauseUntil;
+          setQuotaPauseUntil(pauseUntil);
+          if (!quotaWarningLogged) {
+            quotaWarningLogged = true;
+            console.warn('Firestore daily write quota exceeded; pausing cloud writes and keeping local/server sync active.');
+          }
+          return;
+        }
+        throw new Error(`Firestore HTTP ${resp.status}: ${errText}`);
+      }
+      return;
+    }
+
     const docRef = doc(db, 'app_state', path);
     await setDoc(docRef, {
       id: path,
@@ -123,7 +390,17 @@ export const pushData = async (path: string, data: any): Promise<void> => {
       updatedAt: new Date().toISOString()
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `app_state/${path}`);
+    if (isQuotaError(error)) {
+      const pauseUntil = Date.now() + 30 * 60 * 1000;
+      firestoreQuotaCooldownUntil = pauseUntil;
+      setQuotaPauseUntil(pauseUntil);
+      if (!quotaWarningLogged) {
+        quotaWarningLogged = true;
+        console.warn('Firestore quota reached; pausing cloud writes and keeping local/server sync active.');
+      }
+      return;
+    }
+    console.warn(`Cloud sync warning (app_state/${path}):`, error instanceof Error ? error.message : error);
   }
 };
 
@@ -247,6 +524,61 @@ const safeLogoForCloud = (logo?: string): string | undefined => {
   return logo;
 };
 
+const lastScoreSyncSignature: Record<string, string> = {};
+
+interface ScorePeerPublisher {
+  peer: Peer;
+  connections: Set<DataConnection>;
+  latestPayload: any;
+}
+const scorePeerPublishers: Record<string, ScorePeerPublisher> = {};
+
+const broadcastToScorePeer = (cleanCode: string, payload: any) => {
+  if (typeof window === 'undefined' || !cleanCode) return;
+  const existing = scorePeerPublishers[cleanCode];
+  if (existing) {
+    existing.latestPayload = payload;
+    existing.connections.forEach((conn) => {
+      try {
+        if (conn.open) conn.send({ type: 'SCORE_SYNC', data: payload });
+      } catch {}
+    });
+    return;
+  }
+
+  try {
+    const peerId = getScorePeerId(cleanCode);
+    const peer = new Peer(peerId, PEER_CONFIG);
+    const entry: ScorePeerPublisher = {
+      peer,
+      connections: new Set(),
+      latestPayload: payload,
+    };
+    scorePeerPublishers[cleanCode] = entry;
+
+    peer.on('connection', (conn) => {
+      entry.connections.add(conn);
+      conn.on('open', () => {
+        try {
+          if (entry.latestPayload) {
+            conn.send({ type: 'SCORE_SYNC', data: entry.latestPayload });
+          }
+        } catch {}
+      });
+      conn.on('close', () => entry.connections.delete(conn));
+      conn.on('error', () => entry.connections.delete(conn));
+    });
+
+    peer.on('error', (err: any) => {
+      if (err?.type === 'unavailable-id') {
+        // Another tab on this device/code already hosts this Peer ID; clean up without disturbing
+        try { peer.destroy(); } catch {}
+        delete scorePeerPublishers[cleanCode];
+      }
+    });
+  } catch {}
+};
+
 export const publishScoreSync = async (
   code: string,
   payload: any,
@@ -255,14 +587,27 @@ export const publishScoreSync = async (
   const cleanCode = sanitizeSyncCode(code);
   if (!cleanCode) return { ok: false, error: 'Código inválido' };
   const docId = `score_sync_${cleanCode}`;
-  const safePayload = {
+  const contentWithoutTs = {
     ...payload,
     code: cleanCode,
-    updatedAt: payload?.updatedAt || Date.now(),
     tournamentLogo: safeLogoForCloud(payload?.tournamentLogo),
     teamA: payload?.teamA ? { ...payload.teamA, logoUrl: safeLogoForCloud(payload.teamA.logoUrl) } : payload?.teamA,
     teamB: payload?.teamB ? { ...payload.teamB, logoUrl: safeLogoForCloud(payload.teamB.logoUrl) } : payload?.teamB,
   };
+  delete contentWithoutTs.updatedAt;
+  const sig = JSON.stringify(contentWithoutTs);
+  const safePayload = {
+    ...contentWithoutTs,
+    updatedAt: payload?.updatedAt || Date.now(),
+  };
+
+  // Ensure PeerJS publisher is always alive even if score values haven't changed since last call
+  broadcastToScorePeer(cleanCode, safePayload);
+
+  if (lastScoreSyncSignature[cleanCode] === sig) {
+    return { ok: true };
+  }
+  lastScoreSyncSignature[cleanCode] = sig;
 
   try {
     if (typeof BroadcastChannel !== 'undefined') {
@@ -272,13 +617,17 @@ export const publishScoreSync = async (
     }
   } catch {}
 
-  try {
-    fetch(`/api/sync/score/${encodeURIComponent(cleanCode)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(safePayload),
-    }).catch(() => {});
-  } catch {}
+  const { currentOrigin, sharedOrigin } = getShareableOrigins();
+  const postOrigins = Array.from(new Set([currentOrigin, sharedOrigin].filter(Boolean)));
+  postOrigins.forEach((origin) => {
+    try {
+      fetch(`${origin}/api/sync/score/${encodeURIComponent(cleanCode)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Skip-Firestore': '1' },
+        body: JSON.stringify(safePayload),
+      }).catch(() => {});
+    } catch {}
+  });
 
   if (webhookUrl && isHttpUrl(webhookUrl)) {
     try {
@@ -349,23 +698,78 @@ export const subscribeScoreSync = <T>(code: string, onData: (data: T | null) => 
     }
   } catch {}
 
+  const { currentOrigin, sharedOrigin } = getShareableOrigins();
+  const pollOrigins = Array.from(new Set([currentOrigin, sharedOrigin].filter(Boolean)));
+
   const fetchLatest = () => {
     if (!cleanCode) return;
-    fetch(`/api/sync/score/${encodeURIComponent(cleanCode)}`, { cache: 'no-store' })
-      .then(r => (r.ok ? r.json() : null))
-      .then(d => { if (d) deliver(d); })
-      .catch(() => {});
+    pollOrigins.forEach((origin) => {
+      fetch(`${origin}/api/sync/score/${encodeURIComponent(cleanCode)}`, { cache: 'no-store' })
+        .then(r => (r.ok ? r.json() : null))
+        .then(d => { if (d) deliver(d); })
+        .catch(() => {});
+    });
   };
   fetchLatest();
   const pollTimer = setInterval(fetchLatest, 2500);
 
+  // Cross-origin P2P WebRTC DataChannel subscriber (works across any external webpage/domain without Firestore quota)
+  let subscriberPeer: Peer | null = null;
+  let activeConn: DataConnection | null = null;
+  let peerRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  if (typeof window !== 'undefined' && cleanCode) {
+    const targetPeerId = getScorePeerId(cleanCode);
+    const connectToPublisher = () => {
+      if (!active || !subscriberPeer || subscriberPeer.destroyed) return;
+      if (activeConn && activeConn.open) return;
+      try {
+        const conn = subscriberPeer.connect(targetPeerId, { reliable: true });
+        activeConn = conn;
+        conn.on('data', (msg: any) => {
+          if (msg && msg.type === 'SCORE_SYNC' && msg.data) {
+            deliver(msg.data);
+          } else if (msg && typeof msg === 'object' && 'scoreA' in msg) {
+            deliver(msg);
+          }
+        });
+        conn.on('close', () => {
+          if (activeConn === conn) activeConn = null;
+          if (active) {
+            if (peerRetryTimer) clearTimeout(peerRetryTimer);
+            peerRetryTimer = setTimeout(connectToPublisher, 3000);
+          }
+        });
+        conn.on('error', () => {
+          if (activeConn === conn) activeConn = null;
+        });
+      } catch {}
+    };
+
+    try {
+      subscriberPeer = new Peer(PEER_CONFIG);
+      subscriberPeer.on('open', () => {
+        connectToPublisher();
+      });
+      subscriberPeer.on('error', () => {
+        if (active) {
+          if (peerRetryTimer) clearTimeout(peerRetryTimer);
+          peerRetryTimer = setTimeout(connectToPublisher, 3500);
+        }
+      });
+    } catch {}
+  }
+
   return () => {
     active = false;
     clearInterval(pollTimer);
+    if (peerRetryTimer) clearTimeout(peerRetryTimer);
     unsubPrefixed();
     unsubDirect();
     try { ch?.close(); } catch {}
     try { es?.close(); } catch {}
+    try { activeConn?.close(); } catch {}
+    try { subscriberPeer?.destroy(); } catch {}
   };
 };
 
@@ -383,7 +787,7 @@ export const publishRouletteSync = async (code: string, payload: any): Promise<{
   try {
     fetch(`/api/sync/roulette/${encodeURIComponent(cleanCode)}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Skip-Firestore': '1' },
       body: JSON.stringify(payload),
     }).catch(() => {});
   } catch {}

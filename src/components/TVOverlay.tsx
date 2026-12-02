@@ -983,7 +983,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                     REPETICIÓN EN CÁMARA LENTA {Math.round((ch.slowMoSpeed || 0.25) * 100)}%
                   </h3>
                   <p className="text-slate-400 text-xs md:text-sm max-w-md mt-1 font-mono">
-                    ÁNGULO: {ch.cameraAngle === 'attack' ? 'RED Y BLOQUEO' : ch.cameraAngle === 'serve' ? 'LÍNEA DE SAQUE' : ch.cameraAngle === 'timeout' ? 'TIEMPO TÉCNICO Y BANCA' : 'PLANO GENERAL'}
+                    CÁMARA: {ch.cameraLabel || (ch.cameraAngle === 'attack' ? 'RED Y BLOQUEO' : ch.cameraAngle === 'serve' ? 'LÍNEA DE SAQUE' : ch.cameraAngle === 'timeout' ? 'TIEMPO TÉCNICO Y BANCA' : ch.cameraAngle.toUpperCase())}
                   </p>
                 </div>
               )}

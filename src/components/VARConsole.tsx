@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Peer } from 'peerjs';
 import { LiveMatchState, Team, Tournament, VarChallengeState } from '../types';
 import { PEER_CONFIG, getVarPeerId, getVarDirectUrl } from '../constants/peerConfig';
@@ -13,12 +13,94 @@ interface VARConsoleProps {
   onClose?: () => void;
 }
 
-type CameraAngleType = 'attack' | 'serve' | 'halcon' | 'crowd' | 'wireless' | 'timeout';
+type ChallengeSectionId = 'attack' | 'serve' | 'halcon' | 'crowd' | 'timeout';
+
+interface SectionDefinition {
+  id: ChallengeSectionId;
+  label: string;
+  shortDesc: string;
+  recommendedCount: number;
+  challengeType: VarChallengeState['challengeType'];
+  challengeLabel: string;
+  icon: string;
+}
+
+interface AddedCamera {
+  id: string;
+  sectionId: ChallengeSectionId;
+  label: string;
+  kind: 'wireless' | 'usb' | 'screen' | 'virtual';
+  stream?: MediaStream;
+  peerId?: string;
+  deviceId?: string;
+}
 
 interface RecordedFrame {
   timestamp: number;
   dataUrl: string;
 }
+
+interface SelectionRegion {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+const CHALLENGE_SECTIONS: SectionDefinition[] = [
+  {
+    id: 'attack',
+    label: 'Red / Ataque',
+    shortDesc: 'Toque de red, bloqueo e invasión',
+    recommendedCount: 4,
+    challengeType: 'net_touch',
+    challengeLabel: 'TOQUE DE RED',
+    icon: '🏐',
+  },
+  {
+    id: 'serve',
+    label: 'Línea de Saque',
+    shortDesc: 'Falta de pie en zona de saque',
+    recommendedCount: 2,
+    challengeType: 'serve_foot',
+    challengeLabel: 'FALTA DE PIE EN SAQUE',
+    icon: '🚀',
+  },
+  {
+    id: 'halcon',
+    label: 'Ojo de Halcón',
+    shortDesc: 'Balón dentro o fuera (In & Out)',
+    recommendedCount: 2,
+    challengeType: 'in_out',
+    challengeLabel: 'BALÓN DENTRO / FUERA',
+    icon: '🦅',
+  },
+  {
+    id: 'crowd',
+    label: 'Vista General',
+    shortDesc: 'Plano abierto de cancha y jugada',
+    recommendedCount: 2,
+    challengeType: 'general',
+    challengeLabel: 'REVISIÓN GENERAL',
+    icon: '👥',
+  },
+  {
+    id: 'timeout',
+    label: 'Tiempo Técnico',
+    shortDesc: 'Seguimiento en banca y pausa técnica',
+    recommendedCount: 1,
+    challengeType: 'general',
+    challengeLabel: 'TIEMPO TÉCNICO',
+    icon: '⏱️',
+  },
+];
+
+const normalizeSectionId = (raw?: string): ChallengeSectionId => {
+  if (raw === 'attack' || raw === 'serve' || raw === 'halcon' || raw === 'crowd' || raw === 'timeout') {
+    return raw;
+  }
+  return 'attack';
+};
 
 export const VARConsole: React.FC<VARConsoleProps> = ({
   match,
@@ -26,71 +108,77 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   teamB,
   tournament,
   onUpdateMatch,
-  onClose
+  onClose,
 }) => {
+  const initialSection = normalizeSectionId(match.varChallenge?.sectionId || match.varChallenge?.cameraAngle);
+
+  // Vista actual: 'sections' (elegir sección y cámaras) -> 'general' (pantalla general de revisión)
+  const [viewStage, setViewStage] = useState<'sections' | 'general'>('sections');
+  const [activeSectionId, setActiveSectionId] = useState<ChallengeSectionId>(initialSection);
+
   // Estado del Desafío Activo
   const [requestingTeamId, setRequestingTeamId] = useState<string>(match.varChallenge?.requestingTeamId || teamA.id);
   const [challengeType, setChallengeType] = useState<VarChallengeState['challengeType']>(match.varChallenge?.challengeType || 'net_touch');
   const [challengeLabel, setChallengeLabel] = useState<string>(match.varChallenge?.challengeLabel || 'TOQUE DE RED');
-  const [selectedAngle, setSelectedAngle] = useState<CameraAngleType>(match.varChallenge?.cameraAngle || 'attack');
+  const [selectedCamId, setSelectedCamId] = useState<string>(match.varChallenge?.cameraAngle || 'attack');
   const [verdict, setVerdict] = useState<VarChallengeState['verdict']>(match.varChallenge?.verdict || 'IN_PROGRESS');
   const [isLiveBroadcast, setIsLiveBroadcast] = useState<boolean>(match.varChallenge?.isActive || false);
-  
-  // Controles de Reproducción y Búfer
+
+  // Controles de Reproducción y Búfer (Pantalla General)
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
-  const [playbackSpeed, setPlaybackSpeed] = useState<number>(0.25); // Default 25% cámara lenta
+  const [playbackSpeed, setPlaybackSpeed] = useState<number>(0.25);
   const [playheadIndex, setPlayheadIndex] = useState<number>(0);
   const [zoomLevel, setZoomLevel] = useState<number>(1);
   const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [dragStart, setDragStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  // Herramientas de detección y selección de la parte del error
+  const [interactionMode, setInteractionMode] = useState<'pan' | 'select' | 'circle'>('pan');
   const [showInspectionCircle, setShowInspectionCircle] = useState<boolean>(false);
   const [circlePos, setCirclePos] = useState<{ x: number; y: number }>({ x: 320, y: 180 });
   const [circleRadius, setCircleRadius] = useState<number>(45);
-  const [interactionMode, setInteractionMode] = useState<'pan' | 'circle'>('pan');
+  const [selectedRegion, setSelectedRegion] = useState<SelectionRegion | null>(null);
+  const [selectionConfirmed, setSelectionConfirmed] = useState<boolean>(false);
+  const [selectedPreviewUrl, setSelectedPreviewUrl] = useState<string | null>(null);
   const [hawkEyeIn, setHawkEyeIn] = useState<boolean>(true);
-  const [showQRModal, setShowQRModal] = useState<boolean>(false);
+
+  // Modal de agregar cámara DENTRO de una sección específica
+  const [modalSectionId, setModalSectionId] = useState<ChallengeSectionId | null>(null);
+  const [newCameraName, setNewCameraName] = useState<string>('');
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
+  const [usbDevices, setUsbDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedUsbDeviceId, setSelectedUsbDeviceId] = useState<string>('');
+  const [cameraModalError, setCameraModalError] = useState<string | null>(null);
 
+  // Cámaras agregadas por sección
+  const [addedCameras, setAddedCameras] = useState<AddedCamera[]>([]);
+  const addedCamerasRef = useRef<AddedCamera[]>([]);
+  addedCamerasRef.current = addedCameras;
 
-  // Configuración de Fuente de Cámara por cada Sección del Challenger
-  const [sectionConfigs, setSectionConfigs] = useState<Record<CameraAngleType, { sourceType: 'simulation' | 'webcam' | 'wireless'; wirelessId?: string; label: string }>>({
-    attack: { sourceType: 'simulation', label: 'Simulación Red y Bloqueo' },
-    serve: { sourceType: 'simulation', label: 'Simulación Línea de Saque' },
-    halcon: { sourceType: 'simulation', label: 'Simulación 3D Ojo de Halcón' },
-    crowd: { sourceType: 'simulation', label: 'Simulación Plano General' },
-    wireless: { sourceType: 'wireless', label: 'Cámara Celular Auxiliar' },
-    timeout: { sourceType: 'simulation', label: 'Cámara Tiempo Técnico / Banca' }
-  });
-  const [modalSection, setModalSection] = useState<CameraAngleType>('attack');
-
-  // Cámaras inalámbricas recibidas
-  const [wirelessCams, setWirelessCams] = useState<{ id: string; label: string; stream: MediaStream; section?: CameraAngleType }[]>([]);
   const peerRef = useRef<Peer | null>(null);
+  const selectionStartRef = useRef<{ x: number; y: number } | null>(null);
 
-  // Canvas y Búfer Continuo de 5 Minutos (Máx 1200 frames a 4 fps = 300 segundos = 5 minutos)
-  const MAX_BUFFER_FRAMES = 1200; // 5 minutos de grabación continua
-  const buffersRef = useRef<{ [key in CameraAngleType]: RecordedFrame[] }>({
+  // Búfer Continuo de 5 Minutos por cada cámara/ángulo (Máx 1200 frames a 4 fps = 5 min)
+  const MAX_BUFFER_FRAMES = 1200;
+  const buffersRef = useRef<Record<string, RecordedFrame[]>>({
     attack: [],
     serve: [],
     halcon: [],
     crowd: [],
-    wireless: [],
-    timeout: []
+    timeout: [],
   });
-  const [bufferLengths, setBufferLengths] = useState<{ [key in CameraAngleType]: number }>({
+  const [bufferLengths, setBufferLengths] = useState<Record<string, number>>({
     attack: 0,
     serve: 0,
     halcon: 0,
     crowd: 0,
-    wireless: 0,
-    timeout: 0
+    timeout: 0,
   });
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const localVideoRef = useRef<HTMLVideoElement | null>(null);
 
-  // 1. Iniciar Receptor WebRTC para cámaras de celulares en la consola VAR
+  // 1. Iniciar Receptor WebRTC único para recibir cámaras inalámbricas y ubicarlas en su sección
   useEffect(() => {
     const peerId = getVarPeerId(match.matchId);
     let peer: Peer | null = null;
@@ -101,81 +189,242 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       peer.on('call', (call) => {
         call.answer(new MediaStream());
         call.on('stream', (remoteStream) => {
-          const camLabel = call.metadata?.label || `Celular ${call.peer.substring(0, 4)}`;
-          const callerSec = call.metadata?.section as CameraAngleType | undefined;
-          
-          setWirelessCams(prev => {
-            const filtered = prev.filter(c => c.id !== call.peer);
-            return [...filtered, { id: call.peer, label: camLabel, stream: remoteStream, section: callerSec }];
-          });
+          const metaSection = normalizeSectionId(
+            typeof call.metadata?.section === 'string' ? call.metadata.section : undefined
+          );
+          setAddedCameras((prev) => {
+            const existingIdx = prev.findIndex((c) => c.peerId === call.peer);
+            const sectionCount = prev.filter((c) => c.sectionId === metaSection).length;
+            const rawLabel = typeof call.metadata?.label === 'string' ? call.metadata.label.trim() : '';
+            const secDef = CHALLENGE_SECTIONS.find((s) => s.id === metaSection);
+            const camLabel =
+              rawLabel && rawLabel !== 'Cámara Celular VAR'
+                ? rawLabel
+                : `${secDef?.label || 'Cámara'} #${sectionCount + 2}`;
+            const camId = existingIdx >= 0 ? prev[existingIdx].id : `cam_peer_${call.peer}`;
 
-          // Vincular automáticamente el celular a la sección asignada o disponible
-          setSectionConfigs(prev => {
-            const updated = { ...prev };
-            if (callerSec && updated[callerSec]) {
-              updated[callerSec] = {
-                sourceType: 'wireless',
-                wirelessId: call.peer,
-                label: camLabel
-              };
-            } else {
-              // Asignar al modalSection o a wireless
-              const target = modalSection || 'wireless';
-              updated[target] = {
-                sourceType: 'wireless',
-                wirelessId: call.peer,
-                label: camLabel
-              };
+            if (!buffersRef.current[camId]) {
+              buffersRef.current[camId] = [];
             }
-            return updated;
+
+            const newEntry: AddedCamera = {
+              id: camId,
+              sectionId: metaSection,
+              label: camLabel,
+              kind: 'wireless',
+              stream: remoteStream,
+              peerId: call.peer,
+            };
+
+            if (existingIdx >= 0) {
+              const updated = [...prev];
+              updated[existingIdx] = newEntry;
+              return updated;
+            }
+            return [...prev, newEntry];
           });
         });
 
         call.on('close', () => {
-          setWirelessCams(prev => prev.filter(c => c.id !== call.peer));
+          setAddedCameras((prev) => prev.filter((c) => c.peerId !== call.peer));
         });
       });
 
       peer.on('error', (err) => {
-        console.warn("PeerJS receptor en VARConsole:", err?.type || err);
+        console.warn('PeerJS receptor en VARConsole:', err?.type || err);
       });
     } catch (e) {
-      console.error("Error al iniciar PeerJS en VARConsole:", e);
+      console.error('Error al iniciar PeerJS en VARConsole:', e);
     }
 
     return () => {
       if (peer) {
-        try { peer.destroy(); } catch(e){}
+        try {
+          peer.destroy();
+        } catch {}
       }
-    };
-  }, [match.matchId, modalSection]);
-
-  // 2. Iniciar cámara web local si existe (para ángulo de ataque o público)
-  useEffect(() => {
-    async function initCamera() {
-      try {
-        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-          const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 360 }, audio: false });
-          if (localVideoRef.current) {
-            localVideoRef.current.srcObject = stream;
-            localVideoRef.current.play().catch(() => {});
-          }
+      addedCamerasRef.current.forEach((c) => {
+        if (c.stream && (c.kind === 'usb' || c.kind === 'screen')) {
+          try {
+            c.stream.getTracks().forEach((t) => t.stop());
+          } catch {}
         }
-      } catch (err) {
-        console.warn("Cámara local no disponible en VARConsole:", err);
-      }
-    }
-    initCamera();
-
-    return () => {
-      if (localVideoRef.current && localVideoRef.current.srcObject) {
-        const stream = localVideoRef.current.srcObject as MediaStream;
-        stream.getTracks().forEach(t => t.stop());
-      }
+      });
     };
-  }, []);
+  }, [match.matchId]);
 
-  // 3. Captura continua del Búfer de 5 Minutos (cada 250ms = 4 fps)
+  const getCamerasForSection = useCallback(
+    (sectionId: ChallengeSectionId) => {
+      const secDef = CHALLENGE_SECTIONS.find((s) => s.id === sectionId)!;
+      const baseCam = {
+        id: secDef.id,
+        sectionId: secDef.id,
+        label: `${secDef.label} · Principal`,
+        kind: 'builtin' as const,
+      };
+      const extras = addedCameras.filter((c) => c.sectionId === sectionId);
+      return [baseCam, ...extras];
+    },
+    [addedCameras]
+  );
+
+  // Abrir modal de cámara para UNA sección específica
+  const openAddCameraForSection = async (sectionId: ChallengeSectionId) => {
+    const secDef = CHALLENGE_SECTIONS.find((s) => s.id === sectionId)!;
+    const countInSection = getCamerasForSection(sectionId).length + 1;
+    setModalSectionId(sectionId);
+    setNewCameraName(`${secDef.label} - Cám ${countInSection}`);
+    setCameraModalError(null);
+    setCopiedLink(false);
+    try {
+      if (navigator.mediaDevices?.enumerateDevices) {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const videos = devices.filter((d) => d.kind === 'videoinput');
+        setUsbDevices(videos);
+        if (videos.length > 0 && !selectedUsbDeviceId) {
+          setSelectedUsbDeviceId(videos[0].deviceId);
+        }
+      }
+    } catch {}
+  };
+
+  // Agregar cámara USB / Webcam a la sección seleccionada
+  const handleAddUsbCamera = async () => {
+    if (!modalSectionId) return;
+    setCameraModalError(null);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraModalError('Tu navegador no permite acceso a cámaras USB locales.');
+      return;
+    }
+    try {
+      const constraints: MediaStreamConstraints = {
+        video: selectedUsbDeviceId
+          ? { deviceId: { exact: selectedUsbDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+          : { width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      };
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      const countInSection = getCamerasForSection(modalSectionId).length + 1;
+      const cleanLabel = newCameraName.trim() || `Cámara ${countInSection}`;
+      const camId = `cam_usb_${modalSectionId}_${Date.now()}`;
+      buffersRef.current[camId] = [];
+
+      setAddedCameras((prev) => [
+        ...prev,
+        {
+          id: camId,
+          sectionId: modalSectionId,
+          label: cleanLabel,
+          kind: 'usb',
+          stream,
+          deviceId: selectedUsbDeviceId || undefined,
+        },
+      ]);
+      const secDef = CHALLENGE_SECTIONS.find((s) => s.id === modalSectionId);
+      setNewCameraName(`${secDef?.label || 'Cámara'} - Cám ${countInSection + 1}`);
+
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      setUsbDevices(devices.filter((d) => d.kind === 'videoinput'));
+    } catch {
+      setCameraModalError('No se pudo abrir la cámara USB seleccionada. Verifica permisos o si está en uso.');
+    }
+  };
+
+  // Agregar captura de ventana/pantalla (ideal para tarjetas capturadoras HDMI / OBS / multicámara)
+  const handleAddScreenCamera = async () => {
+    if (!modalSectionId) return;
+    setCameraModalError(null);
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      setCameraModalError('Tu navegador no soporta captura de pantalla o ventana.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      const countInSection = getCamerasForSection(modalSectionId).length + 1;
+      const cleanLabel = newCameraName.trim() || `Cámara ${countInSection}`;
+      const camId = `cam_scr_${modalSectionId}_${Date.now()}`;
+      buffersRef.current[camId] = [];
+
+      setAddedCameras((prev) => [
+        ...prev,
+        {
+          id: camId,
+          sectionId: modalSectionId,
+          label: cleanLabel,
+          kind: 'screen',
+          stream,
+        },
+      ]);
+      const secDef = CHALLENGE_SECTIONS.find((s) => s.id === modalSectionId);
+      setNewCameraName(`${secDef?.label || 'Cámara'} - Cám ${countInSection + 1}`);
+    } catch {
+      setCameraModalError('Captura cancelada o sin permisos.');
+    }
+  };
+
+  // Agregar ángulo virtual adicional dentro de la sección (para configurar/probar múltiples cámaras ej. 4 en Red/Ataque o 2 en Saque)
+  const handleAddVirtualCamera = () => {
+    if (!modalSectionId) return;
+    const countInSection = getCamerasForSection(modalSectionId).length + 1;
+    const cleanLabel = newCameraName.trim() || `Ángulo ${countInSection}`;
+    const camId = `cam_virt_${modalSectionId}_${Date.now()}_${countInSection}`;
+    buffersRef.current[camId] = [];
+
+    setAddedCameras((prev) => [
+      ...prev,
+      {
+        id: camId,
+        sectionId: modalSectionId,
+        label: cleanLabel,
+        kind: 'virtual',
+      },
+    ]);
+    const secDef = CHALLENGE_SECTIONS.find((s) => s.id === modalSectionId);
+    setNewCameraName(`${secDef?.label || 'Cámara'} - Cám ${countInSection + 1}`);
+  };
+
+  const handleRemoveCamera = (camId: string) => {
+    const target = addedCameras.find((c) => c.id === camId);
+    if (target?.stream) {
+      try {
+        target.stream.getTracks().forEach((t) => t.stop());
+      } catch {}
+    }
+    delete buffersRef.current[camId];
+    setAddedCameras((prev) => prev.filter((c) => c.id !== camId));
+    if (selectedCamId === camId) {
+      setSelectedCamId(activeSectionId);
+    }
+  };
+
+  // Al seleccionar una cámara en cualquier sección -> ir a Pantalla General para revisar el desafío
+  const handleSelectCameraToGeneral = (camId: string, sectionId: ChallengeSectionId, camLabel?: string) => {
+    const secDef = CHALLENGE_SECTIONS.find((s) => s.id === sectionId)!;
+    setActiveSectionId(sectionId);
+    setSelectedCamId(camId);
+    setChallengeType(secDef.challengeType);
+    setChallengeLabel(camLabel ? `${secDef.challengeLabel}` : secDef.challengeLabel);
+
+    // Reiniciar encuadre y pedir selección limpia de la parte del error en la Pantalla General
+    setZoomLevel(1);
+    setPanOffset({ x: 0, y: 0 });
+    setSelectedRegion(null);
+    setShowInspectionCircle(false);
+    setSelectionConfirmed(false);
+    setSelectedPreviewUrl(null);
+    setInteractionMode('pan');
+
+    const buf = buffersRef.current[camId] || [];
+    if (buf.length > 0) {
+      setPlayheadIndex(buf.length - 1);
+    } else {
+      setPlayheadIndex(0);
+    }
+    setIsPlaying(true);
+    setViewStage('general');
+  };
+
+  // 2. Captura continua del Búfer de 5 Minutos para TODAS las cámaras de todas las secciones
   useEffect(() => {
     const renderCanvas = document.createElement('canvas');
     renderCanvas.width = 480;
@@ -185,102 +434,69 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
     const interval = setInterval(() => {
       const now = Date.now();
+      const nextLengths: Record<string, number> = {};
 
-      // Generar frame para cada ángulo
-      (['attack', 'serve', 'halcon', 'crowd', 'wireless', 'timeout'] as CameraAngleType[]).forEach(angle => {
-        rCtx.clearRect(0, 0, 480, 270);
-        drawAngleFrame(angle, rCtx, 480, 270, now);
-        const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.6);
-
-        const list = buffersRef.current[angle];
-        list.push({ timestamp: now, dataUrl });
-
-        // Mantener como máximo 5 minutos (1200 frames) y descartar el más viejo (FIFO)
-        if (list.length > MAX_BUFFER_FRAMES) {
-          list.shift();
+      addedCamerasRef.current.forEach((cam, idx) => {
+        if (!buffersRef.current[cam.id]) buffersRef.current[cam.id] = [];
+        if (cam.kind === 'virtual') {
+          rCtx.clearRect(0, 0, 480, 270);
+          drawBuiltinFrame(cam.sectionId, rCtx, 480, 270, now + idx * 420, cam.label.toUpperCase());
+          const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.6);
+          const list = buffersRef.current[cam.id];
+          list.push({ timestamp: now, dataUrl });
+          if (list.length > MAX_BUFFER_FRAMES) list.shift();
+        } else {
+          const videoEl = document.getElementById(`var-cam-stream-${cam.id}`) as HTMLVideoElement | null;
+          if (videoEl && videoEl.readyState >= 2) {
+            rCtx.clearRect(0, 0, 480, 270);
+            try {
+              rCtx.drawImage(videoEl, 0, 0, 480, 270);
+              drawHudOverlay(rCtx, 480, 270, cam.label.toUpperCase(), now);
+              const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.6);
+              const list = buffersRef.current[cam.id];
+              list.push({ timestamp: now, dataUrl });
+              if (list.length > MAX_BUFFER_FRAMES) list.shift();
+            } catch {}
+          }
         }
+        nextLengths[cam.id] = buffersRef.current[cam.id].length;
       });
 
-      // Actualizar longitudes de búfer para el timeline
-      setBufferLengths({
-        attack: buffersRef.current.attack.length,
-        serve: buffersRef.current.serve.length,
-        halcon: buffersRef.current.halcon.length,
-        crowd: buffersRef.current.crowd.length,
-        wireless: buffersRef.current.wireless.length,
-        timeout: buffersRef.current.timeout.length
+      CHALLENGE_SECTIONS.forEach((preset) => {
+        if (!buffersRef.current[preset.id]) buffersRef.current[preset.id] = [];
+        rCtx.clearRect(0, 0, 480, 270);
+        drawBuiltinFrame(preset.id, rCtx, 480, 270, now);
+        const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.6);
+        const list = buffersRef.current[preset.id];
+        list.push({ timestamp: now, dataUrl });
+        if (list.length > MAX_BUFFER_FRAMES) list.shift();
+        nextLengths[preset.id] = list.length;
       });
+
+      setBufferLengths(nextLengths);
     }, 250);
 
     return () => clearInterval(interval);
-  }, [wirelessCams, hawkEyeIn]);
+  }, [hawkEyeIn]);
 
-  // Función de dibujado de cada ángulo
-  const drawAngleFrame = (
-    angle: CameraAngleType,
+  const drawBuiltinFrame = (
+    angle: ChallengeSectionId,
     ctx: CanvasRenderingContext2D,
     w: number,
     h: number,
-    timeMs: number
+    timeMs: number,
+    customHudTitle?: string
   ) => {
-    const cfg = sectionConfigs[angle];
-
-    // 1. Si la sección está asignada a un celular específico y está conectado
-    if (cfg?.sourceType === 'wireless' && cfg.wirelessId) {
-      const el = document.getElementById(`var-cam-stream-${cfg.wirelessId}`) as HTMLVideoElement;
-      if (el && el.readyState >= 2) {
-        try {
-          ctx.drawImage(el, 0, 0, w, h);
-          drawHudOverlay(ctx, w, h, `📱 ${cfg.label.toUpperCase()} (EN VIVO)`, timeMs);
-          return;
-        } catch(e){}
-      }
-    }
-
-    // 2. Si es sección wireless genérica y hay celular conectado
-    if (angle === 'wireless' && wirelessCams.length > 0) {
-      const el = document.getElementById(`var-cam-stream-${wirelessCams[0].id}`) as HTMLVideoElement;
-      if (el && el.readyState >= 2) {
-        try {
-          ctx.drawImage(el, 0, 0, w, h);
-          drawHudOverlay(ctx, w, h, `📱 ${wirelessCams[0].label.toUpperCase()} (EN VIVO)`, timeMs);
-          return;
-        } catch(e){}
-      }
-    }
-
-    // 3. Si la sección está asignada a la cámara web USB/local
-    if (cfg?.sourceType === 'webcam' && localVideoRef.current && localVideoRef.current.readyState >= 2) {
-      try {
-        ctx.drawImage(localVideoRef.current, 0, 0, w, h);
-        drawHudOverlay(ctx, w, h, `📷 CÁMARA LOCAL (${angle.toUpperCase()})`, timeMs);
-        return;
-      } catch(e){}
-    }
-
-    // Fallback: Si no hay cámara asignada a attack o crowd pero hay webcam local
-    if ((angle === 'attack' || angle === 'crowd') && !cfg?.wirelessId && cfg?.sourceType !== 'simulation' && localVideoRef.current && localVideoRef.current.readyState >= 2) {
-      try {
-        ctx.drawImage(localVideoRef.current, 0, 0, w, h);
-        drawHudOverlay(ctx, w, h, angle === 'attack' ? 'CAM-1 RED / TOQUE DE BLOQUEO' : 'CAM-5 PLANO GENERAL Y PÚBLICO', timeMs);
-        return;
-      } catch(e){}
-    }
-
-    // Simulación broadcast para ángulos tácticos
     if (angle === 'halcon') {
-      // Pista y Línea de Ojo de Halcón 3D
       ctx.fillStyle = '#0f2b5c';
       ctx.fillRect(0, 0, w, h);
 
-      // Línea blanca de fondo de cancha (ancho 12px)
       ctx.fillStyle = '#ffffff';
       const lineY = h * 0.58;
       ctx.fillRect(0, lineY, w, 12);
 
-      // Impacto animado cíclico cada 3 segundos
       const cycle = (timeMs % 2800) / 2800;
-      const targetY = hawkEyeIn ? lineY + 5 : lineY - 24; // Dentro pisando línea vs fuera
+      const targetY = hawkEyeIn ? lineY + 5 : lineY - 24;
       let bY = 0;
       let bSize = 22;
       let squash = 1;
@@ -297,7 +513,6 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         impact = true;
       }
 
-      // Onda de impacto
       if (impact) {
         ctx.strokeStyle = hawkEyeIn ? '#22c55e' : '#ef4444';
         ctx.lineWidth = 3;
@@ -307,19 +522,16 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         ctx.stroke();
       }
 
-      // Sombra
       ctx.fillStyle = 'rgba(0,0,0,0.5)';
       ctx.beginPath();
       ctx.ellipse(w / 2, targetY + 10, bSize, bSize / 3, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Balón amarillo/azul VNL
       ctx.fillStyle = '#eab308';
       ctx.beginPath();
       ctx.ellipse(w / 2, bY, bSize, bSize * squash, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Cartel Ojo de Halcón
       ctx.fillStyle = impact ? (hawkEyeIn ? '#15803d' : '#b91c1c') : '#1e293b';
       ctx.fillRect(w / 2 - 80, 20, 160, 32);
       ctx.strokeStyle = '#ffffff';
@@ -332,14 +544,11 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       ctx.fillText(impact ? (hawkEyeIn ? 'IN (DENTRO: +8mm)' : 'OUT (FUERA: -14mm)') : 'CALCULANDO...', w / 2, 40);
       ctx.textAlign = 'left';
 
-      drawHudOverlay(ctx, w, h, 'CAM-3 OJO DE HALCÓN HD (240 FPS)', timeMs);
-
+      drawHudOverlay(ctx, w, h, customHudTitle || 'OJO DE HALCÓN HD (240 FPS)', timeMs);
     } else if (angle === 'attack') {
-      // Simulación de Red y Bloqueo
       ctx.fillStyle = '#1e1b4b';
       ctx.fillRect(0, 0, w, h);
 
-      // Red central blanca con malla
       ctx.strokeStyle = 'rgba(255,255,255,0.4)';
       ctx.lineWidth = 1;
       for (let x = 0; x < w; x += 15) {
@@ -354,68 +563,44 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         ctx.lineTo(w, y);
         ctx.stroke();
       }
-      // Banda superior de la red
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, h * 0.38, w, 8);
 
-      // Manos de bloqueo / Balón rozando
       const osc = Math.sin(timeMs / 400) * 15;
       ctx.fillStyle = '#f59e0b';
       ctx.beginPath();
       ctx.arc(w * 0.5 + osc, h * 0.36, 16, 0, Math.PI * 2);
       ctx.fill();
 
-      drawHudOverlay(ctx, w, h, 'CAM-1 RED / TOQUE DE MANOS Y BLOQUEO', timeMs);
-
+      drawHudOverlay(ctx, w, h, customHudTitle || 'RED / TOQUE DE BLOQUEO', timeMs);
     } else if (angle === 'serve') {
-      // Simulación de Línea de Saque
       ctx.fillStyle = '#172554';
       ctx.fillRect(0, 0, w, h);
 
-      // Línea de saque blanca
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(w * 0.4, 0, 8, h);
 
-      // Zapatilla / Pie en saque
       const footPos = Math.sin(timeMs / 800) * 10;
       ctx.fillStyle = '#ef4444';
       ctx.fillRect(w * 0.4 - 30 + footPos, h * 0.6, 24, 12);
 
-      drawHudOverlay(ctx, w, h, 'CAM-2 SAQUE / CONTROL DE FALTA DE PIE', timeMs);
-
+      drawHudOverlay(ctx, w, h, customHudTitle || 'LÍNEA DE SAQUE / FALTA DE PIE', timeMs);
     } else if (angle === 'timeout') {
-      // Simulación de Tiempo Técnico: Banca, Entrenador y Charla Táctica
       ctx.fillStyle = '#0a101d';
       ctx.fillRect(0, 0, w, h);
 
-      // Fondo de la zona de banca / área técnica
       ctx.fillStyle = '#1e293b';
       ctx.fillRect(0, h * 0.45, w, h * 0.55);
 
-      // Cancha / Piso de madera
       ctx.fillStyle = '#b45309';
       ctx.fillRect(0, h * 0.75, w, h * 0.25);
 
-      // Pizarra táctica del entrenador
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(w * 0.42, h * 0.35, 75, 55);
       ctx.strokeStyle = '#0284c7';
       ctx.lineWidth = 2;
       ctx.strokeRect(w * 0.42, h * 0.35, 75, 55);
 
-      // Esquema táctico en la pizarra
-      ctx.strokeStyle = '#ef4444';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.arc(w * 0.42 + 20, h * 0.35 + 20, 6, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.strokeStyle = '#3b82f6';
-      ctx.beginPath();
-      ctx.moveTo(w * 0.42 + 20, h * 0.35 + 26);
-      ctx.lineTo(w * 0.42 + 55, h * 0.35 + 40);
-      ctx.stroke();
-
-      // Siluetas de jugadores reunidos en huddle
       const pulse = Math.sin(timeMs / 600) * 2;
       const playerColors = ['#06b6d4', '#3b82f6', '#6366f1', '#06b6d4', '#3b82f6', '#f59e0b'];
       playerColors.forEach((col, idx) => {
@@ -429,33 +614,29 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         ctx.fillRect(px - 9, py + 11, 18, 22);
       });
 
-      // Cronómetro de tiempo técnico
       const secRemaining = 30 - (Math.floor(timeMs / 1000) % 30);
       ctx.fillStyle = 'rgba(0,0,0,0.7)';
       ctx.fillRect(w * 0.32, 10, w * 0.36, 26);
       ctx.fillStyle = '#facc15';
       ctx.font = 'bold 12px monospace';
       ctx.textAlign = 'center';
-      ctx.fillText(`⏱️ TIEMPO TÉCNICO: 00:${secRemaining < 10 ? '0' : ''}${secRemaining}`, w / 2, 27);
+      ctx.fillText(`TIEMPO TÉCNICO: 00:${secRemaining < 10 ? '0' : ''}${secRemaining}`, w / 2, 27);
       ctx.textAlign = 'left';
 
-      drawHudOverlay(ctx, w, h, 'CAM-6 TIEMPO TÉCNICO - BANCA Y ESTRATEGIA (240 FPS)', timeMs);
-
+      drawHudOverlay(ctx, w, h, customHudTitle || 'TIEMPO TÉCNICO - BANCA', timeMs);
     } else {
-      // Plano General y Público
       ctx.fillStyle = '#0f172a';
       ctx.fillRect(0, 0, w, h);
 
       ctx.fillStyle = '#334155';
       ctx.fillRect(0, h * 0.7, w, h * 0.3);
 
-      drawHudOverlay(ctx, w, h, 'CAM-4 PLANO GENERAL DE CANCHA', timeMs);
+      drawHudOverlay(ctx, w, h, customHudTitle || 'PLANO GENERAL DE CANCHA', timeMs);
     }
   };
 
   const drawHudOverlay = (ctx: CanvasRenderingContext2D, w: number, h: number, title: string, timeMs: number) => {
-    // Barra superior HUD
-    ctx.fillStyle = 'rgba(0,0,0,0.7)';
+    ctx.fillStyle = 'rgba(0,0,0,0.72)';
     ctx.fillRect(0, 0, w, 24);
     ctx.fillStyle = '#38bdf8';
     ctx.font = 'bold 9px monospace';
@@ -469,14 +650,133 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     ctx.textAlign = 'left';
   };
 
-  // 4. Renderizar frame en el visor principal de la consola según playhead, zoom, pan y círculo
+  // Helper para dibujar el círculo de revisión VAR en un canvas dado
+  const drawInspectionReticle = (
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    cy: number,
+    r: number
+  ) => {
+    ctx.save();
+    ctx.shadowColor = 'rgba(239, 68, 68, 0.8)';
+    ctx.shadowBlur = 15;
+
+    ctx.strokeStyle = '#ef4444';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([8, 4]);
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.setLineDash([]);
+    ctx.strokeStyle = '#facc15';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r * 0.4, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.fillStyle = '#ef4444';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(cx - r - 8, cy);
+    ctx.lineTo(cx - r * 0.4, cy);
+    ctx.moveTo(cx + r * 0.4, cy);
+    ctx.lineTo(cx + r + 8, cy);
+    ctx.moveTo(cx, cy - r - 8);
+    ctx.lineTo(cx, cy - r * 0.4);
+    ctx.moveTo(cx, cy + r * 0.4);
+    ctx.lineTo(cx, cy + r + 8);
+    ctx.stroke();
+
+    ctx.shadowBlur = 0;
+    const tagText = 'ZONA DE REVISIÓN VAR';
+    ctx.font = 'bold 10px monospace';
+    const metrics = ctx.measureText(tagText);
+    const tagW = metrics.width + 14;
+    const tagH = 18;
+    const tagX = cx - tagW / 2;
+    const tagY = Math.max(4, cy - r - 24);
+
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+    ctx.beginPath();
+    ctx.roundRect(tagX, tagY, tagW, tagH, 4);
+    ctx.fill();
+    ctx.strokeStyle = '#ef4444';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.textAlign = 'center';
+    ctx.fillText(tagText, cx, tagY + 13);
+    ctx.restore();
+  };
+
+  // Genera una imagen limpia SOLO con la parte seleccionada (o frame inspeccionado) para preview y envío EN VIVO
+  const buildSelectedPartDataUrl = useCallback((): string | undefined => {
+    const list = buffersRef.current[selectedCamId] || [];
+    const targetIdx = Math.min(Math.max(0, playheadIndex), Math.max(0, list.length - 1));
+    const targetFrame = list[targetIdx];
+
+    const srcCanvas = previewCanvasRef.current;
+    if (!srcCanvas) return targetFrame?.dataUrl;
+
+    // Si hay región recortada válida, exportamos únicamente esa parte ampliada en formato 16:9 limpio
+    const reg = selectedRegion;
+    if (reg && reg.w >= 24 && reg.h >= 16) {
+      const baseCanvas = document.createElement('canvas');
+      baseCanvas.width = 640;
+      baseCanvas.height = 360;
+      const bCtx = baseCanvas.getContext('2d');
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = 640;
+      outCanvas.height = 360;
+      const oCtx = outCanvas.getContext('2d');
+
+      if (bCtx && oCtx) {
+        // Re-renderizar la fuente limpia (sin el recuadro punteado de UI) usando srcCanvas solo si no hubiera img, o desde el propio canvas
+        bCtx.drawImage(srcCanvas, 0, 0);
+
+        oCtx.fillStyle = '#040814';
+        oCtx.fillRect(0, 0, 640, 360);
+
+        const inset = reg.w > 30 && reg.h > 22 ? 3 : 0;
+        const sx = reg.x + inset;
+        const sy = reg.y + inset;
+        const sw = Math.max(1, reg.w - inset * 2);
+        const sh = Math.max(1, reg.h - inset * 2);
+
+        const scale = Math.min(640 / sw, 360 / sh);
+        const destW = sw * scale;
+        const destH = sh * scale;
+        const destX = (640 - destW) / 2;
+        const destY = (360 - destH) / 2;
+
+        oCtx.drawImage(baseCanvas, sx, sy, sw, sh, destX, destY, destW, destH);
+        return outCanvas.toDataURL('image/jpeg', 0.9);
+      }
+    }
+
+    try {
+      return srcCanvas.toDataURL('image/jpeg', 0.88);
+    } catch {
+      return targetFrame?.dataUrl;
+    }
+  }, [selectedCamId, playheadIndex, selectedRegion]);
+
+  // 3. Renderizar frame en la Pantalla General según cámara, playhead, zoom, pan, círculo y selección de zona
   useEffect(() => {
+    if (viewStage !== 'general') return;
     const canvas = previewCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const list = buffersRef.current[selectedAngle];
+    const list = buffersRef.current[selectedCamId] || [];
     if (list.length === 0) {
       ctx.fillStyle = '#090d16';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -488,7 +788,6 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       return;
     }
 
-    // Calcular índice del frame (0 = más viejo hace 5 min, total-1 = en vivo)
     const targetIdx = Math.min(Math.max(0, playheadIndex), list.length - 1);
     const targetFrame = list[targetIdx];
     if (!targetFrame) return;
@@ -498,134 +797,125 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     img.onload = () => {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-      // Dibujar imagen con Zoom y Desplazamiento (Pan)
       ctx.save();
-      // Trasladar al centro + desplazamiento arrastrable
       ctx.translate(canvas.width / 2 + panOffset.x, canvas.height / 2 + panOffset.y);
       ctx.scale(zoomLevel, zoomLevel);
       ctx.translate(-canvas.width / 2, -canvas.height / 2);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       ctx.restore();
 
-      // Dibujar CÍRCULO RETÍCULA DEL DESAFÍO (Herramienta de precisión arbitral)
       if (showInspectionCircle) {
-        const cx = circlePos.x;
-        const cy = circlePos.y;
-        const r = circleRadius;
+        drawInspectionReticle(ctx, circlePos.x, circlePos.y, circleRadius);
+      }
 
+      if (selectedRegion && selectedRegion.w > 4 && selectedRegion.h > 4) {
         ctx.save();
-        // Resplandor exterior
-        ctx.shadowColor = 'rgba(239, 68, 68, 0.8)';
-        ctx.shadowBlur = 15;
+        // Sombra fuera del área seleccionada para resaltar la zona del error
+        ctx.fillStyle = 'rgba(2, 6, 23, 0.55)';
+        ctx.fillRect(0, 0, canvas.width, selectedRegion.y);
+        ctx.fillRect(0, selectedRegion.y + selectedRegion.h, canvas.width, canvas.height - (selectedRegion.y + selectedRegion.h));
+        ctx.fillRect(0, selectedRegion.y, selectedRegion.x, selectedRegion.h);
+        ctx.fillRect(
+          selectedRegion.x + selectedRegion.w,
+          selectedRegion.y,
+          canvas.width - (selectedRegion.x + selectedRegion.w),
+          selectedRegion.h
+        );
 
-        // Círculo principal rojo/dorado
-        ctx.strokeStyle = '#ef4444';
-        ctx.lineWidth = 3;
-        ctx.setLineDash([8, 4]);
-        ctx.beginPath();
-        ctx.arc(cx, cy, r, 0, Math.PI * 2);
-        ctx.stroke();
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 2.5;
+        ctx.strokeRect(selectedRegion.x, selectedRegion.y, selectedRegion.w, selectedRegion.h);
 
-        // Anillo interior sutil
-        ctx.setLineDash([]);
-        ctx.strokeStyle = '#facc15';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.arc(cx, cy, r * 0.4, 0, Math.PI * 2);
-        ctx.stroke();
-
-        // Punto central de impacto
-        ctx.fillStyle = '#ef4444';
-        ctx.beginPath();
-        ctx.arc(cx, cy, 3, 0, Math.PI * 2);
-        ctx.fill();
-
-        // Miras / Cruz de coordenadas
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(cx - r - 8, cy);
-        ctx.lineTo(cx - r * 0.4, cy);
-        ctx.moveTo(cx + r * 0.4, cy);
-        ctx.lineTo(cx + r + 8, cy);
-        ctx.moveTo(cx, cy - r - 8);
-        ctx.lineTo(cx, cy - r * 0.4);
-        ctx.moveTo(cx, cy + r * 0.4);
-        ctx.lineTo(cx, cy + r + 8);
-        ctx.stroke();
-
-        // Etiqueta indicadora
-        ctx.shadowBlur = 0;
-        const tagText = '🎯 ZONA DE REVISIÓN VAR';
+        ctx.fillStyle = '#22d3ee';
+        ctx.fillRect(selectedRegion.x, Math.max(0, selectedRegion.y - 20), 175, 20);
+        ctx.fillStyle = '#082f49';
         ctx.font = 'bold 10px monospace';
-        const metrics = ctx.measureText(tagText);
-        const tagW = metrics.width + 14;
-        const tagH = 18;
-        const tagX = cx - tagW / 2;
-        const tagY = cy - r - 24;
-
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
-        ctx.beginPath();
-        ctx.roundRect(tagX, tagY, tagW, tagH, 4);
-        ctx.fill();
-        ctx.strokeStyle = '#ef4444';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-
-        ctx.fillStyle = '#f8fafc';
-        ctx.textAlign = 'center';
-        ctx.fillText(tagText, cx, tagY + 13);
+        ctx.fillText('PARTE SELECCIONADA VAR', selectedRegion.x + 6, Math.max(13, selectedRegion.y - 6));
         ctx.restore();
       }
     };
-  }, [selectedAngle, playheadIndex, zoomLevel, panOffset, showInspectionCircle, circlePos, circleRadius, bufferLengths]);
+  }, [
+    viewStage,
+    selectedCamId,
+    playheadIndex,
+    zoomLevel,
+    panOffset,
+    showInspectionCircle,
+    circlePos,
+    circleRadius,
+    selectedRegion,
+    bufferLengths,
+  ]);
 
-  // 5. Animación de reproducción en cámara lenta
+  // Actualizar mini-preview de la parte seleccionada cuando el usuario selecciona zona o confirma círculo
+  const hasSelectedErrorPart =
+    Boolean(selectedRegion && selectedRegion.w >= 24 && selectedRegion.h >= 16) ||
+    showInspectionCircle ||
+    selectionConfirmed;
+
+  useEffect(() => {
+    if (viewStage !== 'general' || !hasSelectedErrorPart) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      const url = buildSelectedPartDataUrl();
+      if (url) setSelectedPreviewUrl(url);
+    }, 80);
+    return () => clearTimeout(timer);
+  }, [
+    viewStage,
+    hasSelectedErrorPart,
+    selectedRegion,
+    showInspectionCircle,
+    selectionConfirmed,
+    playheadIndex,
+    zoomLevel,
+    panOffset,
+    circlePos,
+    circleRadius,
+    buildSelectedPartDataUrl,
+  ]);
+
+  // 4. Reproducción en cámara lenta
   useEffect(() => {
     if (!isPlaying) return;
-
-    const total = buffersRef.current[selectedAngle].length;
+    const total = (buffersRef.current[selectedCamId] || []).length;
     if (total === 0) return;
 
-    // Intervalo ajustado a la velocidad seleccionada
     const frameInterval = Math.max(20, Math.round(250 / (playbackSpeed * 4)));
     const timer = setInterval(() => {
-      setPlayheadIndex(prev => {
+      setPlayheadIndex((prev) => {
         const next = prev + 1;
         return next >= total ? total - 1 : next;
       });
     }, frameInterval);
 
     return () => clearInterval(timer);
-  }, [isPlaying, playbackSpeed, selectedAngle, bufferLengths]);
+  }, [isPlaying, playbackSpeed, selectedCamId, bufferLengths]);
 
-  // Sincronizar el playhead al final (EN VIVO) por defecto cuando crece el buffer
   useEffect(() => {
-    const total = buffersRef.current[selectedAngle].length;
+    const total = (buffersRef.current[selectedCamId] || []).length;
     if (total > 0 && isPlaying && playheadIndex >= total - 2) {
       setPlayheadIndex(total - 1);
     }
-  }, [bufferLengths, selectedAngle]);
+  }, [bufferLengths, selectedCamId, isPlaying, playheadIndex]);
 
-  // Enviar Desafío al EN VIVO (TV Overlay y Cloud)
+  const getSelectedCameraInfo = () => {
+    const added = addedCameras.find((c) => c.id === selectedCamId);
+    if (added) {
+      return { label: added.label, peerId: added.peerId };
+    }
+    const preset = CHALLENGE_SECTIONS.find((p) => p.id === selectedCamId);
+    return { label: preset ? `${preset.label} · Principal` : selectedCamId.toUpperCase(), peerId: undefined };
+  };
+
+  // Enviar la parte seleccionada del desafío al EN VIVO (TV Overlay y Cloud)
   const handleBroadcastChallenge = (activate: boolean) => {
+    if (activate && !hasSelectedErrorPart) return;
     setIsLiveBroadcast(activate);
     const reqTeam = requestingTeamId === teamA.id ? teamA : teamB;
-    const currentList = buffersRef.current[selectedAngle];
-    
-    // Captura exacta del lienzo actual (incluye ampliación, desplazamiento y círculo retícula)
-    let currentFrame: string | undefined = undefined;
-    if (previewCanvasRef.current) {
-      try {
-        currentFrame = previewCanvasRef.current.toDataURL('image/jpeg', 0.88);
-      } catch (e) {
-        currentFrame = currentList.length > 0 ? currentList[Math.min(playheadIndex, currentList.length - 1)]?.dataUrl : undefined;
-      }
-    } else {
-      currentFrame = currentList.length > 0 ? currentList[Math.min(playheadIndex, currentList.length - 1)]?.dataUrl : undefined;
-    }
-
-    const currentCfg = sectionConfigs[selectedAngle];
+    const currentFrame = activate ? buildSelectedPartDataUrl() : undefined;
+    const camInfo = getSelectedCameraInfo();
 
     const challengePayload: VarChallengeState = {
       isActive: activate,
@@ -633,41 +923,30 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       requestingTeamName: reqTeam.name,
       challengeType,
       challengeLabel,
-      cameraAngle: selectedAngle,
-      cameraLabel: currentCfg?.label || selectedAngle.toUpperCase(),
-      assignedWirelessPeerId: currentCfg?.wirelessId,
+      sectionId: activeSectionId,
+      cameraAngle: selectedCamId,
+      cameraLabel: camInfo.label,
+      assignedWirelessPeerId: camInfo.peerId,
       replayDataUrl: currentFrame,
+      selectedRegion: selectedRegion || null,
       verdict: activate ? verdict : null,
       slowMoSpeed: playbackSpeed,
       replayFrameIndex: playheadIndex,
       simulatedIn: hawkEyeIn,
-      updatedAt: Date.now()
+      updatedAt: Date.now(),
     };
 
     if (onUpdateMatch) {
       onUpdateMatch({
-        varChallenge: challengePayload
+        varChallenge: challengePayload,
       });
     }
   };
 
-  // Veredicto final del árbitro
   const handleSetVerdict = (newVerdict: VarChallengeState['verdict']) => {
     setVerdict(newVerdict);
-    const currentList = buffersRef.current[selectedAngle];
-    
-    let currentFrame: string | undefined = undefined;
-    if (previewCanvasRef.current) {
-      try {
-        currentFrame = previewCanvasRef.current.toDataURL('image/jpeg', 0.88);
-      } catch (e) {
-        currentFrame = currentList.length > 0 ? currentList[Math.min(playheadIndex, currentList.length - 1)]?.dataUrl : undefined;
-      }
-    } else {
-      currentFrame = currentList.length > 0 ? currentList[Math.min(playheadIndex, currentList.length - 1)]?.dataUrl : undefined;
-    }
-
-    const currentCfg = sectionConfigs[selectedAngle];
+    const currentFrame = buildSelectedPartDataUrl();
+    const camInfo = getSelectedCameraInfo();
 
     if (isLiveBroadcast && onUpdateMatch) {
       onUpdateMatch({
@@ -677,77 +956,152 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           requestingTeamName: requestingTeamId === teamA.id ? teamA.name : teamB.name,
           challengeType,
           challengeLabel,
-          cameraAngle: selectedAngle,
-          cameraLabel: currentCfg?.label || selectedAngle.toUpperCase(),
-          assignedWirelessPeerId: currentCfg?.wirelessId,
+          sectionId: activeSectionId,
+          cameraAngle: selectedCamId,
+          cameraLabel: camInfo.label,
+          assignedWirelessPeerId: camInfo.peerId,
           replayDataUrl: currentFrame,
+          selectedRegion: selectedRegion || null,
           verdict: newVerdict,
           slowMoSpeed: playbackSpeed,
           replayFrameIndex: playheadIndex,
           simulatedIn: hawkEyeIn,
-          updatedAt: Date.now()
-        }
+          updatedAt: Date.now(),
+        },
       });
     }
   };
 
-  const totalFrames = buffersRef.current[selectedAngle].length;
-  const currentSecondsFromLive = totalFrames > 0 
-    ? Math.round((totalFrames - 1 - playheadIndex) * 0.25)
-    : 0;
+  const getCanvasPoint = (clientX: number, clientY: number) => {
+    const rect = previewCanvasRef.current?.getBoundingClientRect();
+    if (!rect) return null;
+    const x = Math.max(0, Math.min(640, Math.round(((clientX - rect.left) * 640) / rect.width)));
+    const y = Math.max(0, Math.min(360, Math.round(((clientY - rect.top) * 360) / rect.height)));
+    return { x, y, rect };
+  };
+
+  const handleCanvasPointerDown = (clientX: number, clientY: number) => {
+    const pt = getCanvasPoint(clientX, clientY);
+    if (!pt) return;
+    if (interactionMode === 'circle') {
+      setCirclePos({ x: pt.x, y: pt.y });
+      setShowInspectionCircle(true);
+      setIsPlaying(false);
+    } else if (interactionMode === 'select') {
+      selectionStartRef.current = { x: pt.x, y: pt.y };
+      setSelectedRegion({ x: pt.x, y: pt.y, w: 1, h: 1 });
+      setIsDragging(true);
+      setIsPlaying(false);
+    } else {
+      setIsDragging(true);
+      setDragStart({ x: clientX, y: clientY });
+    }
+  };
+
+  const handleCanvasPointerMove = (clientX: number, clientY: number) => {
+    if (!isDragging) return;
+    if (interactionMode === 'select' && selectionStartRef.current) {
+      const pt = getCanvasPoint(clientX, clientY);
+      if (!pt) return;
+      const sx = selectionStartRef.current.x;
+      const sy = selectionStartRef.current.y;
+      setSelectedRegion({
+        x: Math.min(sx, pt.x),
+        y: Math.min(sy, pt.y),
+        w: Math.abs(pt.x - sx),
+        h: Math.abs(pt.y - sy),
+      });
+    } else if (interactionMode === 'pan') {
+      const rect = previewCanvasRef.current?.getBoundingClientRect();
+      const scale = rect ? 640 / rect.width : 1;
+      const dx = (clientX - dragStart.x) * scale;
+      const dy = (clientY - dragStart.y) * scale;
+      setPanOffset((prev) => ({ x: prev.x + dx, y: prev.y + dy }));
+      setDragStart({ x: clientX, y: clientY });
+    }
+  };
+
+  const handleCanvasPointerUp = () => {
+    setIsDragging(false);
+    if (interactionMode === 'select') {
+      selectionStartRef.current = null;
+      setSelectedRegion((prev) => {
+        if (!prev || prev.w < 24 || prev.h < 16) return null;
+        return prev;
+      });
+    }
+  };
+
+  const totalFrames = (buffersRef.current[selectedCamId] || []).length;
+  const currentSecondsFromLive = totalFrames > 0 ? Math.round((totalFrames - 1 - playheadIndex) * 0.25) : 0;
+  const activeSectionDef = CHALLENGE_SECTIONS.find((s) => s.id === activeSectionId) || CHALLENGE_SECTIONS[0];
+  const activeSectionCameras = getCamerasForSection(activeSectionId);
 
   return (
-    <div className="bg-[#0b101d] border border-cyan-500/40 rounded-3xl p-4 md:p-6 text-white shadow-2xl flex flex-col gap-4 animate-in fade-in duration-300">
-      
-      {/* Video elements ocultos para capturas de streams locales e inalámbricos */}
-      <video ref={localVideoRef} muted playsInline autoPlay className="hidden" />
-      {wirelessCams.map(cam => (
-        <video 
-          key={cam.id} 
-          id={`var-cam-stream-${cam.id}`}
-          ref={el => { if (el && el.srcObject !== cam.stream) el.srcObject = cam.stream; }}
-          muted 
-          playsInline 
-          autoPlay 
-          className="hidden" 
-        />
-      ))}
+    <div className="bg-[#0b101d] border border-cyan-500/35 rounded-2xl p-4 md:p-6 text-white shadow-2xl flex flex-col gap-4">
+      {/* Videos ocultos para captura de búfer en tiempo real */}
+      {addedCameras.map((cam) =>
+        cam.stream ? (
+          <video
+            key={cam.id}
+            id={`var-cam-stream-${cam.id}`}
+            ref={(el) => {
+              if (el && cam.stream && el.srcObject !== cam.stream) {
+                el.srcObject = cam.stream;
+                el.play().catch(() => {});
+              }
+            }}
+            muted
+            playsInline
+            autoPlay
+            className="hidden"
+          />
+        ) : null
+      )}
 
-      {/* Encabezado Principal */}
+      {/* Encabezado limpio (SIN botón global de Agregar Cámara) */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pb-3 border-b border-white/10">
         <div className="flex items-center gap-3">
-          <div className="bg-red-600/20 border border-red-500/40 p-2.5 rounded-2xl text-red-400 shadow-md flex items-center justify-center">
+          <div className="bg-red-600/20 border border-red-500/40 p-2.5 rounded-xl text-red-400 flex items-center justify-center shrink-0">
             <span className="text-xl">📹</span>
           </div>
           <div>
-            <div className="flex items-center gap-2">
-              <span className="bg-red-600 text-white font-black text-[9px] px-2 py-0.5 rounded uppercase tracking-wider animate-pulse">
-                SISTEMA VAR CHALLENGE
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+              <span className="text-red-400 font-bold uppercase tracking-wider">Sistema VAR Challenge</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono text-emerald-400">
+                Búfer 5 min ({Math.round(totalFrames * 0.25)}s)
               </span>
-              <span className="text-xs text-green-400 bg-green-500/20 border border-green-500/30 px-2 py-0.5 rounded font-mono font-bold">
-                ● Búfer 5 Min ({Math.round(totalFrames * 0.25)}s grabados)
-              </span>
+              {isLiveBroadcast && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-red-400 font-bold">En Vivo en TV</span>
+                </>
+              )}
             </div>
-            <h2 className="text-lg md:text-xl font-black uppercase italic tracking-wider text-white mt-0.5">
-              Consola de Desafío y Repeticiones
+            <h2 className="text-lg md:text-xl font-black uppercase tracking-tight text-white mt-0.5">
+              {viewStage === 'sections'
+                ? 'Secciones de Desafío y Cámaras'
+                : `Pantalla General · ${getSelectedCameraInfo().label}`}
             </h2>
           </div>
         </div>
 
         <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
-          {/* Botón Celular VAR */}
-          <button
-            onClick={() => setShowQRModal(true)}
-            className="bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-400/30 px-3 py-1.5 rounded-xl text-xs font-bold uppercase transition flex items-center gap-1.5 shadow"
-          >
-            <span>📱</span> Celular VAR ({wirelessCams.length})
-          </button>
-
-          {/* Botón Cerrar */}
+          {viewStage === 'general' && (
+            <button
+              type="button"
+              onClick={() => setViewStage('sections')}
+              className="bg-slate-800 hover:bg-slate-700 text-cyan-300 px-3.5 py-2 rounded-xl font-bold text-xs border border-white/10 transition min-h-[38px] whitespace-nowrap shrink-0"
+            >
+              ← Volver a Secciones
+            </button>
+          )}
           {onClose && (
             <button
+              type="button"
               onClick={onClose}
-              className="bg-red-500/20 hover:bg-red-500 text-red-300 hover:text-white px-3 py-1.5 rounded-xl font-bold uppercase text-xs border border-red-500/30 transition"
+              className="bg-red-500/20 hover:bg-red-500 text-red-300 hover:text-white px-3.5 py-2 rounded-xl font-bold text-xs border border-red-500/30 transition min-h-[38px] whitespace-nowrap shrink-0"
             >
               ✕ Cerrar
             </button>
@@ -755,628 +1109,693 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         </div>
       </div>
 
-      {/* Selector de Secciones del Challenger y Conexión de Cámaras */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-        {[
-          { id: 'attack', label: 'Ataque / Bloqueo', icon: '🏐', desc: 'Toque de Red y Manos', defaultLabel: 'Cámara Red / Ataque' },
-          { id: 'serve', label: 'Línea de Saque', icon: '🚀', desc: 'Línea y Falta de Pie', defaultLabel: 'Cámara Saque / Fondo' },
-          { id: 'halcon', label: 'Ojo de Halcón', icon: '🦅', desc: 'In & Out Milimétrico', defaultLabel: 'Cámara Línea In/Out' },
-          { id: 'crowd', label: 'Vista General', icon: '👥', desc: 'Cancha y Árbitros', defaultLabel: 'Cámara Gran Angular' },
-          { id: 'wireless', label: 'Celular Auxiliar', icon: '📱', desc: 'Cámara Móvil P2P', defaultLabel: 'Cámara Móvil Auxiliar' },
-          { id: 'timeout', label: 'Tiempo Técnico', icon: '⏱️', desc: 'Banca y Estrategia', defaultLabel: 'Cámara Tiempo Técnico / Banca' }
-        ].map(sec => {
-          const isSelected = selectedAngle === sec.id;
-          const cfg = sectionConfigs[sec.id as CameraAngleType];
-          const isWirelessActive = cfg?.sourceType === 'wireless' && cfg?.wirelessId;
-          const isWebcamActive = cfg?.sourceType === 'webcam';
-
-          return (
-            <div
-              key={sec.id}
-              onClick={() => setSelectedAngle(sec.id as CameraAngleType)}
-              className={`p-3 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between gap-2.5 ${
-                isSelected 
-                  ? 'bg-gradient-to-b from-[#0c2238] to-[#081524] border-cyan-400 text-white shadow-[0_0_20px_rgba(6,182,212,0.35)] ring-1 ring-cyan-400/60' 
-                  : 'bg-slate-900/70 border-white/10 text-slate-300 hover:text-white hover:bg-white/5'
-              }`}
-            >
-              <div>
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-black uppercase tracking-wider flex items-center gap-1.5">
-                    <span>{sec.icon}</span> {sec.label}
-                  </span>
-                  {isWirelessActive ? (
-                    <span className="flex items-center gap-1 text-[9px] font-bold text-emerald-400 bg-emerald-500/20 px-1.5 py-0.5 rounded-full border border-emerald-500/30">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                      EN VIVO
-                    </span>
-                  ) : isWebcamActive ? (
-                    <span className="flex items-center gap-1 text-[9px] font-bold text-cyan-300 bg-cyan-500/20 px-1.5 py-0.5 rounded-full border border-cyan-500/30">
-                      <span>📷</span> USB
-                    </span>
-                  ) : (
-                    <span className="flex items-center gap-1 text-[9px] font-bold text-blue-300 bg-blue-500/20 px-1.5 py-0.5 rounded-full border border-blue-500/30">
-                      <span>🦅</span> SIM
-                    </span>
-                  )}
-                </div>
-                <div className="text-[10px] text-slate-400 mt-1">{sec.desc}</div>
-              </div>
-
-              {/* Controles de Fuente y Conexión para esta sección */}
-              <div className="bg-black/50 rounded-xl p-2 border border-white/10 flex flex-col gap-1.5" onClick={e => e.stopPropagation()}>
-                <div className="flex items-center justify-between text-[9px]">
-                  <span className="text-slate-400 font-mono">Cámara:</span>
-                  <span className={`font-mono font-bold truncate max-w-[120px] ${
-                    isWirelessActive ? 'text-emerald-400' : isWebcamActive ? 'text-cyan-300' : 'text-blue-300'
-                  }`}>
-                    {isWirelessActive ? `📱 ${cfg.label}` : isWebcamActive ? '📷 Web USB' : '🦅 Simulación'}
-                  </span>
-                </div>
-
-                {/* Dropdown para reasignar cualquier celular o cámara a esta sección */}
-                <select
-                  value={cfg?.sourceType === 'wireless' ? `wireless:${cfg.wirelessId}` : (cfg?.sourceType || 'simulation')}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    if (val.startsWith('wireless:')) {
-                      const wId = val.split(':')[1];
-                      const found = wirelessCams.find(c => c.id === wId);
-                      setSectionConfigs(prev => ({
-                        ...prev,
-                        [sec.id]: { sourceType: 'wireless', wirelessId: wId, label: found?.label || 'Celular' }
-                      }));
-                    } else if (val === 'webcam') {
-                      setSectionConfigs(prev => ({
-                        ...prev,
-                        [sec.id]: { sourceType: 'webcam', label: 'Cámara Web USB' }
-                      }));
-                    } else {
-                      setSectionConfigs(prev => ({
-                        ...prev,
-                        [sec.id]: { sourceType: 'simulation', label: `Simulación ${sec.label}` }
-                      }));
-                    }
-                  }}
-                  className="w-full bg-slate-800 text-[10px] text-white rounded-lg px-2 py-1 border border-white/10 outline-none cursor-pointer"
-                >
-                  <option value="simulation">🦅 Simulación Oficial</option>
-                  {localVideoRef.current && <option value="webcam">📷 Cámara Web USB</option>}
-                  {wirelessCams.map((c, idx) => (
-                    <option key={c.id} value={`wireless:${c.id}`}>
-                      📱 {c.label || `Celular #${idx + 1}`}
-                    </option>
-                  ))}
-                </select>
-
-                {/* Botón para vincular un celular a esta sección vía QR */}
-                <button
-                  onClick={() => {
-                    setModalSection(sec.id as CameraAngleType);
-                    setShowQRModal(true);
-                  }}
-                  className="w-full bg-cyan-600/25 hover:bg-cyan-600/40 text-cyan-300 border border-cyan-400/30 text-[9px] font-bold py-1 rounded-lg uppercase tracking-wider flex items-center justify-center gap-1 transition"
-                >
-                  <span>📱</span> Conectar Celular
-                </button>
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Barra de Herramientas de Inspección Arbitral: Mover (Pan), Zoom y Círculo */}
-      <div className="flex flex-wrap items-center justify-between gap-2 bg-[#080d19] border border-white/10 rounded-2xl p-2.5">
-        {/* Modos de Interacción */}
-        <div className="flex items-center gap-1.5 bg-black/60 p-1 rounded-xl border border-white/10">
-          <button
-            onClick={() => setInteractionMode('pan')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition ${
-              interactionMode === 'pan' 
-                ? 'bg-cyan-500 text-slate-950 shadow-[0_0_12px_rgba(34,211,238,0.5)]' 
-                : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            <span>✋</span> Mover Pantalla
-          </button>
-          <button
-            onClick={() => {
-              setInteractionMode('circle');
-              setShowInspectionCircle(true);
-            }}
-            className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition ${
-              interactionMode === 'circle' && showInspectionCircle
-                ? 'bg-red-600 text-white shadow-[0_0_15px_rgba(239,68,68,0.7)] animate-pulse' 
-                : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            <span>🎯</span> Círculo Desafío
-          </button>
-        </div>
-
-        {/* Controles de Círculo Retícula */}
-        {showInspectionCircle && (
-          <div className="flex items-center gap-2 bg-red-950/40 border border-red-500/40 px-3 py-1 rounded-xl">
-            <span className="text-[10px] font-bold text-red-300 uppercase tracking-wider">Tamaño Círculo:</span>
-            {[30, 45, 65].map(rad => (
-              <button
-                key={rad}
-                onClick={() => setCircleRadius(rad)}
-                className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                  circleRadius === rad ? 'bg-red-500 text-white font-black' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                {rad === 30 ? 'P' : rad === 45 ? 'M' : 'G'}
-              </button>
-            ))}
-            <button
-              onClick={() => setShowInspectionCircle(false)}
-              className="text-slate-400 hover:text-red-400 text-xs ml-1 font-bold"
-              title="Quitar círculo"
-            >
-              ✕
-            </button>
-          </div>
-        )}
-
-        {/* Controles de Zoom Digital y Reset */}
-        <div className="flex items-center gap-2">
-          <div className="flex items-center gap-1 bg-black/60 p-1 rounded-xl border border-white/10">
-            {[1, 1.5, 2, 3, 4].map(z => (
-              <button
-                key={z}
-                onClick={() => setZoomLevel(z)}
-                className={`px-2 py-1 rounded text-[10px] font-black transition ${
-                  zoomLevel === z ? 'bg-cyan-500 text-slate-950 shadow-md' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                {z}x
-              </button>
-            ))}
-          </div>
-
-          <button
-            onClick={() => {
-              setZoomLevel(1);
-              setPanOffset({ x: 0, y: 0 });
-              setShowInspectionCircle(false);
-            }}
-            className="bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[10px] font-bold px-2.5 py-1.5 rounded-xl border border-white/10 uppercase transition"
-          >
-            🔄 Reset
-          </button>
-        </div>
-      </div>
-
-      {/* Visor Principal con Lupa, Desplazamiento (Pan) y Círculo Retícula */}
-      <div 
-        className={`relative rounded-2xl overflow-hidden border-2 border-white/15 bg-black aspect-video max-h-[380px] shadow-2xl flex items-center justify-center select-none ${
-          interactionMode === 'circle' ? 'cursor-crosshair' : isDragging ? 'cursor-grabbing' : 'cursor-grab'
-        }`}
-        onMouseDown={(e) => {
-          const rect = previewCanvasRef.current?.getBoundingClientRect();
-          if (!rect) return;
-          if (interactionMode === 'circle') {
-            const scaleX = 640 / rect.width;
-            const scaleY = 360 / rect.height;
-            const clickX = Math.round((e.clientX - rect.left) * scaleX);
-            const clickY = Math.round((e.clientY - rect.top) * scaleY);
-            setCirclePos({ x: clickX, y: clickY });
-            setShowInspectionCircle(true);
-          } else {
-            setIsDragging(true);
-            setDragStart({ x: e.clientX, y: e.clientY });
-          }
-        }}
-        onMouseMove={(e) => {
-          if (!isDragging || interactionMode === 'circle') return;
-          const rect = previewCanvasRef.current?.getBoundingClientRect();
-          const scale = rect ? 640 / rect.width : 1;
-          const dx = (e.clientX - dragStart.x) * scale;
-          const dy = (e.clientY - dragStart.y) * scale;
-          setPanOffset(prev => ({ x: prev.x + dx, y: prev.y + dy }));
-          setDragStart({ x: e.clientX, y: e.clientY });
-        }}
-        onMouseUp={() => setIsDragging(false)}
-        onMouseLeave={() => setIsDragging(false)}
-        onTouchStart={(e) => {
-          const touch = e.touches[0];
-          const rect = previewCanvasRef.current?.getBoundingClientRect();
-          if (!rect || !touch) return;
-          if (interactionMode === 'circle') {
-            const scaleX = 640 / rect.width;
-            const scaleY = 360 / rect.height;
-            const touchX = Math.round((touch.clientX - rect.left) * scaleX);
-            const touchY = Math.round((touch.clientY - rect.top) * scaleY);
-            setCirclePos({ x: touchX, y: touchY });
-            setShowInspectionCircle(true);
-          } else {
-            setIsDragging(true);
-            setDragStart({ x: touch.clientX, y: touch.clientY });
-          }
-        }}
-        onTouchMove={(e) => {
-          if (!isDragging || interactionMode === 'circle') return;
-          const touch = e.touches[0];
-          const rect = previewCanvasRef.current?.getBoundingClientRect();
-          if (!rect || !touch) return;
-          const scale = 640 / rect.width;
-          const dx = (touch.clientX - dragStart.x) * scale;
-          const dy = (touch.clientY - dragStart.y) * scale;
-          setPanOffset(prev => ({ x: prev.x + dx, y: prev.y + dy }));
-          setDragStart({ x: touch.clientX, y: touch.clientY });
-        }}
-        onTouchEnd={() => setIsDragging(false)}
-      >
-        <canvas 
-          ref={previewCanvasRef} 
-          width={640} 
-          height={360} 
-          className="w-full h-full object-contain pointer-events-none"
-        />
-
-        {/* Indicador de Transmisión al En Vivo (TV) */}
-        {isLiveBroadcast && (
-          <div className="absolute top-3 left-3 bg-red-600 text-white font-black text-[10px] px-3 py-1 rounded-lg uppercase tracking-widest animate-pulse border border-red-400 shadow-[0_0_15px_rgba(239,68,68,0.7)] flex items-center gap-1.5 z-20 pointer-events-none">
-            <span className="w-2 h-2 rounded-full bg-white animate-ping"></span>
-            TRANSMITIENDO EN VIVO A LA SEÑAL TV
-          </div>
-        )}
-
-        {/* Logo del torneo en el visor cuando está activo el Challenger */}
-        {tournament?.logoUrl && (
-          <div className="absolute top-3 right-3 z-20 pointer-events-none drop-shadow-lg">
-            <img src={tournament.logoUrl} alt="Torneo" className="h-10 md:h-12 object-contain" />
-          </div>
-        )}
-
-        {/* Si el ángulo es Ojo de Halcón, selector directo In / Out */}
-        {selectedAngle === 'halcon' && (
-          <div className="absolute bottom-3 left-3 z-20 flex items-center gap-2 bg-black/80 backdrop-blur p-1.5 rounded-xl border border-white/20">
-            <span className="text-[10px] font-bold text-slate-300 uppercase">Simulación:</span>
-            <button
-              onClick={() => setHawkEyeIn(true)}
-              className={`px-2.5 py-1 rounded text-xs font-black uppercase ${hawkEyeIn ? 'bg-green-500 text-slate-950' : 'bg-slate-800 text-slate-400'}`}
-            >
-              🟢 BALÓN DENTRO (IN)
-            </button>
-            <button
-              onClick={() => setHawkEyeIn(false)}
-              className={`px-2.5 py-1 rounded text-xs font-black uppercase ${!hawkEyeIn ? 'bg-red-500 text-white' : 'bg-slate-800 text-slate-400'}`}
-            >
-              🔴 BALÓN FUERA (OUT)
-            </button>
-          </div>
-        )}
-
-        {/* Guía informativa interactiva */}
-        <div className="absolute bottom-2.5 right-2.5 z-20 pointer-events-none bg-black/70 backdrop-blur px-2.5 py-1 rounded-xl border border-white/10 text-[9px] font-mono text-slate-300">
-          {interactionMode === 'circle' ? '🎯 Clic en el video para colocar el círculo' : zoomLevel > 1 ? `🔍 Zoom ${zoomLevel}x • Arrastra para mover` : '🔍 Zoom 1x • Arrastra o selecciona modo'}
-        </div>
-      </div>
-
-
-      {/* Barra de Tiempo del Búfer de 5 Minutos (Scrubbing / Playhead) */}
-      <div className="bg-slate-950/80 p-3.5 rounded-2xl border border-white/10 flex flex-col gap-2 shadow-inner">
-        <div className="flex items-center justify-between text-xs">
-          <div className="flex items-center gap-2 font-mono">
-            <span className="text-slate-400">Posición:</span>
-            <span className="font-bold text-cyan-300">
-              {currentSecondsFromLive === 0 ? '🔴 EN VIVO (0s)' : `-${currentSecondsFromLive}s antes`}
+      {/* ETAPA 1: SECCIONES DEL DESAFÍO (Cada sección administra y agrega sus propias cámaras) */}
+      {viewStage === 'sections' && (
+        <div className="space-y-4">
+          <div className="text-xs text-slate-300 bg-slate-900/60 border border-white/10 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Agrega cámaras dentro de cada sección del desafío (por ejemplo 4 cámaras en <strong>Red / Ataque</strong> o 2 en <strong>Línea de Saque</strong>). Haz clic en cualquier cámara para abrir la <strong>Pantalla General</strong> de revisión.
             </span>
-          </div>
-          <span className="text-[10px] text-slate-400 font-mono">
-            Capacidad: 5 Minutos Continuos (Descarte automático de lo más antiguo)
-          </span>
-        </div>
-
-        {/* Slider de tiempo */}
-        <input 
-          type="range"
-          min={0}
-          max={Math.max(1, totalFrames - 1)}
-          value={playheadIndex}
-          onChange={(e) => {
-            setIsPlaying(false);
-            setPlayheadIndex(parseInt(e.target.value));
-          }}
-          className="w-full accent-cyan-400 cursor-pointer h-2 bg-slate-800 rounded-lg"
-        />
-
-        {/* Controles de reproducción y velocidad en cámara lenta */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-          <div className="flex items-center gap-1.5">
-            <button
-              onClick={() => setIsPlaying(!isPlaying)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1 shadow ${
-                isPlaying ? 'bg-amber-500 text-slate-950' : 'bg-green-500 text-slate-950'
-              }`}
-            >
-              <span>{isPlaying ? '⏸️ Pausar' : '▶️ Reproducir'}</span>
-            </button>
-
-            {/* Cuadro a cuadro */}
-            <button
-              onClick={() => {
-                setIsPlaying(false);
-                setPlayheadIndex(prev => Math.max(0, prev - 1));
-              }}
-              className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-2.5 py-1.5 rounded-xl text-xs font-mono font-bold"
-              title="Retroceder 1 Cuadro"
-            >
-              ◀ 1 Frame
-            </button>
-            <button
-              onClick={() => {
-                setIsPlaying(false);
-                setPlayheadIndex(prev => Math.min(totalFrames - 1, prev + 1));
-              }}
-              className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-2.5 py-1.5 rounded-xl text-xs font-mono font-bold"
-              title="Avanzar 1 Cuadro"
-            >
-              ▶ 1 Frame
-            </button>
-
-            {/* Ir al en vivo */}
-            <button
-              onClick={() => {
-                setPlayheadIndex(Math.max(0, totalFrames - 1));
-                setIsPlaying(true);
-              }}
-              className="bg-slate-800 hover:bg-slate-700 text-cyan-300 px-2.5 py-1.5 rounded-xl text-xs font-bold"
-            >
-              ⏱️ Ir al En Vivo
-            </button>
-          </div>
-
-          {/* Selector de velocidad en cámara lenta */}
-          <div className="flex items-center gap-1">
-            <span className="text-[10px] font-bold text-slate-400 uppercase mr-1">Velocidad:</span>
-            {[
-              { val: 0.1, label: '0.1x Súper Lenta' },
-              { val: 0.25, label: '0.25x' },
-              { val: 0.5, label: '0.5x' },
-              { val: 0.75, label: '0.75x' },
-              { val: 1.0, label: '1.0x Normal' }
-            ].map(spd => (
+            {isLiveBroadcast && (
               <button
-                key={spd.val}
-                onClick={() => setPlaybackSpeed(spd.val)}
-                className={`px-2 py-1 rounded-lg text-[10px] font-mono font-black ${
-                  playbackSpeed === spd.val 
-                    ? 'bg-cyan-500 text-slate-950 shadow' 
-                    : 'bg-slate-800 text-slate-400 hover:text-white'
-                }`}
+                type="button"
+                onClick={() => handleBroadcastChallenge(false)}
+                className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-bold whitespace-nowrap shrink-0"
               >
-                {spd.label}
+                ⏹️ Detener Desafío en Vivo
               </button>
-            ))}
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {CHALLENGE_SECTIONS.map((sec) => {
+              const secCameras = getCamerasForSection(sec.id);
+              const isActiveSec = activeSectionId === sec.id;
+              return (
+                <section
+                  key={sec.id}
+                  className={`rounded-2xl border p-4 flex flex-col gap-3 transition-colors ${
+                    isActiveSec
+                      ? 'bg-[#0E1629] border-cyan-500/45'
+                      : 'bg-slate-900/55 border-white/10'
+                  }`}
+                >
+                  {/* Encabezado de Sección con botón propio para agregar más cámaras */}
+                  <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-white/10">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-lg">{sec.icon}</span>
+                        <h3 className="text-sm font-black uppercase tracking-wide text-white truncate">
+                          {sec.label}
+                        </h3>
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5 flex items-center gap-1.5 flex-wrap">
+                        <span>{sec.shortDesc}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-cyan-300 font-semibold font-mono">
+                          {secCameras.length}/{sec.recommendedCount} cámaras
+                        </span>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => openAddCameraForSection(sec.id)}
+                      className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-black whitespace-nowrap shrink-0 transition"
+                    >
+                      ➕ Cámara
+                    </button>
+                  </div>
+
+                  {/* Cuadrícula de cámaras dentro de ESTA sección */}
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {secCameras.map((cam, idx) => {
+                      const frames = buffersRef.current[cam.id] || [];
+                      const latestUrl = frames.length > 0 ? frames[frames.length - 1]?.dataUrl : undefined;
+                      const isCurrentSelected = selectedCamId === cam.id;
+                      const isRealStream = 'stream' in cam && Boolean(cam.stream);
+
+                      return (
+                        <div
+                          key={cam.id}
+                          onClick={() => handleSelectCameraToGeneral(cam.id, sec.id, cam.label)}
+                          className={`group relative rounded-xl border overflow-hidden cursor-pointer transition bg-black flex flex-col ${
+                            isCurrentSelected
+                              ? 'border-cyan-400 ring-1 ring-cyan-400/50'
+                              : 'border-white/15 hover:border-cyan-400/70'
+                          }`}
+                        >
+                          <div className="aspect-video w-full bg-slate-950 relative overflow-hidden flex items-center justify-center">
+                            {isRealStream && 'stream' in cam && cam.stream ? (
+                              <video
+                                ref={(el) => {
+                                  if (el && el.srcObject !== cam.stream) {
+                                    el.srcObject = cam.stream!;
+                                    el.play().catch(() => {});
+                                  }
+                                }}
+                                muted
+                                playsInline
+                                autoPlay
+                                className="w-full h-full object-cover"
+                              />
+                            ) : latestUrl ? (
+                              <img
+                                src={latestUrl}
+                                alt={cam.label}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <span className="text-xs text-slate-500 font-mono">Iniciando...</span>
+                            )}
+
+                            <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-black/30 opacity-90 group-hover:opacity-75 transition" />
+
+                            <div className="absolute bottom-1.5 left-2 right-2 flex items-center justify-between gap-1">
+                              <span className="text-[10px] font-bold text-white truncate">
+                                {idx + 1}. {cam.label}
+                              </span>
+                              <span className="text-[9px] font-mono text-cyan-300 shrink-0">
+                                Abrir →
+                              </span>
+                            </div>
+
+                            {cam.kind !== 'builtin' && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleRemoveCamera(cam.id);
+                                }}
+                                className="absolute top-1.5 right-1.5 w-6 h-6 rounded-md bg-black/75 hover:bg-red-600 text-slate-200 hover:text-white text-[10px] font-bold flex items-center justify-center"
+                                title="Quitar cámara"
+                              >
+                                ✕
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              );
+            })}
           </div>
         </div>
-      </div>
+      )}
 
-      {/* Configuración del Desafío y Emisión al En Vivo (TV) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 bg-slate-900/60 p-4 rounded-2xl border border-white/10">
-        
-        {/* Columna Izquierda: Datos del Desafío */}
-        <div className="lg:col-span-7 flex flex-col gap-3">
-          <span className="text-xs font-black uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
-            <span>⚖️</span> Detalles del Desafío (Challenger)
-          </span>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {/* Equipo que pide el desafío */}
-            <div className="flex flex-col gap-1">
-              <label className="text-[10px] font-bold text-slate-400 uppercase">Equipo Solicitante:</label>
-              <div className="grid grid-cols-2 gap-1.5">
+      {/* ETAPA 2: PANTALLA GENERAL (Ver desafío, detectar error, seleccionar parte y enviar al EN VIVO) */}
+      {viewStage === 'general' && (
+        <div className="flex flex-col gap-4">
+          {/* Selector rápido de cámaras dentro de la sección actual + botón agregar cámara a esta sección */}
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-900/70 border border-white/10 rounded-xl p-2.5">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-[11px] font-bold text-slate-400 mr-1">
+                {activeSectionDef.icon} {activeSectionDef.label}:
+              </span>
+              {activeSectionCameras.map((cam, idx) => (
                 <button
-                  onClick={() => setRequestingTeamId(teamA.id)}
-                  className={`p-2 rounded-xl text-xs font-black uppercase truncate border transition ${
-                    requestingTeamId === teamA.id 
-                      ? 'bg-cyan-600 text-white border-cyan-300 shadow' 
-                      : 'bg-slate-800 text-slate-400 border-white/5'
+                  key={cam.id}
+                  type="button"
+                  onClick={() => handleSelectCameraToGeneral(cam.id, activeSectionId, cam.label)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition whitespace-nowrap shrink-0 ${
+                    selectedCamId === cam.id
+                      ? 'bg-cyan-500 text-slate-950'
+                      : 'bg-slate-800 text-slate-300 hover:text-white hover:bg-slate-700'
                   }`}
                 >
-                  🔵 {teamA.name.split(' ')[0]}
-                </button>
-                <button
-                  onClick={() => setRequestingTeamId(teamB.id)}
-                  className={`p-2 rounded-xl text-xs font-black uppercase truncate border transition ${
-                    requestingTeamId === teamB.id 
-                      ? 'bg-rose-600 text-white border-rose-300 shadow' 
-                      : 'bg-slate-800 text-slate-400 border-white/5'
-                  }`}
-                >
-                  🔴 {teamB.name.split(' ')[0]}
-                </button>
-              </div>
-            </div>
-
-            {/* Motivo del desafío */}
-            <div className="flex flex-col gap-1">
-              <label className="text-[10px] font-bold text-slate-400 uppercase">Motivo del Desafío:</label>
-              <select
-                value={challengeType}
-                onChange={(e) => {
-                  const val = e.target.value as VarChallengeState['challengeType'];
-                  setChallengeType(val);
-                  if (val === 'net_touch') setChallengeLabel('TOQUE DE RED');
-                  else if (val === 'attack_touch') setChallengeLabel('TOQUE DE BLOQUEO');
-                  else if (val === 'in_out') setChallengeLabel('BALÓN DENTRO / FUERA');
-                  else if (val === 'serve_foot') setChallengeLabel('FALTA DE PIE EN SAQUE');
-                  else setChallengeLabel('REVISIÓN GENERAL');
-                }}
-                className="bg-black/60 border border-white/15 rounded-xl p-2 text-xs text-white outline-none focus:border-cyan-400"
-              >
-                <option value="net_touch">🏐 Toque de Red (Net Touch)</option>
-                <option value="attack_touch">✋ Toque de Bloqueo / Manos</option>
-                <option value="in_out">🦅 Balón Dentro / Fuera (In & Out)</option>
-                <option value="serve_foot">🦶 Falta de Pie en Saque</option>
-                <option value="general">🔍 Revisión General de Jugada</option>
-              </select>
-            </div>
-          </div>
-
-          {/* Veredicto Oficial */}
-          <div className="flex flex-col gap-1.5 mt-1">
-            <label className="text-[10px] font-bold text-slate-400 uppercase">Veredicto Oficial del Árbitro:</label>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-              {[
-                { id: 'IN_PROGRESS', label: '⏳ En Revisión', color: 'bg-yellow-500/20 text-yellow-300 border-yellow-500/40' },
-                { id: 'CONFIRMED', label: '✅ Decisión Confirmada', color: 'bg-blue-500/20 text-blue-300 border-blue-500/40' },
-                { id: 'BALL_IN', label: '🟢 Balón Dentro (In)', color: 'bg-green-500/20 text-green-300 border-green-500/40' },
-                { id: 'BALL_OUT', label: '🔴 Balón Fuera (Out)', color: 'bg-red-500/20 text-red-300 border-red-500/40' },
-                { id: 'TOUCH_NET', label: '🏐 Toque de Red', color: 'bg-purple-500/20 text-purple-300 border-purple-500/40' },
-                { id: 'OVERTURNED', label: '❌ Decisión Revocada', color: 'bg-rose-500/20 text-rose-300 border-rose-500/40' }
-              ].map(ver => (
-                <button
-                  key={ver.id}
-                  onClick={() => handleSetVerdict(ver.id as VarChallengeState['verdict'])}
-                  className={`p-2 rounded-xl text-xs font-black uppercase border transition ${
-                    verdict === ver.id ? `${ver.color} shadow-lg scale-[1.02]` : 'bg-slate-800 text-slate-400 border-white/5 hover:text-white'
-                  }`}
-                >
-                  {ver.label}
+                  {idx + 1}. {cam.label}
                 </button>
               ))}
             </div>
-          </div>
-        </div>
-
-        {/* Columna Derecha: Botón de Transmisión al En Vivo (TV) */}
-        <div className="lg:col-span-5 flex flex-col justify-between gap-3 bg-black/40 p-4 rounded-2xl border border-white/10">
-          <div>
-            <span className="text-xs font-black uppercase tracking-wider text-cyan-300 flex items-center gap-1.5">
-              <span>📡</span> Control de Emisión al En Vivo (TV)
-            </span>
-            <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
-              Al enviar al en vivo, la pantalla de televisión mostrará el rótulo del torneo, el equipo desafiante, el motivo del desafío y la repetición en cámara lenta seleccionada.
-            </p>
-          </div>
-
-          <div className="flex flex-col gap-2 mt-2">
-            {!isLiveBroadcast ? (
-              <button
-                onClick={() => handleBroadcastChallenge(true)}
-                className="w-full bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 active:scale-95 text-white font-black text-xs py-3.5 rounded-xl uppercase tracking-wider shadow-lg shadow-red-600/30 flex items-center justify-center gap-2 transition"
-              >
-                <span>📡</span> ENVIAR DESAFÍO AL EN VIVO (TV)
-              </button>
-            ) : (
-              <button
-                onClick={() => handleBroadcastChallenge(false)}
-                className="w-full bg-gradient-to-r from-slate-700 to-slate-800 hover:bg-slate-600 active:scale-95 text-white font-black text-xs py-3.5 rounded-xl uppercase tracking-wider shadow border border-white/20 flex items-center justify-center gap-2 transition"
-              >
-                <span>⏹️</span> FINALIZAR DESAFÍO Y VOLVER AL PARTIDO
-              </button>
-            )}
-
             <button
-              onClick={() => {
-                const list = buffersRef.current[selectedAngle];
-                if (list.length > 0) {
-                  const clip = list[Math.min(playheadIndex, list.length - 1)];
-                  const a = document.createElement('a');
-                  a.href = clip.dataUrl;
-                  a.download = `var_clip_${challengeType}_${Date.now()}.jpg`;
-                  a.click();
-                }
-              }}
-              className="w-full bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold py-2 rounded-xl uppercase transition flex items-center justify-center gap-1.5 border border-white/10"
+              type="button"
+              onClick={() => openAddCameraForSection(activeSectionId)}
+              className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-cyan-300 text-xs font-bold whitespace-nowrap shrink-0"
             >
-              <span>💾</span> Descargar Fotograma Clave del Desafío
+              ➕ Agregar en {activeSectionDef.label}
             </button>
           </div>
-        </div>
 
-      </div>
-
-      {/* Modal para conectar Celular VAR por Sección */}
-      {showQRModal && (() => {
-        const targetSection = modalSection || selectedAngle;
-        const sectionLabels: Record<CameraAngleType, { name: string; icon: string; desc: string }> = {
-          attack: { name: 'Ataque / Bloqueo (Red)', icon: '🏐', desc: 'Ubica este celular apuntando a la red central para revisar toques de malla o dedos en bloqueo.' },
-          serve: { name: 'Línea de Saque (Fondo)', icon: '🚀', desc: 'Ubica este celular apuntando a la línea de fondo para verificar faltas de pie en el saque.' },
-          halcon: { name: 'Ojo de Halcón (Línea In/Out)', icon: '🦅', desc: 'Ubica este celular paralelo a la línea lateral o de fondo para repeticiones milimétricas in/out.' },
-          crowd: { name: 'Vista General (Cancha)', icon: '👥', desc: 'Ubica este celular con plano amplio de la cancha y bancos para seguimiento táctico general.' },
-          wireless: { name: 'Cámara Móvil Auxiliar', icon: '📱', desc: 'Cámara celular libre para operadores en cancha o repeticiones dinámicas.' },
-          timeout: { name: 'Tiempo Técnico (Banca y Estrategia)', icon: '⏱️', desc: 'Ubica este celular apuntando al banco del equipo para transmitir el tiempo técnico en vivo.' }
-        };
-        const currentSecInfo = sectionLabels[targetSection] || sectionLabels.attack;
-        const directUrl = getVarDirectUrl(match.matchId, targetSection, currentSecInfo.name);
-
-        return (
-          <div className="fixed inset-0 z-[200] flex items-center justify-center p-3 bg-black/85 backdrop-blur-md animate-in fade-in duration-200">
-            <div className="bg-[#0f172a] border border-cyan-500/40 rounded-3xl max-w-lg w-full p-5 text-white flex flex-col gap-4 shadow-2xl relative">
-              <button 
-                onClick={() => setShowQRModal(false)}
-                className="absolute top-4 right-4 text-slate-400 hover:text-white text-base w-8 h-8 rounded-full bg-white/5 flex items-center justify-center transition"
+          {/* Barra de Herramientas: Mover/Zoom, Seleccionar Parte del Error, Marcar Círculo */}
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-[#080d19] border border-white/10 rounded-2xl p-2.5">
+            <div className="flex flex-wrap items-center gap-1.5 bg-black/60 p-1 rounded-xl border border-white/10">
+              <button
+                type="button"
+                onClick={() => setInteractionMode('pan')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition whitespace-nowrap shrink-0 ${
+                  interactionMode === 'pan'
+                    ? 'bg-cyan-500 text-slate-950'
+                    : 'text-slate-400 hover:text-white'
+                }`}
               >
-                ✕
+                <span>✋</span> Mover / Zoom
               </button>
+              <button
+                type="button"
+                onClick={() => setInteractionMode('select')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition whitespace-nowrap shrink-0 ${
+                  interactionMode === 'select'
+                    ? 'bg-emerald-400 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <span>✂️</span> Seleccionar Parte del Error
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setInteractionMode('circle');
+                  setShowInspectionCircle(true);
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition whitespace-nowrap shrink-0 ${
+                  interactionMode === 'circle' && showInspectionCircle
+                    ? 'bg-red-600 text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <span>🎯</span> Marcar Error
+              </button>
+            </div>
 
-              <div className="text-center flex flex-col items-center gap-1.5">
-                <span className="text-3xl">{currentSecInfo.icon}</span>
-                <div className="flex items-center gap-2">
-                  <span className="bg-cyan-500 text-slate-950 font-black text-[9px] px-2 py-0.5 rounded uppercase tracking-wider">
-                    SECCIÓN ASIGNADA
-                  </span>
-                  <span className="text-xs font-mono text-cyan-300 font-bold uppercase">
-                    {targetSection.toUpperCase()}
-                  </span>
-                </div>
-                <h3 className="text-base md:text-lg font-black uppercase text-white">
-                  Conectar Celular a: {currentSecInfo.name}
-                </h3>
-                <p className="text-xs text-slate-400 max-w-md">
-                  {currentSecInfo.desc}
-                </p>
-              </div>
-
-              {/* Selector de Sección dentro del modal para cambiar rápido */}
-              <div className="flex flex-wrap gap-1 justify-center bg-black/40 p-1.5 rounded-xl border border-white/5">
-                {(['attack', 'serve', 'halcon', 'crowd', 'wireless'] as CameraAngleType[]).map(sKey => (
+            {showInspectionCircle && (
+              <div className="flex items-center gap-2 bg-red-950/40 border border-red-500/40 px-3 py-1 rounded-xl">
+                <span className="text-[10px] font-bold text-red-300 uppercase">Tamaño:</span>
+                {[30, 45, 65].map((rad) => (
                   <button
-                    key={sKey}
-                    onClick={() => setModalSection(sKey)}
-                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase transition flex items-center gap-1 ${
-                      targetSection === sKey ? 'bg-cyan-500 text-slate-950 shadow' : 'text-slate-400 hover:text-white'
+                    key={rad}
+                    type="button"
+                    onClick={() => setCircleRadius(rad)}
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                      circleRadius === rad ? 'bg-red-500 text-white font-black' : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    <span>{sectionLabels[sKey].icon}</span>
-                    <span>{sectionLabels[sKey].name.split(' ')[0]}</span>
+                    {rad === 30 ? 'P' : rad === 45 ? 'M' : 'G'}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setShowInspectionCircle(false)}
+                  className="text-slate-400 hover:text-red-400 text-xs ml-1 font-bold"
+                  title="Quitar círculo"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+
+            <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1 bg-black/60 p-1 rounded-xl border border-white/10">
+                {[1, 1.5, 2, 3, 4].map((z) => (
+                  <button
+                    key={z}
+                    type="button"
+                    onClick={() => setZoomLevel(z)}
+                    className={`px-2 py-1 rounded text-[10px] font-black transition ${
+                      zoomLevel === z ? 'bg-cyan-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {z}x
                   </button>
                 ))}
               </div>
 
-              {/* Código QR con Enlace Directo Configurado */}
+              <button
+                type="button"
+                onClick={() => {
+                  setZoomLevel(1);
+                  setPanOffset({ x: 0, y: 0 });
+                  setShowInspectionCircle(false);
+                  setSelectedRegion(null);
+                  setSelectionConfirmed(false);
+                  setSelectedPreviewUrl(null);
+                }}
+                className="bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[10px] font-bold px-2.5 py-1.5 rounded-xl border border-white/10 uppercase transition"
+              >
+                🔄 Reset
+              </button>
+            </div>
+          </div>
+
+          {/* Visor de la Pantalla General */}
+          <div
+            className={`relative rounded-2xl overflow-hidden border-2 border-white/15 bg-black aspect-video max-h-[420px] shadow-2xl flex items-center justify-center select-none ${
+              interactionMode === 'circle' || interactionMode === 'select'
+                ? 'cursor-crosshair'
+                : isDragging
+                  ? 'cursor-grabbing'
+                  : 'cursor-grab'
+            }`}
+            onMouseDown={(e) => handleCanvasPointerDown(e.clientX, e.clientY)}
+            onMouseMove={(e) => handleCanvasPointerMove(e.clientX, e.clientY)}
+            onMouseUp={handleCanvasPointerUp}
+            onMouseLeave={handleCanvasPointerUp}
+            onTouchStart={(e) => {
+              const t = e.touches[0];
+              if (t) handleCanvasPointerDown(t.clientX, t.clientY);
+            }}
+            onTouchMove={(e) => {
+              const t = e.touches[0];
+              if (t) handleCanvasPointerMove(t.clientX, t.clientY);
+            }}
+            onTouchEnd={handleCanvasPointerUp}
+          >
+            <canvas
+              ref={previewCanvasRef}
+              width={640}
+              height={360}
+              className="w-full h-full object-contain pointer-events-none"
+            />
+
+            {isLiveBroadcast && (
+              <div className="absolute top-3 left-3 bg-red-600 text-white font-black text-[10px] px-3 py-1 rounded-lg uppercase tracking-widest border border-red-400 flex items-center gap-1.5 z-20 pointer-events-none">
+                TRANSMITIENDO PARTE SELECCIONADA EN VIVO
+              </div>
+            )}
+
+            {tournament?.logoUrl && (
+              <div className="absolute top-3 right-3 z-20 pointer-events-none">
+                <img src={tournament.logoUrl} alt="Torneo" className="h-10 md:h-12 object-contain" />
+              </div>
+            )}
+
+            {activeSectionId === 'halcon' && (
+              <div className="absolute bottom-3 left-3 z-20 flex items-center gap-2 bg-black/80 backdrop-blur p-1.5 rounded-xl border border-white/20">
+                <span className="text-[10px] font-bold text-slate-300 uppercase">Simulación:</span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setHawkEyeIn(true);
+                  }}
+                  className={`px-2.5 py-1 rounded text-xs font-black uppercase ${
+                    hawkEyeIn ? 'bg-green-500 text-slate-950' : 'bg-slate-800 text-slate-400'
+                  }`}
+                >
+                  🟢 Dentro (IN)
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setHawkEyeIn(false);
+                  }}
+                  className={`px-2.5 py-1 rounded text-xs font-black uppercase ${
+                    !hawkEyeIn ? 'bg-red-500 text-white' : 'bg-slate-800 text-slate-400'
+                  }`}
+                >
+                  🔴 Fuera (OUT)
+                </button>
+              </div>
+            )}
+
+            <div className="absolute bottom-2.5 right-2.5 z-20 pointer-events-none bg-black/75 px-2.5 py-1 rounded-lg border border-white/10 text-[10px] font-mono text-slate-200">
+              {interactionMode === 'select'
+                ? 'Arrastra sobre la pantalla para seleccionar la parte del error'
+                : interactionMode === 'circle'
+                  ? 'Haz clic donde ocurrió el error'
+                  : `Zoom ${zoomLevel}x · Arrastra para mover`}
+            </div>
+          </div>
+
+          {/* Barra de Tiempo del Búfer de 5 Minutos */}
+          <div className="bg-slate-950/80 p-3.5 rounded-2xl border border-white/10 flex flex-col gap-2">
+            <div className="flex items-center justify-between text-xs">
+              <div className="flex items-center gap-2 font-mono">
+                <span className="text-slate-400">Posición:</span>
+                <span className="font-bold text-cyan-300">
+                  {currentSecondsFromLive === 0 ? 'EN VIVO (0s)' : `-${currentSecondsFromLive}s antes`}
+                </span>
+              </div>
+              <span className="text-[10px] text-slate-400 font-mono">Búfer 5 Minutos</span>
+            </div>
+
+            <input
+              type="range"
+              min={0}
+              max={Math.max(1, totalFrames - 1)}
+              value={playheadIndex}
+              onChange={(e) => {
+                setIsPlaying(false);
+                setPlayheadIndex(parseInt(e.target.value));
+              }}
+              className="w-full accent-cyan-400 cursor-pointer h-2 bg-slate-800 rounded-lg"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setIsPlaying(!isPlaying)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-black uppercase tracking-wider ${
+                    isPlaying ? 'bg-amber-500 text-slate-950' : 'bg-green-500 text-slate-950'
+                  }`}
+                >
+                  {isPlaying ? '⏸️ Pausar' : '▶️ Reproducir'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsPlaying(false);
+                    setPlayheadIndex((prev) => Math.max(0, prev - 1));
+                  }}
+                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-2.5 py-1.5 rounded-xl text-xs font-mono font-bold"
+                >
+                  ◀ 1 Frame
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsPlaying(false);
+                    setPlayheadIndex((prev) => Math.min(totalFrames - 1, prev + 1));
+                  }}
+                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-2.5 py-1.5 rounded-xl text-xs font-mono font-bold"
+                >
+                  ▶ 1 Frame
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPlayheadIndex(Math.max(0, totalFrames - 1));
+                    setIsPlaying(true);
+                  }}
+                  className="bg-slate-800 hover:bg-slate-700 text-cyan-300 px-2.5 py-1.5 rounded-xl text-xs font-bold"
+                >
+                  ⏱️ Ir al En Vivo
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1">
+                <span className="text-[10px] font-bold text-slate-400 uppercase mr-1">Velocidad:</span>
+                {[
+                  { val: 0.1, label: '0.1x' },
+                  { val: 0.25, label: '0.25x' },
+                  { val: 0.5, label: '0.5x' },
+                  { val: 0.75, label: '0.75x' },
+                  { val: 1.0, label: '1.0x' },
+                ].map((spd) => (
+                  <button
+                    key={spd.val}
+                    type="button"
+                    onClick={() => setPlaybackSpeed(spd.val)}
+                    className={`px-2 py-1 rounded-lg text-[10px] font-mono font-black ${
+                      playbackSpeed === spd.val
+                        ? 'bg-cyan-500 text-slate-950'
+                        : 'bg-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {spd.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Detalles del Desafío + Parte Seleccionada y Envío al En Vivo */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 bg-slate-900/60 p-4 rounded-2xl border border-white/10">
+            <div className="lg:col-span-7 flex flex-col gap-3">
+              <span className="text-xs font-black uppercase tracking-wider text-slate-300">
+                ⚖️ Detalles y Veredicto del Desafío
+              </span>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="flex flex-col gap-1">
+                  <label className="text-[10px] font-bold text-slate-400 uppercase">Equipo Solicitante:</label>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setRequestingTeamId(teamA.id)}
+                      className={`p-2 rounded-xl text-xs font-black uppercase truncate border transition ${
+                        requestingTeamId === teamA.id
+                          ? 'bg-cyan-600 text-white border-cyan-300'
+                          : 'bg-slate-800 text-slate-400 border-white/5'
+                      }`}
+                    >
+                      🔵 {teamA.name.split(' ')[0]}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRequestingTeamId(teamB.id)}
+                      className={`p-2 rounded-xl text-xs font-black uppercase truncate border transition ${
+                        requestingTeamId === teamB.id
+                          ? 'bg-rose-600 text-white border-rose-300'
+                          : 'bg-slate-800 text-slate-400 border-white/5'
+                      }`}
+                    >
+                      🔴 {teamB.name.split(' ')[0]}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-1">
+                  <label className="text-[10px] font-bold text-slate-400 uppercase">Motivo del Desafío:</label>
+                  <select
+                    value={challengeType}
+                    onChange={(e) => {
+                      const val = e.target.value as VarChallengeState['challengeType'];
+                      setChallengeType(val);
+                      if (val === 'net_touch') setChallengeLabel('TOQUE DE RED');
+                      else if (val === 'attack_touch') setChallengeLabel('TOQUE DE BLOQUEO');
+                      else if (val === 'in_out') setChallengeLabel('BALÓN DENTRO / FUERA');
+                      else if (val === 'serve_foot') setChallengeLabel('FALTA DE PIE EN SAQUE');
+                      else setChallengeLabel('REVISIÓN GENERAL');
+                    }}
+                    className="bg-black/60 border border-white/15 rounded-xl p-2 text-xs text-white outline-none focus:border-cyan-400"
+                  >
+                    <option value="net_touch">🏐 Toque de Red</option>
+                    <option value="attack_touch">✋ Toque de Bloqueo / Manos</option>
+                    <option value="in_out">🦅 Balón Dentro / Fuera</option>
+                    <option value="serve_foot">🦶 Falta de Pie en Saque</option>
+                    <option value="general">🔍 Revisión General de Jugada</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1.5 mt-1">
+                <label className="text-[10px] font-bold text-slate-400 uppercase">Veredicto del Árbitro:</label>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                  {[
+                    { id: 'IN_PROGRESS', label: '⏳ En Revisión', color: 'bg-yellow-500/20 text-yellow-300 border-yellow-500/40' },
+                    { id: 'CONFIRMED', label: '✅ Confirmada', color: 'bg-blue-500/20 text-blue-300 border-blue-500/40' },
+                    { id: 'BALL_IN', label: '🟢 Balón Dentro', color: 'bg-green-500/20 text-green-300 border-green-500/40' },
+                    { id: 'BALL_OUT', label: '🔴 Balón Fuera', color: 'bg-red-500/20 text-red-300 border-red-500/40' },
+                    { id: 'TOUCH_NET', label: '🏐 Toque de Red', color: 'bg-purple-500/20 text-purple-300 border-purple-500/40' },
+                    { id: 'OVERTURNED', label: '❌ Revocada', color: 'bg-rose-500/20 text-rose-300 border-rose-500/40' },
+                  ].map((ver) => (
+                    <button
+                      key={ver.id}
+                      type="button"
+                      onClick={() => handleSetVerdict(ver.id as VarChallengeState['verdict'])}
+                      className={`p-2 rounded-xl text-xs font-black uppercase border transition ${
+                        verdict === ver.id ? ver.color : 'bg-slate-800 text-slate-400 border-white/5 hover:text-white'
+                      }`}
+                    >
+                      {ver.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Panel derecho: Selección de parte del error + Envío al En Vivo */}
+            <div className="lg:col-span-5 flex flex-col justify-between gap-3 bg-black/45 p-4 rounded-2xl border border-white/10">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-black uppercase tracking-wider text-cyan-300">
+                    📡 Parte Seleccionada para En Vivo
+                  </span>
+                  {hasSelectedErrorPart && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedRegion(null);
+                        setShowInspectionCircle(false);
+                        setSelectionConfirmed(false);
+                        setSelectedPreviewUrl(null);
+                      }}
+                      className="text-[10px] font-bold text-slate-400 hover:text-white underline"
+                    >
+                      Cambiar parte
+                    </button>
+                  )}
+                </div>
+
+                {hasSelectedErrorPart && selectedPreviewUrl ? (
+                  <div className="rounded-xl overflow-hidden border border-emerald-400/50 bg-black aspect-video relative">
+                    <img src={selectedPreviewUrl} alt="Parte seleccionada del error" className="w-full h-full object-contain" />
+                    <div className="absolute bottom-1.5 left-2 bg-emerald-500 text-slate-950 px-2 py-0.5 rounded text-[10px] font-black uppercase">
+                      ✓ Listo para enviar al En Vivo
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-dashed border-amber-400/40 bg-amber-950/20 p-3 text-xs text-amber-200 space-y-2">
+                    <p className="leading-relaxed">
+                      Primero selecciona dónde ocurrió el error en la pantalla general (usando <strong>✂️ Seleccionar Parte</strong> o <strong>🎯 Marcar Error</strong>) antes de enviar al en vivo.
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setInteractionMode('select')}
+                        className="px-2.5 py-1.5 rounded-lg bg-emerald-500 text-slate-950 font-bold text-[11px]"
+                      >
+                        ✂️ Recortar Zona
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsPlaying(false);
+                          setSelectionConfirmed(true);
+                          const url = buildSelectedPartDataUrl();
+                          if (url) setSelectedPreviewUrl(url);
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold text-[11px]"
+                      >
+                        ✓ Usar Encuadre Actual
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-col gap-2">
+                {!isLiveBroadcast ? (
+                  <button
+                    type="button"
+                    disabled={!hasSelectedErrorPart}
+                    onClick={() => handleBroadcastChallenge(true)}
+                    className={`w-full font-black text-xs py-3 rounded-xl uppercase tracking-wider transition ${
+                      hasSelectedErrorPart
+                        ? 'bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white shadow-lg shadow-red-600/30'
+                        : 'bg-slate-800 text-slate-500 cursor-not-allowed border border-white/5'
+                    }`}
+                  >
+                    📡 Enviar Parte Seleccionada al En Vivo (TV)
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleBroadcastChallenge(false)}
+                    className="w-full bg-slate-700 hover:bg-slate-600 text-white font-black text-xs py-3 rounded-xl uppercase tracking-wider border border-white/20 transition"
+                  >
+                    ⏹️ Finalizar Desafío y Volver al Partido
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const url = selectedPreviewUrl || buildSelectedPartDataUrl();
+                    if (url) {
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `var_error_${challengeType}_${Date.now()}.jpg`;
+                      a.click();
+                    }
+                  }}
+                  className="w-full bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold py-2 rounded-xl uppercase transition border border-white/10"
+                >
+                  💾 Descargar Captura del Error
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal para agregar cámara DENTRO de la sección elegida */}
+      {modalSectionId && (() => {
+        const secDef = CHALLENGE_SECTIONS.find((s) => s.id === modalSectionId)!;
+        const secCameras = getCamerasForSection(modalSectionId);
+        const directUrl = getVarDirectUrl(
+          match.matchId,
+          modalSectionId,
+          newCameraName.trim() || `${secDef.label} - Cám ${secCameras.length + 1}`
+        );
+
+        return (
+          <div className="fixed inset-0 z-[200] flex items-center justify-center p-3 bg-black/85 backdrop-blur-md overflow-y-auto">
+            <div className="bg-[#0f172a] border border-cyan-500/40 rounded-3xl max-w-lg w-full p-5 text-white flex flex-col gap-4 shadow-2xl relative max-h-[92vh] overflow-y-auto">
+              <button
+                type="button"
+                onClick={() => setModalSectionId(null)}
+                className="absolute top-4 right-4 text-slate-400 hover:text-white text-base w-8 h-8 rounded-full bg-white/5 flex items-center justify-center"
+              >
+                ✕
+              </button>
+
+              <div className="text-center space-y-1">
+                <div className="text-2xl">{secDef.icon}</div>
+                <h3 className="text-lg font-black uppercase text-white">
+                  Agregar Cámara en {secDef.label}
+                </h3>
+                <p className="text-xs text-slate-400">
+                  {secDef.shortDesc} · Cámaras actuales en esta sección: {secCameras.length}
+                </p>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                  Nombre de esta cámara
+                </label>
+                <input
+                  type="text"
+                  value={newCameraName}
+                  onChange={(e) => setNewCameraName(e.target.value)}
+                  className="w-full px-3 py-2 bg-black/60 border border-white/15 rounded-xl text-white text-xs font-bold outline-none focus:border-cyan-400"
+                />
+              </div>
+
+              {/* Celular inalámbrico por QR */}
               <div className="bg-black/60 p-4 rounded-2xl flex flex-col items-center gap-3 border border-white/10">
                 <div className="bg-white p-3 rounded-2xl shadow-xl">
-                  <QRCodeSVG value={directUrl} size={160} />
+                  <QRCodeSVG value={directUrl} size={140} />
                 </div>
-                <div className="text-center">
-                  <div className="font-mono font-bold text-cyan-300 text-xs">
-                    PARTIDO: <span className="text-white">{match.matchId}</span>
-                  </div>
-                  <div className="text-[10px] text-slate-400 font-mono mt-0.5">
-                    Canal: <span className="text-amber-300 uppercase">{targetSection}</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Guía Paso a Paso */}
-              <div className="bg-white/5 p-3 rounded-xl border border-white/10 flex flex-col gap-1 text-[11px] text-slate-300">
-                <div className="font-bold text-white text-xs mb-1 flex items-center gap-1.5">
-                  <span>📖</span> Instrucciones de Conexión:
-                </div>
-                <div>1. Abre la app de Cámara en tu teléfono móvil y enfoca el código QR.</div>
-                <div>2. Toca el enlace amarillo en tu teléfono y autoriza el uso de la cámara.</div>
-                <div>3. Presiona el botón verde <strong className="text-white">"COMENZAR TRANSMISIÓN"</strong> en el celular.</div>
-                <div>4. ¡Listo! Esta sección grabará de inmediato los últimos 5 minutos de video para repeticiones lentas.</div>
-              </div>
-
-              <div className="flex gap-2">
-                <button 
+                <p className="text-[11px] text-slate-400 text-center">
+                  Escanea este QR desde otro celular para conectarlo directo a <strong>{secDef.label}</strong>.
+                </p>
+                <button
+                  type="button"
                   onClick={() => {
                     if (navigator.clipboard) {
                       navigator.clipboard.writeText(directUrl);
@@ -1384,23 +1803,65 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                       setTimeout(() => setCopiedLink(false), 2000);
                     }
                   }}
-                  className="flex-1 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold py-2.5 rounded-xl uppercase transition border border-white/10 flex items-center justify-center gap-1.5"
+                  className="w-full bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold py-2.5 rounded-xl uppercase transition border border-white/10"
                 >
-                  <span>📋</span> {copiedLink ? '✅ ¡Enlace Copiado!' : 'Copiar Enlace'}
-                </button>
-
-                <button 
-                  onClick={() => setShowQRModal(false)}
-                  className="flex-1 bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-black py-2.5 rounded-xl uppercase transition shadow-lg shadow-cyan-500/20"
-                >
-                  Listo
+                  {copiedLink ? '✅ Enlace Copiado' : '📋 Copiar Enlace de Cámara'}
                 </button>
               </div>
+
+              {/* Cámara USB / Captura / Ángulo adicional */}
+              <div className="bg-black/40 p-3.5 rounded-2xl border border-white/10 space-y-2.5">
+                {usbDevices.length > 0 && (
+                  <select
+                    value={selectedUsbDeviceId}
+                    onChange={(e) => setSelectedUsbDeviceId(e.target.value)}
+                    className="w-full bg-slate-900 border border-white/15 rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-cyan-400"
+                  >
+                    {usbDevices.map((dev, i) => (
+                      <option key={dev.deviceId || i} value={dev.deviceId}>
+                        {dev.label || `Cámara USB #${i + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {cameraModalError && <p className="text-[11px] text-rose-400 font-bold">{cameraModalError}</p>}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={handleAddUsbCamera}
+                    className="bg-white/10 hover:bg-white/20 text-white text-xs font-bold py-2.5 px-2 rounded-xl uppercase transition"
+                  >
+                    📷 Cámara USB
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleAddScreenCamera}
+                    className="bg-white/10 hover:bg-white/20 text-white text-xs font-bold py-2.5 px-2 rounded-xl uppercase transition"
+                  >
+                    🖥️ Captura Ventana
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleAddVirtualCamera}
+                    className="bg-white/10 hover:bg-white/20 text-cyan-300 text-xs font-bold py-2.5 px-2 rounded-xl uppercase transition"
+                  >
+                    🎥 Ángulo Extra
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setModalSectionId(null)}
+                className="w-full bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-black py-2.5 rounded-xl uppercase transition"
+              >
+                Listo
+              </button>
             </div>
           </div>
         );
       })()}
-
     </div>
   );
 };

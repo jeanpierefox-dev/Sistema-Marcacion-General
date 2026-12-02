@@ -79,8 +79,10 @@ async function readFirestoreAppState(docId: string): Promise<any | null> {
   }
 }
 
+let serverWritePausedUntil = 0;
+
 async function writeFirestoreAppState(docId: string, data: any): Promise<boolean> {
-  if (!FB_BASE_URL || !docId) return false;
+  if (!FB_BASE_URL || !docId || Date.now() < serverWritePausedUntil) return false;
   try {
     const cleanData = JSON.parse(JSON.stringify(data === undefined ? null : data));
     const body = {
@@ -95,6 +97,10 @@ async function writeFirestoreAppState(docId: string, data: any): Promise<boolean
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
+    if (resp.status === 429) {
+      serverWritePausedUntil = Date.now() + 30 * 60 * 1000;
+      return false;
+    }
     return resp.ok;
   } catch {
     return false;
@@ -150,13 +156,13 @@ async function startServer() {
   });
 
   // API routes FIRST
-  app.use(express.json({ limit: "1mb" }));
+  app.use(express.json({ limit: "10mb" }));
 
   // CORS for cross-page / external sync consumers
   app.use("/api/sync", (_req, res, next) => {
     res.header("Access-Control-Allow-Origin", "*");
     res.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.header("Access-Control-Allow-Headers", "Content-Type");
+    res.header("Access-Control-Allow-Headers", "Content-Type, X-Skip-Firestore");
     res.header("Cache-Control", "no-store, no-cache, must-revalidate");
     if (_req.method === "OPTIONS") {
       return res.sendStatus(204);
@@ -188,8 +194,16 @@ async function startServer() {
     return Number.isNaN(parsed) ? 0 : parsed;
   };
 
+  const lastRemoteCheck: Record<string, number> = {};
+
   const resolveScoreRoom = async (code: string) => {
     const local = syncRooms.score[code];
+    const now = Date.now();
+    const cacheKey = `score_${code}`;
+    if (local && lastRemoteCheck[cacheKey] && now - lastRemoteCheck[cacheKey] < 5000) {
+      return local;
+    }
+    lastRemoteCheck[cacheKey] = now;
     const remote = await readFirestoreAppState(`score_sync_${code}`);
     if (remote && (!local || getTimestampMs(remote) >= getTimestampMs(local))) {
       syncRooms.score[code] = remote;
@@ -237,6 +251,12 @@ async function startServer() {
 
   const resolveRouletteRoom = async (code: string) => {
     const local = syncRooms.roulette[code];
+    const now = Date.now();
+    const cacheKey = `roulette_${code}`;
+    if (local && lastRemoteCheck[cacheKey] && now - lastRemoteCheck[cacheKey] < 5000) {
+      return local;
+    }
+    lastRemoteCheck[cacheKey] = now;
     const remote = await readFirestoreAppState(`roulette_sync_${code}`);
     if (remote && (!local || getTimestampMs(remote) >= getTimestampMs(local))) {
       syncRooms.roulette[code] = remote;
@@ -257,6 +277,65 @@ async function startServer() {
       }
     });
   };
+
+  // General app_state relay for resilient sync even when Firestore daily write quota is exhausted
+  const appStateRooms: Record<string, { data: any; updatedAt: number }> = {};
+  const appStateSse: Record<string, Set<express.Response>> = {};
+
+  app.use("/api/state", (_req, res, next) => {
+    res.header("Access-Control-Allow-Origin", "*");
+    res.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.header("Access-Control-Allow-Headers", "Content-Type");
+    res.header("Cache-Control", "no-store, no-cache, must-revalidate");
+    if (_req.method === "OPTIONS") return res.sendStatus(204);
+    next();
+  });
+
+  app.get("/api/state/:path", (req, res) => {
+    const key = String(req.params.path || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+    if (!key) return res.status(400).json({ error: "Invalid path" });
+    const entry = appStateRooms[key];
+    if (!entry) return res.status(404).json({ error: "Not found" });
+    res.json(entry);
+  });
+
+  app.get("/api/state/:path/stream", (req, res) => {
+    const key = String(req.params.path || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+    if (!key) return res.status(400).end();
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
+    if (!appStateSse[key]) appStateSse[key] = new Set();
+    appStateSse[key].add(res);
+    if (appStateRooms[key]) {
+      res.write(`data: ${JSON.stringify(appStateRooms[key])}\n\n`);
+    }
+    const keepAlive = setInterval(() => {
+      try { res.write(": ping\n\n"); } catch {}
+    }, 20000);
+    req.on("close", () => {
+      clearInterval(keepAlive);
+      appStateSse[key]?.delete(res);
+    });
+  });
+
+  app.post("/api/state/:path", (req, res) => {
+    const key = String(req.params.path || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+    if (!key) return res.status(400).json({ error: "Invalid path" });
+    const updatedAt = Number(req.body?.updatedAt) || Date.now();
+    const entry = { data: req.body?.data ?? null, updatedAt };
+    appStateRooms[key] = entry;
+    state[key] = entry.data;
+    const clients = appStateSse[key];
+    if (clients) {
+      const msg = `data: ${JSON.stringify(entry)}\n\n`;
+      clients.forEach((clientRes) => {
+        try { clientRes.write(msg); } catch { clients.delete(clientRes); }
+      });
+    }
+    res.json({ ok: true, updatedAt });
+  });
 
   app.get("/api/sync/score", async (req, res) => {
     const code = normalizeRoomCode(String(req.query.code || req.query.syncScore || ""));
@@ -317,13 +396,16 @@ async function startServer() {
     if (!code) return res.status(400).json({ error: "Invalid code" });
     const payload = { ...req.body, code, updatedAt: req.body?.updatedAt || Date.now() };
     syncRooms.score[code] = payload;
+    lastRemoteCheck[`score_${code}`] = Date.now();
     broadcastSse('score', code, payload);
     wss.clients.forEach((client) => {
       if (client.readyState === WebSocket.OPEN) {
         client.send(JSON.stringify({ type: 'SYNC_SCORE', code, data: payload }));
       }
     });
-    writeFirestoreAppState(`score_sync_${code}`, payload).catch(() => {});
+    if (req.get("X-Skip-Firestore") !== "1") {
+      writeFirestoreAppState(`score_sync_${code}`, payload).catch(() => {});
+    }
     res.json({ ok: true, code });
   });
 
@@ -378,13 +460,16 @@ async function startServer() {
     if (!code) return res.status(400).json({ error: "Invalid code" });
     const payload = { ...req.body, syncCode: code, updatedAt: req.body?.updatedAt || Date.now() };
     syncRooms.roulette[code] = payload;
+    lastRemoteCheck[`roulette_${code}`] = Date.now();
     broadcastSse('roulette', code, payload);
     wss.clients.forEach((client) => {
       if (client.readyState === WebSocket.OPEN) {
         client.send(JSON.stringify({ type: 'SYNC_ROULETTE', code, data: payload }));
       }
     });
-    writeFirestoreAppState(`roulette_sync_${code}`, payload).catch(() => {});
+    if (req.get("X-Skip-Firestore") !== "1") {
+      writeFirestoreAppState(`roulette_sync_${code}`, payload).catch(() => {});
+    }
     res.json({ ok: true, code });
   });
 

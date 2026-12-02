@@ -9,7 +9,7 @@ interface VARTransmitterProps {
 export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
   const [matchId, setMatchId] = useState('');
   const [cameraLabel, setCameraLabel] = useState('Cámara Celular VAR');
-  const [assignedSection, setAssignedSection] = useState<'attack' | 'serve' | 'halcon' | 'crowd' | 'wireless'>('wireless');
+  const [assignedSection, setAssignedSection] = useState<string>('wireless');
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [status, setStatus] = useState<'idle' | 'connecting' | 'streaming' | 'error'>('idle');
   const [errorMessage, setErrorMessage] = useState('');
@@ -18,7 +18,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
   const streamRef = useRef<MediaStream | null>(null);
   const peerRef = useRef<Peer | null>(null);
 
-  // 1. Leer Match ID y Sección asignada de la URL
+  // 1. Leer Match ID y Cámara asignada de la URL
   useEffect(() => {
     try {
       if (typeof window !== 'undefined') {
@@ -33,11 +33,12 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         const sec = params.get('section') || params.get('sec');
         let secLabel = 'Cámara Celular VAR';
         if (sec) {
-          setAssignedSection(sec as any);
+          setAssignedSection(sec);
           if (sec === 'attack') secLabel = 'Cámara de Red / Ataque';
           else if (sec === 'serve') secLabel = 'Cámara de Saque / Fondo';
           else if (sec === 'halcon') secLabel = 'Cámara de Línea In/Out';
           else if (sec === 'crowd') secLabel = 'Cámara Vista General';
+          else if (sec === 'timeout') secLabel = 'Cámara de Tiempo Técnico';
         }
 
         const lbl = params.get('label');
@@ -48,7 +49,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
 
         // Auto-iniciar transmisión si se abre desde el código QR con el Match ID
         if (currentMatchId) {
-          initAndAutoConnect(currentMatchId, secLabel, (sec as any) || 'wireless');
+          initAndAutoConnect(currentMatchId, secLabel, sec || 'wireless');
         }
       }
     } catch (e) {
@@ -308,13 +309,22 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
             )}
 
             {!matchId && (
-              <input
-                type="text"
-                placeholder="CÓDIGO DEL PARTIDO"
-                value={matchId}
-                onChange={e => setMatchId(e.target.value)}
-                className="w-full bg-black/60 border border-white/20 rounded-xl px-4 py-2.5 text-center text-sm font-mono uppercase tracking-widest text-white outline-none focus:border-cyan-400"
-              />
+              <>
+                <input
+                  type="text"
+                  placeholder="CÓDIGO DEL PARTIDO"
+                  value={matchId}
+                  onChange={e => setMatchId(e.target.value)}
+                  className="w-full bg-black/60 border border-white/20 rounded-xl px-4 py-2.5 text-center text-sm font-mono uppercase tracking-widest text-white outline-none focus:border-cyan-400"
+                />
+                <input
+                  type="text"
+                  placeholder="Nombre de cámara (ej: Cámara 3 - Red)"
+                  value={cameraLabel}
+                  onChange={e => setCameraLabel(e.target.value)}
+                  className="w-full bg-black/60 border border-white/20 rounded-xl px-4 py-2 text-center text-xs font-bold text-white outline-none focus:border-cyan-400"
+                />
+              </>
             )}
 
             <button
