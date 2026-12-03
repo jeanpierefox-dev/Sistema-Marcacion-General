@@ -11,6 +11,7 @@ import {
   normalizeVarConnectCode,
   normalizeVarMatchKey,
   probeSharedOriginAvailable,
+  readVarCameraSlotsFromFirestore,
   writeVarCodeToFirestore,
 } from '../constants/peerConfig';
 import { QRCodeSVG } from 'qrcode.react';
@@ -153,6 +154,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   const [selectedCamId, setSelectedCamId] = useState<string>(match.varChallenge?.cameraAngle || 'attack');
   const [verdict, setVerdict] = useState<VarChallengeState['verdict']>(match.varChallenge?.verdict || 'IN_PROGRESS');
   const [isLiveBroadcast, setIsLiveBroadcast] = useState<boolean>(match.varChallenge?.isActive || false);
+  const [liveStreamMode, setLiveStreamMode] = useState<'replay' | 'live'>(match.varChallenge?.liveStreamMode || 'replay');
 
   // Controles de Reproducción y Búfer (Pantalla General)
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
@@ -204,8 +206,8 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   const wsSendRef = useRef<((msg: any) => void) | null>(null);
   const selectionStartRef = useRef<{ x: number; y: number } | null>(null);
 
-  // Búfer Continuo de 5 Minutos por cada cámara/ángulo (Máx 1200 frames a 4 fps = 5 min)
-  const MAX_BUFFER_FRAMES = 1200;
+  // Búfer Continuo de ~3.75-5 Minutos por cada cámara/ángulo (Máx 1500 frames a ~6.7 fps)
+  const MAX_BUFFER_FRAMES = 1500;
   const buffersRef = useRef<Record<string, RecordedFrame[]>>({
     attack: [],
     serve: [],
@@ -337,8 +339,11 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         hs: entry.hostPeerIds,
       });
       if (lastFsSyncSigRef.current[entry.code] === sig) return;
-      lastFsSyncSigRef.current[entry.code] = sig;
-      writeVarCodeToFirestore(entry).catch(() => {});
+      writeVarCodeToFirestore(entry)
+        .then((ok) => {
+          if (ok) lastFsSyncSigRef.current[entry.code] = sig;
+        })
+        .catch(() => {});
     };
 
     const registerHostPeerId = (hostId: string) => {
@@ -723,6 +728,36 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     pollRelay();
     const relayPollTimer = setInterval(pollRelay, 350);
 
+    // Canal 4: Lectura de respaldo en Firestore REST para celulares conectados desde redes externas sin P2P/HTTP local
+    let cloudPollInFlight = false;
+    const pollCloudSlots = async () => {
+      if (!mounted || cloudPollInFlight) return;
+      cloudPollInFlight = true;
+      try {
+        const cloudCams = await readVarCameraSlotsFromFirestore(matchKey);
+        if (!mounted || cloudCams.length === 0) return;
+        cloudCams.forEach((cam) => {
+          const existing = addedCamerasRef.current.find((c) => c.id === `cam_tx_${cam.camId}`);
+          const hasLiveWebRtc = Boolean(existing?.stream && existing.stream.active);
+          if (!hasLiveWebRtc) {
+            const normCode = cam.camCode ? normalizeVarConnectCode(cam.camCode) : '';
+            const isMasterCode = normCode.startsWith('VAR-');
+            const reg = normCode ? registeredCodesRef.current.get(normCode) : undefined;
+            const sec = cam.sectionId || (!isMasterCode ? reg?.sectionId : undefined);
+            const lbl =
+              cam.label && cam.label !== 'Cámara Celular VAR'
+                ? cam.label
+                : (!isMasterCode ? reg?.label : undefined) || cam.label;
+            upsertWirelessRelayCam(cam.camId, sec, lbl, cam.frameDataUrl);
+          }
+        });
+      } finally {
+        cloudPollInFlight = false;
+      }
+    };
+    pollCloudSlots();
+    const cloudPollTimer = setInterval(pollCloudSlots, 1500);
+
     const handleBeforeUnload = () => {
       if (peer) {
         try { peer.disconnect(); } catch {}
@@ -739,6 +774,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       mounted = false;
       window.removeEventListener('beforeunload', handleBeforeUnload);
       clearInterval(relayPollTimer);
+      clearInterval(cloudPollTimer);
       if (hostHeartbeatTimer) clearInterval(hostHeartbeatTimer);
       if (peerRetryTimer) clearTimeout(peerRetryTimer);
       if (consolePeerRetryTimer) clearTimeout(consolePeerRetryTimer);
@@ -845,8 +881,11 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         if (hostPeerIds.length > 0) {
           const sig = JSON.stringify({ m: matchKey, s: sectionId, h: body.hostPeerId, hs: hostPeerIds });
           if (lastFsSyncSigRef.current[cleanCode] !== sig) {
-            lastFsSyncSigRef.current[cleanCode] = sig;
-            writeVarCodeToFirestore(body).catch(() => {});
+            writeVarCodeToFirestore(body)
+              .then((ok) => {
+                if (ok) lastFsSyncSigRef.current[cleanCode] = sig;
+              })
+              .catch(() => {});
           }
         }
       };
@@ -1260,7 +1299,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       }
 
       setBufferLengths(nextLengths);
-    }, 250);
+    }, 150);
 
     return () => clearInterval(interval);
   }, [hawkEyeIn]);
@@ -1548,6 +1587,112 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     }
   }, [selectedCamId, playheadIndex, selectedRegion]);
 
+  // Genera una secuencia de frames de VIDEO (clip continuo alrededor del punto del desafío con zoom/recorte/círculo aplicados)
+  const buildChallengeClipFrames = useCallback(async (): Promise<string[]> => {
+    const list = buffersRef.current[selectedCamId] || [];
+    if (list.length === 0) {
+      const single = buildSelectedPartDataUrl();
+      return single ? [single] : [];
+    }
+
+    const total = list.length;
+    const clampedHead = Math.min(Math.max(0, playheadIndex), total - 1);
+    const nearLive = clampedHead >= total - 4;
+    const startIdx = nearLive ? Math.max(0, total - 20) : Math.max(0, clampedHead - 12);
+    const endIdx = nearLive ? total - 1 : Math.min(total - 1, clampedHead + 6);
+    const rawSlice = list.slice(startIdx, endIdx + 1);
+    if (rawSlice.length === 0) {
+      const single = buildSelectedPartDataUrl();
+      return single ? [single] : [];
+    }
+
+    const srcCanvas = previewCanvasRef.current;
+    const baseW = srcCanvas?.width || 960;
+    const baseH = srcCanvas?.height || 540;
+
+    const workCanvas = document.createElement('canvas');
+    const wCtx = workCanvas.getContext('2d');
+    if (!wCtx) return rawSlice.map((f) => f.dataUrl);
+
+    const outCanvas = document.createElement('canvas');
+    const oCtx = outCanvas.getContext('2d');
+    if (!oCtx) return rawSlice.map((f) => f.dataUrl);
+
+    const renderFrameUrl = (dataUrl: string, jpegQuality: number, maxOutEdge: number): Promise<string> =>
+      new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          const cw = baseW;
+          const ch = baseH;
+          if (workCanvas.width !== cw || workCanvas.height !== ch) {
+            workCanvas.width = cw;
+            workCanvas.height = ch;
+          }
+          wCtx.clearRect(0, 0, cw, ch);
+          wCtx.save();
+          wCtx.imageSmoothingEnabled = true;
+          wCtx.imageSmoothingQuality = 'high';
+          wCtx.translate(cw / 2 + panOffset.x, ch / 2 + panOffset.y);
+          wCtx.scale(zoomLevel, zoomLevel);
+          wCtx.translate(-cw / 2, -ch / 2);
+          wCtx.drawImage(img, 0, 0, cw, ch);
+          wCtx.restore();
+
+          const uiScale = Math.max(1, Math.min(2, cw / 640));
+          if (showInspectionCircle) {
+            const cx = Math.max(0, Math.min(cw, circlePos.x));
+            const cy = Math.max(0, Math.min(ch, circlePos.y));
+            drawInspectionReticle(wCtx, cx, cy, Math.round(circleRadius * uiScale));
+          }
+
+          const reg = selectedRegion;
+          let sx = 0;
+          let sy = 0;
+          let sw = cw;
+          let sh = ch;
+          if (reg && reg.w >= 24 && reg.h >= 16) {
+            const inset = reg.w > 30 && reg.h > 22 ? 3 : 0;
+            sx = Math.max(0, reg.x + inset);
+            sy = Math.max(0, reg.y + inset);
+            sw = Math.max(2, Math.min(cw - sx, reg.w - inset * 2));
+            sh = Math.max(2, Math.min(ch - sy, reg.h - inset * 2));
+          }
+
+          const scale = Math.min(1.5, maxOutEdge / Math.max(sw, sh));
+          const outW = Math.max(2, Math.round(sw * scale));
+          const outH = Math.max(2, Math.round(sh * scale));
+          if (outCanvas.width !== outW || outCanvas.height !== outH) {
+            outCanvas.width = outW;
+            outCanvas.height = outH;
+          }
+          oCtx.clearRect(0, 0, outW, outH);
+          oCtx.imageSmoothingEnabled = true;
+          oCtx.imageSmoothingQuality = 'high';
+          oCtx.drawImage(workCanvas, sx, sy, sw, sh, 0, 0, outW, outH);
+          try {
+            resolve(outCanvas.toDataURL('image/jpeg', jpegQuality));
+          } catch {
+            resolve(dataUrl);
+          }
+        };
+        img.onerror = () => resolve(dataUrl);
+        img.src = dataUrl;
+      });
+
+    // Mantener tamaño total cómodo (<380 KB) para sincronización instantánea vía Cloud Firestore / WS
+    let frames = await Promise.all(rawSlice.map((f) => renderFrameUrl(f.dataUrl, 0.72, 640)));
+    let totalBytes = frames.reduce((acc, s) => acc + s.length, 0);
+    if (totalBytes > 380000) {
+      const reducedSlice = rawSlice.filter((_, idx) => idx % 2 === 0 || idx === rawSlice.length - 1);
+      frames = await Promise.all(reducedSlice.map((f) => renderFrameUrl(f.dataUrl, 0.62, 520)));
+      totalBytes = frames.reduce((acc, s) => acc + s.length, 0);
+      if (totalBytes > 420000 && frames.length > 8) {
+        frames = frames.slice(-8);
+      }
+    }
+    return frames.filter(Boolean);
+  }, [selectedCamId, playheadIndex, selectedRegion, zoomLevel, panOffset, showInspectionCircle, circlePos, circleRadius, buildSelectedPartDataUrl]);
+
   // 3. Renderizar frame en la Pantalla General a tamaño/proporción real de cámara, zoom, pan, círculo y selección
   useEffect(() => {
     if (viewStage !== 'general') return;
@@ -1690,13 +1835,13 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     const total = (buffersRef.current[selectedCamId] || []).length;
     if (total === 0) return;
 
-    const frameInterval = Math.max(20, Math.round(250 / (playbackSpeed * 4)));
+    const intervalMs = Math.max(20, Math.round(150 / Math.max(0.1, playbackSpeed)));
     const timer = setInterval(() => {
       setPlayheadIndex((prev) => {
         const next = prev + 1;
         return next >= total ? total - 1 : next;
       });
-    }, frameInterval);
+    }, intervalMs);
 
     return () => clearInterval(timer);
   }, [isPlaying, playbackSpeed, selectedCamId, bufferLengths]);
@@ -1708,6 +1853,40 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     }
   }, [bufferLengths, selectedCamId, isPlaying, playheadIndex]);
 
+  // Transmisión en vivo continua al TVOverlay cuando liveStreamMode === 'live' e isLiveBroadcast está activo
+  useEffect(() => {
+    if (!isLiveBroadcast || liveStreamMode !== 'live') return;
+    const matchKey = normalizeVarMatchKey(match.matchId);
+    let bc: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel(`jsport_var_live_${matchKey}`);
+      }
+    } catch {}
+
+    const sendLiveChallengeFrame = () => {
+      const frame = buildSelectedPartDataUrl();
+      if (!frame) return;
+      const now = Date.now();
+      try {
+        bc?.postMessage({ type: 'VAR_CHALLENGE_LIVE_FRAME', matchId: matchKey, frameDataUrl: frame, updatedAt: now });
+      } catch {}
+      wsSendRef.current?.({
+        type: 'VAR_CHALLENGE_LIVE_FRAME',
+        matchId: matchKey,
+        frameDataUrl: frame,
+        updatedAt: now,
+      });
+    };
+
+    sendLiveChallengeFrame();
+    const timer = setInterval(sendLiveChallengeFrame, 160);
+    return () => {
+      clearInterval(timer);
+      try { bc?.close(); } catch {}
+    };
+  }, [isLiveBroadcast, liveStreamMode, match.matchId, buildSelectedPartDataUrl]);
+
   const getSelectedCameraInfo = () => {
     const added = addedCameras.find((c) => c.id === selectedCamId);
     if (added) {
@@ -1717,12 +1896,18 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     return { label: preset ? `${preset.label} · Principal` : selectedCamId.toUpperCase(), peerId: undefined };
   };
 
-  // Enviar la parte seleccionada del desafío al EN VIVO (TV Overlay y Cloud)
-  const handleBroadcastChallenge = (activate: boolean) => {
-    if (activate && !hasSelectedErrorPart) return;
+  // Enviar VIDEO completo o recortado del desafío al EN VIVO (TV Overlay y Cloud)
+  const handleBroadcastChallenge = async (activate: boolean, modeOverride?: 'replay' | 'live') => {
+    const effectiveMode = modeOverride || liveStreamMode;
+    if (activate && !hasSelectedErrorPart) {
+      setSelectionConfirmed(true);
+    }
     setIsLiveBroadcast(activate);
+    if (modeOverride) setLiveStreamMode(modeOverride);
+
     const reqTeam = requestingTeamId === teamA.id ? teamA : teamB;
     const currentFrame = activate ? buildSelectedPartDataUrl() : undefined;
+    const clipFrames = activate ? await buildChallengeClipFrames() : undefined;
     const camInfo = getSelectedCameraInfo();
 
     const challengePayload: VarChallengeState = {
@@ -1735,7 +1920,10 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       cameraAngle: selectedCamId,
       cameraLabel: camInfo.label,
       assignedWirelessPeerId: camInfo.peerId,
-      replayDataUrl: currentFrame,
+      replayDataUrl: currentFrame || clipFrames?.[clipFrames.length - 1],
+      replayFrames: clipFrames,
+      replayFps: 6.67,
+      liveStreamMode: effectiveMode,
       selectedRegion: selectedRegion || null,
       verdict: activate ? verdict : null,
       slowMoSpeed: playbackSpeed,
@@ -1751,33 +1939,40 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     }
   };
 
-  const handleSetVerdict = (newVerdict: VarChallengeState['verdict']) => {
+  const handleSetVerdict = async (newVerdict: VarChallengeState['verdict']) => {
     setVerdict(newVerdict);
-    const currentFrame = buildSelectedPartDataUrl();
+    if (!isLiveBroadcast || !onUpdateMatch) return;
+    const existingCh = match.varChallenge;
+    const currentFrame = buildSelectedPartDataUrl() || existingCh?.replayDataUrl;
+    const clipFrames =
+      existingCh?.replayFrames && existingCh.replayFrames.length > 1
+        ? existingCh.replayFrames
+        : await buildChallengeClipFrames();
     const camInfo = getSelectedCameraInfo();
 
-    if (isLiveBroadcast && onUpdateMatch) {
-      onUpdateMatch({
-        varChallenge: {
-          isActive: true,
-          requestingTeamId,
-          requestingTeamName: requestingTeamId === teamA.id ? teamA.name : teamB.name,
-          challengeType,
-          challengeLabel,
-          sectionId: activeSectionId,
-          cameraAngle: selectedCamId,
-          cameraLabel: camInfo.label,
-          assignedWirelessPeerId: camInfo.peerId,
-          replayDataUrl: currentFrame,
-          selectedRegion: selectedRegion || null,
-          verdict: newVerdict,
-          slowMoSpeed: playbackSpeed,
-          replayFrameIndex: playheadIndex,
-          simulatedIn: hawkEyeIn,
-          updatedAt: Date.now(),
-        },
-      });
-    }
+    onUpdateMatch({
+      varChallenge: {
+        isActive: true,
+        requestingTeamId,
+        requestingTeamName: requestingTeamId === teamA.id ? teamA.name : teamB.name,
+        challengeType,
+        challengeLabel,
+        sectionId: activeSectionId,
+        cameraAngle: selectedCamId,
+        cameraLabel: camInfo.label,
+        assignedWirelessPeerId: camInfo.peerId,
+        replayDataUrl: currentFrame,
+        replayFrames: clipFrames,
+        replayFps: existingCh?.replayFps || 6.67,
+        liveStreamMode,
+        selectedRegion: selectedRegion || null,
+        verdict: newVerdict,
+        slowMoSpeed: playbackSpeed,
+        replayFrameIndex: playheadIndex,
+        simulatedIn: hawkEyeIn,
+        updatedAt: Date.now(),
+      },
+    });
   };
 
   const getCanvasPoint = (clientX: number, clientY: number) => {
@@ -2567,18 +2762,49 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
               </div>
 
               <div className="flex flex-col gap-2">
+                <div className="grid grid-cols-2 gap-1.5 bg-slate-950/90 p-1 rounded-xl border border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLiveStreamMode('replay');
+                      if (isLiveBroadcast) handleBroadcastChallenge(true, 'replay');
+                    }}
+                    className={`py-1.5 px-2 rounded-lg text-[10px] font-black uppercase transition ${
+                      liveStreamMode === 'replay'
+                        ? 'bg-cyan-500 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    🎬 Video Cámara Lenta
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLiveStreamMode('live');
+                      if (isLiveBroadcast) handleBroadcastChallenge(true, 'live');
+                    }}
+                    className={`py-1.5 px-2 rounded-lg text-[10px] font-black uppercase transition ${
+                      liveStreamMode === 'live'
+                        ? 'bg-red-500 text-white'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    🔴 Señal En Vivo
+                  </button>
+                </div>
+
                 {!isLiveBroadcast ? (
                   <button
                     type="button"
-                    disabled={!hasSelectedErrorPart}
+                    disabled={totalFrames === 0}
                     onClick={() => handleBroadcastChallenge(true)}
                     className={`w-full font-black text-xs py-3 rounded-xl uppercase tracking-wider transition ${
-                      hasSelectedErrorPart
+                      totalFrames > 0
                         ? 'bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white shadow-lg shadow-red-600/30'
                         : 'bg-slate-800 text-slate-500 cursor-not-allowed border border-white/5'
                     }`}
                   >
-                    📡 Enviar Parte Seleccionada al En Vivo (TV)
+                    📡 Publicar Video del Desafío en Vivo (TV)
                   </button>
                 ) : (
                   <button

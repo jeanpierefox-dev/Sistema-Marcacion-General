@@ -10,6 +10,7 @@ import {
   normalizeVarConnectCode,
   normalizeVarMatchKey,
   readVarCodeFromFirestore,
+  writeVarCameraSlotToFirestore,
 } from '../constants/peerConfig';
 
 interface VARTransmitterProps {
@@ -54,6 +55,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
   const streamRef = useRef<MediaStream | null>(null);
   const peerRef = useRef<Peer | null>(null);
   const dataConnsRef = useRef<DataConnection[]>([]);
+  const mediaCallsRef = useRef<any[]>([]);
   const hostPeerIdFromUrlRef = useRef<string>('');
   const resolvedHostPeerIdRef = useRef<string>('');
   const resolvedHostPeerIdsRef = useRef<string[]>([]);
@@ -65,6 +67,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
   const relayTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const peerRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const relayConnectedRef = useRef<boolean>(false);
+  const cloudRelayConnectedRef = useRef<boolean>(false);
   const p2pConnectedRef = useRef<boolean>(false);
   const activeSessionRef = useRef<{ matchId: string; label: string; section: string; code: string } | null>(null);
   const stoppedRef = useRef<boolean>(false);
@@ -356,6 +359,12 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       } catch {}
     });
     dataConnsRef.current = [];
+    mediaCallsRef.current.forEach((mc) => {
+      try {
+        mc.close();
+      } catch {}
+    });
+    mediaCallsRef.current = [];
     if (peerRef.current) {
       try {
         peerRef.current.destroy();
@@ -382,6 +391,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
 
     clearConnectionLoops();
     relayConnectedRef.current = false;
+    cloudRelayConnectedRef.current = false;
     p2pConnectedRef.current = false;
     activeSessionRef.current = { matchId: cleanId, label, section, code: cleanCode };
 
@@ -397,9 +407,14 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
 
     const captureCanvas = document.createElement('canvas');
     const captureCtx = captureCanvas.getContext('2d');
+    const cloudCanvas = document.createElement('canvas');
+    const cloudCtx = cloudCanvas.getContext('2d');
+    const connectStartedAt = Date.now();
     let relayFailures = 0;
     let postInFlight = false;
     let lastResolveCheck = 0;
+    let lastPeerRedialAt = 0;
+    let lastCloudRelayAt = 0;
     const pendingDialTargets = new Set<string>();
     const dialedTargetsAt = new Map<string, number>();
     let dialTargetRef: ((targetHostId: string, force?: boolean) => void) | null = null;
@@ -439,6 +454,27 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       return '';
     };
 
+    const captureRelayThumbFrame = (): string => {
+      const videoEl = videoRef.current;
+      if (cloudCtx && videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+        try {
+          const vw = videoEl.videoWidth;
+          const vh = videoEl.videoHeight;
+          const maxEdge = 560;
+          const scale = Math.min(1, maxEdge / Math.max(vw, vh));
+          const cw = Math.max(2, Math.round(vw * scale));
+          const ch = Math.max(2, Math.round(vh * scale));
+          if (cloudCanvas.width !== cw || cloudCanvas.height !== ch) {
+            cloudCanvas.width = cw;
+            cloudCanvas.height = ch;
+          }
+          cloudCtx.drawImage(videoEl, 0, 0, cw, ch);
+          return cloudCanvas.toDataURL('image/jpeg', 0.58);
+        } catch {}
+      }
+      return '';
+    };
+
     const applyResolvedInfo = (info: ResolvedCodeInfo) => {
       if (!info.found) return;
       codeConfirmed = true;
@@ -468,10 +504,9 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       );
       if (discoveredIds.length > 0) {
         const merged = Array.from(new Set([...discoveredIds, ...resolvedHostPeerIdsRef.current]));
-        const hasNew = discoveredIds.some((id) => !resolvedHostPeerIdsRef.current.includes(id));
         resolvedHostPeerIdsRef.current = merged;
         resolvedHostPeerIdRef.current = discoveredIds[0];
-        if (hasNew && !p2pConnectedRef.current) {
+        if (!p2pConnectedRef.current) {
           ensureTargetsDialed(discoveredIds);
         }
       }
@@ -631,7 +666,11 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         }
 
         const openConns = dataConnsRef.current.filter((conn) => conn && conn.open);
-        p2pConnectedRef.current = openConns.length > 0;
+        const hasActiveMediaCall = mediaCallsRef.current.some((mc) => {
+          const ice = mc?.peerConnection?.iceConnectionState;
+          return ice === 'connected' || ice === 'completed';
+        });
+        p2pConnectedRef.current = openConns.length > 0 || hasActiveMediaCall;
         openConns.forEach((conn) => {
           try {
             conn.send({ type: 'VAR_FRAME', ...bodyPayload });
@@ -656,11 +695,14 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         } catch {}
 
         const results = await Promise.all(
-          relayOrigins.map((origin) =>
-            fetch(`${origin}/api/var/cameras/${encodeURIComponent(matchKey)}`, {
+          relayOrigins.map((origin) => {
+            const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            const timer = controller ? setTimeout(() => controller.abort(), 2400) : null;
+            return fetch(`${origin}/api/var/cameras/${encodeURIComponent(matchKey)}`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(bodyPayload),
+              signal: controller?.signal,
             })
               .then(async (r) => {
                 const ct = r.headers.get('content-type') || '';
@@ -668,7 +710,10 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
                 return true;
               })
               .catch(() => false)
-          )
+              .finally(() => {
+                if (timer) clearTimeout(timer);
+              });
+          })
         );
 
         if (results.some(Boolean)) {
@@ -680,13 +725,57 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
           }
         } else {
           relayFailures++;
-          // Dar ~21 segundos (75 ciclos) para que PeerJS WebRTC o WS completen en redes móviles antes de reportar error
+
+          // Reintentar marcación P2P cada ~4s si aún no conecta directo
+          if (!p2pConnectedRef.current && now - lastPeerRedialAt > 4000) {
+            lastPeerRedialAt = now;
+            const retryTargets = [...resolvedHostPeerIdsRef.current, ...getCandidateFallbackPeerIds()];
+            if (retryTargets.length > 0) {
+              ensureTargetsDialed(retryTargets);
+            }
+          }
+
+          // CANAL 4 (Respaldo Universal en Nube Firestore): Si HTTP, WS y P2P directo están bloqueados entre redes/celulares
+          if (
+            !p2pConnectedRef.current &&
+            !relayConnectedRef.current &&
+            now - connectStartedAt > 4000 &&
+            (codeConfirmed || Boolean(cleanId)) &&
+            now - lastCloudRelayAt >= 1350
+          ) {
+            lastCloudRelayAt = now;
+            const cloudFrame = captureRelayThumbFrame() || frameDataUrl;
+            const cloudOk = await writeVarCameraSlotToFirestore(matchKey, {
+              camId,
+              camCode: cleanCode || undefined,
+              sectionId: resolvedSection || 'attack',
+              label: resolvedLabel || 'Cámara Celular VAR',
+              frameDataUrl: cloudFrame,
+              updatedAt: now,
+            });
+            if (cloudOk) {
+              cloudRelayConnectedRef.current = true;
+              relayFailures = 0;
+              if (statusRef.current !== 'streaming') {
+                setStatusSafe('streaming');
+                setErrorMessage('');
+              }
+            }
+          }
+
+          // Dar ~21 segundos antes de mostrar aviso solo si ningún canal pudo enlazar
           const wsStillConnecting = wsRef.current && wsRef.current.readyState === WebSocket.CONNECTING;
-          if (relayFailures >= 75 && !p2pConnectedRef.current && !relayConnectedRef.current && !wsStillConnecting) {
+          if (
+            relayFailures >= 75 &&
+            !p2pConnectedRef.current &&
+            !relayConnectedRef.current &&
+            !cloudRelayConnectedRef.current &&
+            !wsStillConnecting
+          ) {
             setStatusSafe('error');
             setErrorMessage(
               codeConfirmed
-                ? 'Consola VAR encontrada, conectando señal de video P2P... Verifica usar la misma app o red e intenta nuevamente.'
+                ? 'Consola VAR encontrada, conectando señal de video... Verifica usar la misma app o red e intenta nuevamente.'
                 : 'No se encontró la consola VAR activa. Verifica el código ingresado y que la consola esté abierta.'
             );
           }
@@ -709,6 +798,12 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         } catch {}
       });
       dataConnsRef.current = [];
+      mediaCallsRef.current.forEach((mc) => {
+        try {
+          mc.close();
+        } catch {}
+      });
+      mediaCallsRef.current = [];
       dialedTargetsAt.clear();
       if (peerRef.current) {
         try {
@@ -732,7 +827,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
           if (alreadyOpen) return;
 
           const lastDial = dialedTargetsAt.get(targetId) || 0;
-          if (!force && Date.now() - lastDial < 6000) return;
+          if (!force && Date.now() - lastDial < 5500) return;
           dialedTargetsAt.set(targetId, Date.now());
 
           const currentStream = streamRef.current || activeStream;
@@ -791,7 +886,9 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
               },
             });
             if (call) {
+              mediaCallsRef.current.push(call);
               call.on('close', () => {
+                mediaCallsRef.current = mediaCallsRef.current.filter((m) => m !== call);
                 if (!stoppedRef.current && !relayConnectedRef.current && dataConnsRef.current.every((c) => !c.open)) {
                   p2pConnectedRef.current = false;
                   if (peerRetries < 15) {

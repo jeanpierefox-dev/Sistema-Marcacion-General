@@ -240,6 +240,9 @@ export interface VarChallengeState {
   cameraLabel?: string;
   assignedWirelessPeerId?: string;
   replayDataUrl?: string;
+  replayFrames?: string[];
+  replayFps?: number;
+  liveStreamMode?: 'replay' | 'live';
   selectedRegion?: { x: number; y: number; w: number; h: number } | null;
   verdict?: 'IN_PROGRESS' | 'BALL_IN' | 'BALL_OUT' | 'TOUCH_NET' | 'TOUCH_BLOCK' | 'CONFIRMED' | 'OVERTURNED' | null;
   slowMoSpeed: number;

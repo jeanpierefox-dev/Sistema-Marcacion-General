@@ -2,10 +2,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Peer } from 'peerjs';
 import { QRCodeSVG } from 'qrcode.react';
-import { LiveMatchState, Team, Tournament, User, Player } from '../types';
+import { LiveMatchState, Team, Tournament, User, Player, VarChallengeState } from '../types';
 import { ScoreControl } from './ScoreControl';
 import { RotationView } from './RotationView';
 import { calculateSetWinProbability } from '../services/volleyballPrediction';
+import { normalizeVarMatchKey } from '../constants/peerConfig';
 
 interface TVOverlayProps {
   match: LiveMatchState;
@@ -31,6 +32,277 @@ interface TVOverlayProps {
   onModifyRotation?: (teamId: string) => void;
   onSetServe?: (teamId: string) => void;
 }
+
+interface VarChallengeVideoViewportProps {
+  challenge: VarChallengeState;
+  liveFrameUrl: string | null;
+  fallbackStream?: MediaStream;
+}
+
+const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
+  challenge,
+  liveFrameUrl,
+  fallbackStream,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const loadedImgsRef = useRef<(HTMLImageElement | null)[]>([]);
+  const liveImgRef = useRef<HTMLImageElement | null>(null);
+  const frameIdxRef = useRef<number>(0);
+
+  const [isLoopPlaying, setIsLoopPlaying] = useState(true);
+  const [frameTick, setFrameTick] = useState(0);
+
+  const replayFrames = Array.isArray(challenge.replayFrames)
+    ? challenge.replayFrames.filter(Boolean)
+    : [];
+  const hasReplaySequence = replayFrames.length > 0;
+  const isLiveStreamMode = challenge.liveStreamMode === 'live';
+
+  const drawImageToCanvas = React.useCallback((img: HTMLImageElement | null) => {
+    const canvas = canvasRef.current;
+    if (!canvas || !img || !img.complete || img.naturalWidth <= 0) return false;
+    const w = img.naturalWidth;
+    const h = img.naturalHeight || 540;
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return false;
+    ctx.clearRect(0, 0, w, h);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, w, h);
+    return true;
+  }, []);
+
+  useEffect(() => {
+    loadedImgsRef.current = new Array(replayFrames.length).fill(null);
+    frameIdxRef.current = 0;
+    setFrameTick(0);
+    setIsLoopPlaying(true);
+
+    if (replayFrames.length === 0) return;
+
+    let cancelled = false;
+    replayFrames.forEach((src, idx) => {
+      const img = new Image();
+      img.onload = () => {
+        if (cancelled) return;
+        loadedImgsRef.current[idx] = img;
+        if (idx === frameIdxRef.current || (idx === 0 && !isLiveStreamMode)) {
+          drawImageToCanvas(img);
+        }
+      };
+      img.src = src;
+    });
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [challenge.updatedAt, replayFrames.length, isLiveStreamMode, drawImageToCanvas]);
+
+  useEffect(() => {
+    if (isLiveStreamMode && liveFrameUrl) return;
+    if (!hasReplaySequence) return;
+
+    const currentLoaded = loadedImgsRef.current[frameIdxRef.current];
+    if (currentLoaded) {
+      drawImageToCanvas(currentLoaded);
+    }
+
+    if (!isLoopPlaying || replayFrames.length <= 1) return;
+
+    const baseFps = Math.max(1, challenge.replayFps || 6.67);
+    const speed = Math.max(0.1, challenge.slowMoSpeed || 0.25);
+    const intervalMs = Math.max(40, Math.min(1200, Math.round(1000 / (baseFps * speed))));
+
+    const timer = setInterval(() => {
+      const imgs = loadedImgsRef.current;
+      const total = replayFrames.length;
+      if (total === 0) return;
+      for (let step = 1; step <= total; step++) {
+        const candidateIdx = (frameIdxRef.current + step) % total;
+        const candidateImg = imgs[candidateIdx];
+        if (candidateImg && drawImageToCanvas(candidateImg)) {
+          frameIdxRef.current = candidateIdx;
+          setFrameTick(candidateIdx);
+          break;
+        }
+      }
+    }, intervalMs);
+
+    return () => clearInterval(timer);
+  }, [
+    isLiveStreamMode,
+    liveFrameUrl,
+    hasReplaySequence,
+    isLoopPlaying,
+    replayFrames.length,
+    challenge.replayFps,
+    challenge.slowMoSpeed,
+    drawImageToCanvas,
+  ]);
+
+  useEffect(() => {
+    if (!isLiveStreamMode || !liveFrameUrl) return;
+    let cancelled = false;
+    const img = liveImgRef.current || new Image();
+    liveImgRef.current = img;
+    img.onload = () => {
+      if (!cancelled) {
+        drawImageToCanvas(img);
+      }
+    };
+    img.src = liveFrameUrl;
+    return () => {
+      cancelled = true;
+    };
+  }, [isLiveStreamMode, liveFrameUrl, drawImageToCanvas]);
+
+  if (isLiveStreamMode && fallbackStream) {
+    return (
+      <div className="relative w-full h-full flex items-center justify-center bg-black">
+        <video
+          autoPlay
+          playsInline
+          muted
+          ref={(el) => {
+            if (el && el.srcObject !== fallbackStream) {
+              el.srcObject = fallbackStream;
+            }
+          }}
+          className="w-full h-full object-contain"
+        />
+        <div className="absolute bottom-20 md:bottom-24 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 bg-slate-950/80 backdrop-blur-md border border-emerald-500/40 rounded-full px-3.5 py-1.5 shadow-xl">
+          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
+          <span className="text-[10px] font-black uppercase tracking-widest text-emerald-300 font-mono">
+            VIDEO EN VIVO DIRECTO
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  if (hasReplaySequence || (isLiveStreamMode && liveFrameUrl)) {
+    const speedPct = Math.round((challenge.slowMoSpeed || 0.25) * 100);
+    return (
+      <div className="relative w-full h-full flex items-center justify-center bg-black">
+        <canvas
+          ref={canvasRef}
+          className="w-full h-full object-contain bg-black select-none"
+        />
+
+        <div className="absolute bottom-20 md:bottom-24 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 bg-slate-950/85 backdrop-blur-md border border-cyan-500/35 rounded-full px-3 py-1.5 shadow-2xl pointer-events-auto">
+          {isLiveStreamMode && liveFrameUrl ? (
+            <>
+              <span className="w-2 h-2 rounded-full bg-red-500 animate-ping" />
+              <span className="text-[10px] font-black uppercase tracking-widest text-emerald-300 font-mono">
+                VIDEO EN VIVO · TIEMPO REAL
+              </span>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => setIsLoopPlaying((p) => !p)}
+                className="w-6 h-6 rounded-full bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs flex items-center justify-center cursor-pointer transition"
+                title={isLoopPlaying ? 'Pausar video' : 'Reproducir video'}
+              >
+                {isLoopPlaying ? '⏸' : '▶'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  frameIdxRef.current = 0;
+                  setFrameTick(0);
+                  const first = loadedImgsRef.current[0];
+                  if (first) drawImageToCanvas(first);
+                  setIsLoopPlaying(true);
+                }}
+                className="w-6 h-6 rounded-full bg-white/10 hover:bg-white/20 text-white font-black text-xs flex items-center justify-center cursor-pointer transition"
+                title="Reiniciar repetición"
+              >
+                ↺
+              </button>
+              <span className="text-[10px] font-black uppercase tracking-wider text-cyan-300 font-mono whitespace-nowrap">
+                VIDEO CÁMARA LENTA {speedPct}%
+              </span>
+              {replayFrames.length > 1 && (
+                <span className="text-[10px] font-mono text-slate-400 pl-1 border-l border-white/15">
+                  {frameTick + 1}/{replayFrames.length}
+                </span>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (challenge.replayDataUrl) {
+    return (
+      <img
+        src={challenge.replayDataUrl}
+        alt="Revisión VAR"
+        className="w-full h-full object-contain select-none"
+      />
+    );
+  }
+
+  if (challenge.cameraAngle === 'halcon') {
+    return (
+      <div className="relative w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-[#0a1936] to-[#040915] p-6">
+        <div className="relative w-full max-w-4xl h-72 border-b-8 border-white flex flex-col items-center justify-end">
+          <div className="absolute inset-0 bg-blue-900/10 pointer-events-none"></div>
+          <div className={`absolute bottom-0 w-32 h-12 border-4 rounded-full animate-ping ${challenge.simulatedIn !== false ? 'border-green-400 bg-green-500/20' : 'border-red-500 bg-red-500/20'}`}></div>
+          <div className="relative -mb-4 w-20 h-20 rounded-full bg-gradient-to-br from-yellow-300 via-yellow-500 to-blue-700 border-2 border-white shadow-[0_0_25px_rgba(250,204,21,0.6)] flex items-center justify-center">
+            <span className="text-[10px] font-black text-slate-950 uppercase font-mono">240 FPS</span>
+          </div>
+        </div>
+
+        <div className="mt-8 flex items-center gap-3">
+          <div className={`px-6 py-2 rounded-2xl font-black text-lg md:text-2xl uppercase tracking-widest border-2 shadow-2xl ${
+            challenge.simulatedIn !== false
+              ? 'bg-green-600/30 border-green-400 text-green-300 shadow-[0_0_30px_rgba(34,197,94,0.4)]'
+              : 'bg-red-600/30 border-red-400 text-red-300 shadow-[0_0_30px_rgba(239,68,68,0.4)]'
+          }`}>
+            {challenge.simulatedIn !== false ? '🟢 BALÓN DENTRO (+12 mm)' : '🔴 BALÓN FUERA (-18 mm)'}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if ((challenge.cameraAngle === 'wireless' || Boolean(challenge.assignedWirelessPeerId)) && fallbackStream) {
+    return (
+      <video
+        autoPlay
+        playsInline
+        muted
+        ref={(el) => {
+          if (el && el.srcObject !== fallbackStream) {
+            el.srcObject = fallbackStream;
+          }
+        }}
+        className="w-full h-full object-contain"
+      />
+    );
+  }
+
+  return (
+    <div className="relative w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-[#0a1124] to-[#04060c] p-6 text-center">
+      <div className="text-4xl mb-2">📹</div>
+      <h3 className="text-xl md:text-2xl font-black text-white uppercase tracking-wider">
+        REPETICIÓN EN CÁMARA LENTA {Math.round((challenge.slowMoSpeed || 0.25) * 100)}%
+      </h3>
+      <p className="text-slate-400 text-xs md:text-sm max-w-md mt-1 font-mono">
+        CÁMARA: {challenge.cameraLabel || (challenge.cameraAngle === 'attack' ? 'RED Y BLOQUEO' : challenge.cameraAngle === 'serve' ? 'LÍNEA DE SAQUE' : challenge.cameraAngle === 'timeout' ? 'TIEMPO TÉCNICO Y BANCA' : challenge.cameraAngle.toUpperCase())}
+      </p>
+    </div>
+  );
+};
 
 const TVOverlay: React.FC<TVOverlayProps> = ({ 
   match, 
@@ -135,6 +407,69 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
   const varPeerRef = useRef<Peer | null>(null);
   const replayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cameraBuffersRef = useRef<{ [camId: string]: ImageData[] }>({});
+  const [liveChallengeFrame, setLiveChallengeFrame] = useState<string | null>(null);
+
+  useEffect(() => {
+    const isActiveLive = Boolean(
+      match.varChallenge?.isActive && match.varChallenge?.liveStreamMode === 'live'
+    );
+    if (!isActiveLive) {
+      setLiveChallengeFrame(null);
+      return;
+    }
+
+    const matchKey = normalizeVarMatchKey(match.matchId);
+    let bc: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel(`jsport_var_live_${matchKey}`);
+        bc.onmessage = (ev) => {
+          const msg = ev.data;
+          if (msg?.type === 'VAR_CHALLENGE_LIVE_FRAME' && typeof msg.frameDataUrl === 'string') {
+            setLiveChallengeFrame(msg.frameDataUrl);
+          }
+        };
+      }
+    } catch {}
+
+    let ws: WebSocket | null = null;
+    let closed = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connectWs = () => {
+      if (closed) return;
+      try {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+        ws.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(event.data);
+            if (
+              msg?.type === 'VAR_CHALLENGE_LIVE_FRAME' &&
+              normalizeVarMatchKey(msg.matchId || '') === matchKey &&
+              typeof msg.frameDataUrl === 'string'
+            ) {
+              setLiveChallengeFrame(msg.frameDataUrl);
+            }
+          } catch {}
+        };
+        ws.onclose = () => {
+          if (!closed) {
+            reconnectTimer = setTimeout(connectWs, 2000);
+          }
+        };
+      } catch {}
+    };
+
+    connectWs();
+
+    return () => {
+      closed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      try { bc?.close(); } catch {}
+      try { ws?.close(); } catch {}
+    };
+  }, [match.matchId, match.varChallenge?.isActive, match.varChallenge?.liveStreamMode]);
 
   // Combined Camera Sources list
   const cameras = React.useMemo(() => {
@@ -882,57 +1217,13 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
 
         return (
           <div className="absolute inset-0 w-full h-full z-[85] bg-black animate-in fade-in duration-300 pointer-events-auto overflow-hidden">
-            {/* Full-screen Media Viewport: Camera / Replay / Hawk-Eye at full real camera dimensions */}
+            {/* Full-screen Media Viewport: Smooth slow-motion video sequence, real-time stream, or fallback */}
             <div className="absolute inset-0 w-full h-full flex items-center justify-center bg-black z-0">
-              {ch.replayDataUrl ? (
-                <img
-                  src={ch.replayDataUrl}
-                  alt="Revisión VAR"
-                  className="w-full h-full object-contain select-none"
-                />
-              ) : ch.cameraAngle === 'halcon' ? (
-                <div className="relative w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-[#0a1936] to-[#040915] p-6">
-                  <div className="relative w-full max-w-4xl h-72 border-b-8 border-white flex flex-col items-center justify-end">
-                    <div className="absolute inset-0 bg-blue-900/10 pointer-events-none"></div>
-                    <div className={`absolute bottom-0 w-32 h-12 border-4 rounded-full animate-ping ${ch.simulatedIn !== false ? 'border-green-400 bg-green-500/20' : 'border-red-500 bg-red-500/20'}`}></div>
-                    <div className="relative -mb-4 w-20 h-20 rounded-full bg-gradient-to-br from-yellow-300 via-yellow-500 to-blue-700 border-2 border-white shadow-[0_0_25px_rgba(250,204,21,0.6)] flex items-center justify-center">
-                      <span className="text-[10px] font-black text-slate-950 uppercase font-mono">240 FPS</span>
-                    </div>
-                  </div>
-
-                  <div className="mt-8 flex items-center gap-3">
-                    <div className={`px-6 py-2 rounded-2xl font-black text-lg md:text-2xl uppercase tracking-widest border-2 shadow-2xl ${
-                      ch.simulatedIn !== false
-                        ? 'bg-green-600/30 border-green-400 text-green-300 shadow-[0_0_30px_rgba(34,197,94,0.4)]'
-                        : 'bg-red-600/30 border-red-400 text-red-300 shadow-[0_0_30px_rgba(239,68,68,0.4)]'
-                    }`}>
-                      {ch.simulatedIn !== false ? '🟢 BALÓN DENTRO (+12 mm)' : '🔴 BALÓN FUERA (-18 mm)'}
-                    </div>
-                  </div>
-                </div>
-              ) : (ch.cameraAngle === 'wireless' || Boolean(ch.assignedWirelessPeerId)) && matchedWirelessCam ? (
-                <video
-                  autoPlay
-                  playsInline
-                  muted
-                  ref={(el) => {
-                    if (el && el.srcObject !== matchedWirelessCam.stream) {
-                      el.srcObject = matchedWirelessCam.stream;
-                    }
-                  }}
-                  className="w-full h-full object-contain"
-                />
-              ) : (
-                <div className="relative w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-[#0a1124] to-[#04060c] p-6 text-center">
-                  <div className="text-4xl mb-2">📹</div>
-                  <h3 className="text-xl md:text-2xl font-black text-white uppercase tracking-wider">
-                    REPETICIÓN EN CÁMARA LENTA {Math.round((ch.slowMoSpeed || 0.25) * 100)}%
-                  </h3>
-                  <p className="text-slate-400 text-xs md:text-sm max-w-md mt-1 font-mono">
-                    CÁMARA: {ch.cameraLabel || (ch.cameraAngle === 'attack' ? 'RED Y BLOQUEO' : ch.cameraAngle === 'serve' ? 'LÍNEA DE SAQUE' : ch.cameraAngle === 'timeout' ? 'TIEMPO TÉCNICO Y BANCA' : ch.cameraAngle.toUpperCase())}
-                  </p>
-                </div>
-              )}
+              <VarChallengeVideoViewport
+                challenge={ch}
+                liveFrameUrl={liveChallengeFrame}
+                fallbackStream={matchedWirelessCam?.stream}
+              />
             </div>
 
             {/* Compact Floating Top HUD */}

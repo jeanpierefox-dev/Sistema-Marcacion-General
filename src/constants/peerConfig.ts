@@ -72,12 +72,12 @@ export function getVarCodePeerId(code: string): string {
 }
 
 /**
- * Lista de IDs P2P (principal + respaldos s1..s3) para evitar bloqueos por "ID is taken" en PeerJS
+ * Lista de IDs P2P (principal + respaldos s1..s5) para evitar bloqueos por "ID is taken" en PeerJS
  */
 export function getVarCodeFallbackPeerIds(code: string): string[] {
   const base = getVarCodePeerId(code);
   if (!base) return [];
-  return [base, `${base}-s1`, `${base}-s2`, `${base}-s3`];
+  return [base, `${base}-s1`, `${base}-s2`, `${base}-s3`, `${base}-s4`, `${base}-s5`];
 }
 
 const decodeFsVal = (v: any): any => {
@@ -105,6 +105,7 @@ const encodeFsVal = (v: any): any => {
   if (v === null || v === undefined) return { nullValue: null };
   if (typeof v === 'boolean') return { booleanValue: v };
   if (typeof v === 'number') {
+    if (!Number.isFinite(v)) return { nullValue: null };
     return Number.isInteger(v) ? { integerValue: String(v) } : { doubleValue: v };
   }
   if (typeof v === 'string') return { stringValue: v };
@@ -167,7 +168,7 @@ export async function readVarCodeFromFirestore(rawCode: string): Promise<{
 }
 
 /**
- * Registra el código de cámara/consola directamente en Firestore REST (1 escritura por cambio, con protección 429)
+ * Registra el código de cámara/consola directamente en Firestore REST (1 escritura por cambio, con protección 429 independiente)
  */
 export async function writeVarCodeToFirestore(entry: {
   code: string;
@@ -180,7 +181,7 @@ export async function writeVarCodeToFirestore(entry: {
   const clean = normalizeVarConnectCode(entry.code);
   if (!clean || !firebaseConfig?.projectId || !firebaseConfig?.apiKey) return false;
   try {
-    const pausedUntil = Number(localStorage.getItem('vnl_fs_write_pause_until') || 0) || 0;
+    const pausedUntil = Number(localStorage.getItem('vnl_var_fs_pause_until') || 0) || 0;
     if (Date.now() < pausedUntil) return false;
   } catch {}
 
@@ -210,7 +211,7 @@ export async function writeVarCodeToFirestore(entry: {
     });
     if (resp.status === 429) {
       try {
-        localStorage.setItem('vnl_fs_write_pause_until', String(Date.now() + 30 * 60 * 1000));
+        localStorage.setItem('vnl_var_fs_pause_until', String(Date.now() + 2 * 60 * 1000));
       } catch {}
       return false;
     }
@@ -218,6 +219,134 @@ export async function writeVarCodeToFirestore(entry: {
   } catch {
     return false;
   }
+}
+
+export const VAR_CLOUD_SLOT_COUNT = 6;
+
+const getVarRelaySlotDocId = (matchId: string, slotIdx: number): string => {
+  const shortMatch = normalizeVarMatchKey(matchId).slice(0, 42) || 'partido';
+  const safeSlot = Math.max(0, Math.min(VAR_CLOUD_SLOT_COUNT - 1, Math.floor(slotIdx)));
+  return `var_tx_${shortMatch}_${safeSlot}`.slice(0, 64);
+};
+
+export const getVarRelaySlotForCam = (camId: string): number => {
+  let hash = 0;
+  for (let i = 0; i < camId.length; i++) {
+    hash = (hash * 31 + camId.charCodeAt(i)) >>> 0;
+  }
+  return hash % VAR_CLOUD_SLOT_COUNT;
+};
+
+/**
+ * Envío de respaldo por Firestore REST cuando HTTP/WS/WebRTC P2P están bloqueados entre redes
+ */
+export async function writeVarCameraSlotToFirestore(
+  matchId: string,
+  cam: {
+    camId: string;
+    camCode?: string;
+    sectionId: string;
+    label: string;
+    frameDataUrl: string;
+    updatedAt?: number;
+  }
+): Promise<boolean> {
+  if (!firebaseConfig?.projectId || !firebaseConfig?.apiKey || !cam.camId) return false;
+  try {
+    const pausedUntil = Number(localStorage.getItem('vnl_var_relay_fs_pause_until') || 0) || 0;
+    if (Date.now() < pausedUntil) return false;
+  } catch {}
+
+  const slot = getVarRelaySlotForCam(cam.camId);
+  const docId = getVarRelaySlotDocId(matchId, slot);
+  const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(dbId)}/documents/app_state/${encodeURIComponent(docId)}?key=${encodeURIComponent(firebaseConfig.apiKey)}`;
+  const payload = {
+    camId: String(cam.camId).slice(0, 64),
+    camCode: cam.camCode ? normalizeVarConnectCode(cam.camCode) : '',
+    sectionId: String(cam.sectionId || 'attack'),
+    label: String(cam.label || 'Cámara Celular VAR').slice(0, 80),
+    frameDataUrl: cam.frameDataUrl && cam.frameDataUrl.startsWith('data:image/') ? cam.frameDataUrl.slice(0, 140000) : '',
+    updatedAt: Number(cam.updatedAt || Date.now()),
+  };
+  try {
+    const resp = await fetch(url, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fields: {
+          id: { stringValue: docId },
+          updatedAt: { stringValue: new Date().toISOString() },
+          data: encodeFsVal(payload),
+        },
+      }),
+    });
+    if (resp.status === 429) {
+      try {
+        localStorage.setItem('vnl_var_relay_fs_pause_until', String(Date.now() + 2 * 60 * 1000));
+      } catch {}
+      return false;
+    }
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Lectura de respaldo en Firestore REST para recibir cámaras remotas sin servidor local ni P2P directo
+ */
+export async function readVarCameraSlotsFromFirestore(matchId: string): Promise<
+  Array<{
+    camId: string;
+    camCode?: string;
+    sectionId: string;
+    label: string;
+    frameDataUrl: string;
+    updatedAt: number;
+  }>
+> {
+  if (!firebaseConfig?.projectId) return [];
+  const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+  const now = Date.now();
+  const slots = Array.from({ length: VAR_CLOUD_SLOT_COUNT }, (_, idx) => idx);
+  const results = await Promise.all(
+    slots.map(async (slot) => {
+      const docId = getVarRelaySlotDocId(matchId, slot);
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(dbId)}/documents/app_state/${encodeURIComponent(docId)}`;
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 1500) : null;
+      try {
+        const resp = await fetch(url, { cache: 'no-store', signal: controller?.signal });
+        if (!resp.ok) return null;
+        const json = await resp.json();
+        const data = decodeFsVal(json?.fields?.data);
+        if (!data || !data.camId) return null;
+        const ts = Number(data.updatedAt || 0);
+        if (!ts || now - ts > 25000) return null;
+        return {
+          camId: String(data.camId),
+          camCode: data.camCode ? String(data.camCode) : undefined,
+          sectionId: String(data.sectionId || 'attack'),
+          label: String(data.label || 'Cámara Celular VAR'),
+          frameDataUrl: typeof data.frameDataUrl === 'string' ? data.frameDataUrl : '',
+          updatedAt: ts,
+        };
+      } catch {
+        return null;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    })
+  );
+  return results.filter(Boolean) as Array<{
+    camId: string;
+    camCode?: string;
+    sectionId: string;
+    label: string;
+    frameDataUrl: string;
+    updatedAt: number;
+  }>;
 }
 
 /**

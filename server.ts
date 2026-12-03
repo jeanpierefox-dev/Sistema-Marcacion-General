@@ -180,7 +180,13 @@ async function startServer() {
               updatedAt: Date.now(),
             };
             varCodeRegistry[cleanCode] = entry;
-            if (!prev || prev.hostPeerId !== entry.hostPeerId || prev.sectionId !== entry.sectionId || prev.matchId !== entry.matchId) {
+            if (
+              !prev ||
+              prev.hostPeerId !== entry.hostPeerId ||
+              JSON.stringify(prev.hostPeerIds || []) !== JSON.stringify(entry.hostPeerIds || []) ||
+              prev.sectionId !== entry.sectionId ||
+              prev.matchId !== entry.matchId
+            ) {
               writeFirestoreAppState(`var_code_${cleanCode}`, entry).catch(() => {});
             }
           }
@@ -196,6 +202,20 @@ async function startServer() {
               }
             }).catch(() => {});
           }
+        } else if (parsed.type === 'VAR_CHALLENGE_LIVE_FRAME' && parsed.matchId && parsed.frameDataUrl) {
+          const matchKey = normalizeVarMatchKey(parsed.matchId);
+          wss.clients.forEach((client) => {
+            if (client !== ws && client.readyState === WebSocket.OPEN) {
+              client.send(
+                JSON.stringify({
+                  type: 'VAR_CHALLENGE_LIVE_FRAME',
+                  matchId: matchKey,
+                  frameDataUrl: parsed.frameDataUrl,
+                  updatedAt: Number(parsed.updatedAt || Date.now()),
+                })
+              );
+            }
+          });
         } else if (parsed.type === 'VAR_FRAME' && (parsed.matchId || parsed.camCode) && parsed.camId) {
           const cleanCode = parsed.camCode ? normalizeRoomCode(String(parsed.camCode)) : '';
           const codeEntry = cleanCode ? varCodeRegistry[cleanCode] : undefined;
@@ -809,7 +829,13 @@ async function startServer() {
       updatedAt: Date.now(),
     };
     varCodeRegistry[cleanCode] = entry;
-    if (!prev || prev.hostPeerId !== entry.hostPeerId || prev.sectionId !== entry.sectionId || prev.matchId !== entry.matchId) {
+    if (
+      !prev ||
+      prev.hostPeerId !== entry.hostPeerId ||
+      JSON.stringify(prev.hostPeerIds || []) !== JSON.stringify(entry.hostPeerIds || []) ||
+      prev.sectionId !== entry.sectionId ||
+      prev.matchId !== entry.matchId
+    ) {
       writeFirestoreAppState(`var_code_${cleanCode}`, entry).catch(() => {});
     }
     res.json({ ok: true, ...entry });
