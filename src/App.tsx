@@ -26,6 +26,7 @@ import {
   initCloud, syncData, pushData, loadConfig, checkForSyncLink, resetCloudData,
   sanitizeSyncCode, extractSyncCodeFromUrl, isHttpUrl, getShareableOrigins,
   generateShortSyncCode, publishScoreSync, subscribeScoreSync,
+  onScoreHostPeerId, getActiveScoreHostPeerId,
   publishRouletteSync, subscribeRouletteSync, fetchExternalRouletteData
 } from './services/cloud';
 
@@ -86,6 +87,11 @@ export const App: React.FC = () => {
       const rawRuleta = params.get('ruleta') || params.get('roulette') || hashRuleta;
       const rawScore = params.get('syncScore') || params.get('scoreCode') || params.get('marcador') || hashScore;
       const rawGeneric = params.get('sync') || params.get('code') || hashGeneric;
+      const rawHost = params.get('host') || params.get('p') || params.get('hostPeer') || hashStr.match(/(?:^#|&)(?:host|p|hostPeer)=([^&]+)/i)?.[1] || '';
+
+      if (rawHost) {
+          try { setSyncedScoreHostHint(decodeURIComponent(rawHost)); } catch { setSyncedScoreHostHint(rawHost); }
+      }
 
       if (rawRuleta) {
           const clean = extractSyncCodeFromUrl(rawRuleta) || sanitizeSyncCode(rawRuleta);
@@ -188,6 +194,8 @@ export const App: React.FC = () => {
   const [mobileMatchTab, setMobileMatchTab] = useState<'scoring' | 'tv' | 'courts'>('scoring');
   const [showScoreSyncModal, setShowScoreSyncModal] = useState(false);
   const [syncedScoreViewCode, setSyncedScoreViewCode] = useState<string | null>(null);
+  const [syncedScoreHostHint, setSyncedScoreHostHint] = useState<string>('');
+  const [scoreHostPeerId, setScoreHostPeerId] = useState<string>('');
   const [syncedScorePayload, setSyncedScorePayload] = useState<SyncedScoreboardPayload | null>(null);
   const [scoreSyncStatus, setScoreSyncStatus] = useState<{ ok: boolean; at: string; error?: string } | null>(null);
   const [customScoreCodeInput, setCustomScoreCodeInput] = useState('');
@@ -274,16 +282,16 @@ export const App: React.FC = () => {
       });
       const unsubTeams = syncData<any>('teams', (val) => {
           if (val === null || val === undefined) {
-              const cached = localStorage.getItem('vnl_registered_teams');
-              if (cached) {
-                  try {
+              try {
+                  const cached = localStorage.getItem('vnl_registered_teams');
+                  if (cached) {
                       const parsed = JSON.parse(cached);
                       if (Array.isArray(parsed) && parsed.length > 0) {
                           setRegisteredTeams(parsed);
                           return;
                       }
-                  } catch (e) {}
-              }
+                  }
+              } catch (e) {}
               return;
           }
           const loaded = normalizeArray<Team>(val).map(team => ({
@@ -342,6 +350,20 @@ export const App: React.FC = () => {
       return () => { unsubUsers(); unsubTeams(); unsubTourneys(); unsubLive(); };
   }, [isCloudConnected]);
 
+  // --- TRACK ACTIVE SCOREBOARD P2P HOST ID ---
+  useEffect(() => {
+      const activeCode = liveMatch?.tvSettings?.scoreSyncCode || '';
+      if (!activeCode || !liveMatch?.tvSettings?.scoreSyncActive) {
+          setScoreHostPeerId('');
+          return;
+      }
+      const existing = getActiveScoreHostPeerId(activeCode);
+      if (existing) setScoreHostPeerId(existing);
+      return onScoreHostPeerId(activeCode, (hostId) => {
+          if (hostId) setScoreHostPeerId(hostId);
+      });
+  }, [liveMatch?.tvSettings?.scoreSyncCode, liveMatch?.tvSettings?.scoreSyncActive]);
+
   // --- STANDALONE SYNCED SCOREBOARD SUBSCRIBER ---
   useEffect(() => {
       if (!syncedScoreViewCode) {
@@ -357,9 +379,9 @@ export const App: React.FC = () => {
                   }
               } catch {}
           }
-      });
+      }, syncedScoreHostHint || undefined);
       return () => unsub();
-  }, [syncedScoreViewCode]);
+  }, [syncedScoreViewCode, syncedScoreHostHint]);
 
   // --- STANDALONE SYNCED ROULETTE SUBSCRIBER ---
   useEffect(() => {
@@ -4053,8 +4075,11 @@ export const App: React.FC = () => {
       {showScoreSyncModal && liveMatch && (() => {
           const activeCode = liveMatch.tvSettings?.scoreSyncCode || '';
           const isSyncOn = Boolean(liveMatch.tvSettings?.scoreSyncActive && activeCode);
-          const { sharedOrigin } = getShareableOrigins();
-          const scoreShareUrl = activeCode ? `${sharedOrigin}/?syncScore=${encodeURIComponent(activeCode)}` : '';
+          const { currentOrigin, sharedOrigin, isDevPreview } = getShareableOrigins();
+          const resolvedHost = scoreHostPeerId || (activeCode ? getActiveScoreHostPeerId(activeCode) : '');
+          const hostQuery = resolvedHost ? `&host=${encodeURIComponent(resolvedHost)}` : '';
+          const scoreShareUrl = activeCode ? `${sharedOrigin}/?syncScore=${encodeURIComponent(activeCode)}${hostQuery}` : '';
+          const localScoreUrl = activeCode ? `${currentOrigin}/?syncScore=${encodeURIComponent(activeCode)}${hostQuery}` : '';
           const apiJsonUrl = activeCode ? `${sharedOrigin}/api/sync/score/${encodeURIComponent(activeCode)}` : '';
           const iframeCode = activeCode
               ? `<iframe src="${scoreShareUrl}" style="width:100%;height:340px;border:0;background:#060913;" allow="autoplay"></iframe>`
@@ -4063,7 +4088,10 @@ export const App: React.FC = () => {
           const publishNow = (codeToUse: string, matchObj: LiveMatchState, webhookOverride?: string) => {
               const payload = buildScoreSyncPayload(matchObj, codeToUse);
               publishScoreSync(codeToUse, payload, webhookOverride ?? matchObj.tvSettings?.scoreWebhookUrl)
-                  .then((res) => setScoreSyncStatus({ ok: res.ok, at: new Date().toLocaleTimeString(), error: res.error }))
+                  .then((res) => {
+                      if (res.hostPeerId) setScoreHostPeerId(res.hostPeerId);
+                      setScoreSyncStatus({ ok: res.ok, at: new Date().toLocaleTimeString(), error: res.error });
+                  })
                   .catch((err: any) => setScoreSyncStatus({ ok: false, at: new Date().toLocaleTimeString(), error: err?.message || 'Error' }));
           };
 
@@ -4324,7 +4352,7 @@ export const App: React.FC = () => {
 
                               <div className="grid grid-cols-2 gap-2">
                                   <a
-                                      href={scoreShareUrl}
+                                      href={isDevPreview ? localScoreUrl : scoreShareUrl}
                                       target="_blank"
                                       rel="noopener noreferrer"
                                       className="py-2.5 px-3 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-100 text-xs font-bold uppercase text-center min-h-[42px] flex items-center justify-center"

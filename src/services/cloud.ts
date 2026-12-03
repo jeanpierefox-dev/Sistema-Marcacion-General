@@ -528,62 +528,140 @@ const lastScoreSyncSignature: Record<string, string> = {};
 
 interface ScorePeerPublisher {
   peer: Peer;
+  hostPeerId: string;
   connections: Set<DataConnection>;
   latestPayload: any;
 }
 const scorePeerPublishers: Record<string, ScorePeerPublisher> = {};
+const scoreHostListeners: Record<string, Set<(hostId: string) => void>> = {};
 
-const broadcastToScorePeer = (cleanCode: string, payload: any) => {
-  if (typeof window === 'undefined' || !cleanCode) return;
+export const onScoreHostPeerId = (code: string, cb: (hostId: string) => void): (() => void) => {
+  const cleanCode = sanitizeSyncCode(code);
+  if (!cleanCode) return () => {};
+  if (!scoreHostListeners[cleanCode]) scoreHostListeners[cleanCode] = new Set();
+  scoreHostListeners[cleanCode].add(cb);
   const existing = scorePeerPublishers[cleanCode];
-  if (existing) {
+  if (existing?.hostPeerId) cb(existing.hostPeerId);
+  return () => {
+    scoreHostListeners[cleanCode]?.delete(cb);
+  };
+};
+
+export const getActiveScoreHostPeerId = (code: string): string => {
+  const cleanCode = sanitizeSyncCode(code);
+  return (cleanCode && scorePeerPublishers[cleanCode]?.hostPeerId) || '';
+};
+
+const notifyScoreHostListeners = (cleanCode: string, hostId: string) => {
+  scoreHostListeners[cleanCode]?.forEach((cb) => {
+    try { cb(hostId); } catch {}
+  });
+};
+
+// Shared lightweight WebSocket publisher for /ws
+let sharedSyncWs: WebSocket | null = null;
+let sharedSyncWsConnecting = false;
+const getPublisherWs = (): WebSocket | null => {
+  if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return null;
+  if (sharedSyncWs && sharedSyncWs.readyState === WebSocket.OPEN) return sharedSyncWs;
+  if (sharedSyncWsConnecting) return null;
+  try {
+    sharedSyncWsConnecting = true;
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+    sharedSyncWs = ws;
+    ws.onopen = () => { sharedSyncWsConnecting = false; };
+    ws.onclose = () => {
+      sharedSyncWsConnecting = false;
+      if (sharedSyncWs === ws) sharedSyncWs = null;
+    };
+    ws.onerror = () => { sharedSyncWsConnecting = false; };
+  } catch {
+    sharedSyncWsConnecting = false;
+  }
+  return sharedSyncWs;
+};
+
+const broadcastToScorePeer = (cleanCode: string, payload: any): string => {
+  if (typeof window === 'undefined' || !cleanCode) return '';
+  const existing = scorePeerPublishers[cleanCode];
+  if (existing && !existing.peer.destroyed) {
     existing.latestPayload = payload;
     existing.connections.forEach((conn) => {
       try {
         if (conn.open) conn.send({ type: 'SCORE_SYNC', data: payload });
       } catch {}
     });
-    return;
+    return existing.hostPeerId;
   }
 
   try {
-    const peerId = getScorePeerId(cleanCode);
-    const peer = new Peer(peerId, PEER_CONFIG);
+    const peer = new Peer(PEER_CONFIG);
     const entry: ScorePeerPublisher = {
       peer,
+      hostPeerId: '',
       connections: new Set(),
       latestPayload: payload,
     };
     scorePeerPublishers[cleanCode] = entry;
 
+    peer.on('open', (id) => {
+      entry.hostPeerId = id;
+      if (entry.latestPayload) {
+        entry.latestPayload = { ...entry.latestPayload, hostPeerId: id };
+      }
+      notifyScoreHostListeners(cleanCode, id);
+      // Push updated hostPeerId to server room so subscribers can discover it by code
+      const { currentOrigin, sharedOrigin } = getShareableOrigins();
+      Array.from(new Set([currentOrigin, sharedOrigin].filter(Boolean))).forEach((origin) => {
+        if (!entry.latestPayload) return;
+        fetch(`${origin}/api/sync/score/${encodeURIComponent(cleanCode)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Skip-Firestore': '1' },
+          body: JSON.stringify(entry.latestPayload),
+        }).catch(() => {});
+      });
+    });
+
     peer.on('connection', (conn) => {
       entry.connections.add(conn);
-      conn.on('open', () => {
+      const sendLatest = () => {
         try {
-          if (entry.latestPayload) {
+          if (conn.open && entry.latestPayload) {
             conn.send({ type: 'SCORE_SYNC', data: entry.latestPayload });
           }
         } catch {}
+      };
+      conn.on('open', sendLatest);
+      conn.on('data', (msg: any) => {
+        if (msg?.type === 'REQUEST_SCORE') {
+          sendLatest();
+        }
       });
       conn.on('close', () => entry.connections.delete(conn));
       conn.on('error', () => entry.connections.delete(conn));
     });
 
-    peer.on('error', (err: any) => {
-      if (err?.type === 'unavailable-id') {
-        // Another tab on this device/code already hosts this Peer ID; clean up without disturbing
-        try { peer.destroy(); } catch {}
+    peer.on('disconnected', () => {
+      if (!peer.destroyed) {
+        try { peer.reconnect(); } catch {}
+      }
+    });
+
+    peer.on('error', () => {
+      if (peer.destroyed) {
         delete scorePeerPublishers[cleanCode];
       }
     });
   } catch {}
+  return '';
 };
 
 export const publishScoreSync = async (
   code: string,
   payload: any,
   webhookUrl?: string
-): Promise<{ ok: boolean; error?: string }> => {
+): Promise<{ ok: boolean; error?: string; hostPeerId?: string }> => {
   const cleanCode = sanitizeSyncCode(code);
   if (!cleanCode) return { ok: false, error: 'Código inválido' };
   const docId = `score_sync_${cleanCode}`;
@@ -596,16 +674,20 @@ export const publishScoreSync = async (
   };
   delete contentWithoutTs.updatedAt;
   const sig = JSON.stringify(contentWithoutTs);
+
+  const hostPeerId = broadcastToScorePeer(cleanCode, {
+    ...contentWithoutTs,
+    updatedAt: payload?.updatedAt || Date.now(),
+  });
+
   const safePayload = {
     ...contentWithoutTs,
+    ...(hostPeerId ? { hostPeerId } : {}),
     updatedAt: payload?.updatedAt || Date.now(),
   };
 
-  // Ensure PeerJS publisher is always alive even if score values haven't changed since last call
-  broadcastToScorePeer(cleanCode, safePayload);
-
   if (lastScoreSyncSignature[cleanCode] === sig) {
-    return { ok: true };
+    return { ok: true, hostPeerId };
   }
   lastScoreSyncSignature[cleanCode] = sig;
 
@@ -616,6 +698,13 @@ export const publishScoreSync = async (
       ch.close();
     }
   } catch {}
+
+  const ws = getPublisherWs();
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    try {
+      ws.send(JSON.stringify({ type: 'SYNC_SCORE', code: cleanCode, data: safePayload }));
+    } catch {}
+  }
 
   const { currentOrigin, sharedOrigin } = getShareableOrigins();
   const postOrigins = Array.from(new Set([currentOrigin, sharedOrigin].filter(Boolean)));
@@ -630,32 +719,41 @@ export const publishScoreSync = async (
   });
 
   if (webhookUrl && isHttpUrl(webhookUrl)) {
-    try {
-      fetch(webhookUrl.trim(), {
+    const trimmedHook = webhookUrl.trim();
+    // Server-side proxy avoids CORS blocks on external websites
+    if (currentOrigin) {
+      fetch(`${currentOrigin}/api/sync/push-external`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(safePayload),
+        body: JSON.stringify({ targetUrl: trimmedHook, payload: safePayload }),
       }).catch(() => {});
-    } catch {}
+    }
   }
 
-  try {
-    await pushData(docId, safePayload);
-    return { ok: true };
-  } catch (err: any) {
-    return { ok: false, error: err?.message || 'Error al sincronizar en Firestore' };
-  }
+  // Push to Firestore silently in background when quota is available; do not block live sync status
+  pushData(docId, safePayload).catch(() => {});
+  return { ok: true, hostPeerId };
 };
 
-export const subscribeScoreSync = <T>(code: string, onData: (data: T | null) => void): (() => void) => {
+export const subscribeScoreSync = <T>(
+  code: string,
+  onData: (data: T | null) => void,
+  hostPeerIdHint?: string
+): (() => void) => {
   const cleanCode = sanitizeSyncCode(code);
   const rawId = (code || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
   if (!cleanCode && !rawId) return () => {};
   let active = true;
   let lastTs = 0;
+  let discoveredHostPeerId = (hostPeerIdHint || '').trim();
+  let connectToHostFn: ((targetId: string) => void) | null = null;
 
   const deliver = (candidate: any) => {
     if (!active || !candidate || typeof candidate !== 'object' || candidate.error) return;
+    if (candidate.hostPeerId && typeof candidate.hostPeerId === 'string' && candidate.hostPeerId !== discoveredHostPeerId) {
+      discoveredHostPeerId = candidate.hostPeerId;
+      connectToHostFn?.(discoveredHostPeerId);
+    }
     const rawTs = candidate.updatedAt;
     const ts = typeof rawTs === 'number' ? rawTs : (rawTs ? Date.parse(String(rawTs)) || 0 : 0);
     if (ts && ts < lastTs) return;
@@ -681,6 +779,28 @@ export const subscribeScoreSync = <T>(code: string, onData: (data: T | null) => 
       ch = new BroadcastChannel(`jsport_score_${cleanCode}`);
       ch.onmessage = (ev) => {
         if (ev.data) deliver(ev.data);
+      };
+    }
+  } catch {}
+
+  let ws: WebSocket | null = null;
+  try {
+    if (typeof window !== 'undefined' && typeof WebSocket !== 'undefined' && cleanCode) {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      ws.onopen = () => {
+        try {
+          ws?.send(JSON.stringify({ type: 'SUBSCRIBE_SCORE', code: cleanCode }));
+        } catch {}
+      };
+      ws.onmessage = (ev) => {
+        if (!active || !ev.data) return;
+        try {
+          const parsed = JSON.parse(String(ev.data));
+          if (parsed?.type === 'SYNC_SCORE' && sanitizeSyncCode(parsed.code || '') === cleanCode && parsed.data) {
+            deliver(parsed.data);
+          }
+        } catch {}
       };
     }
   } catch {}
@@ -711,21 +831,31 @@ export const subscribeScoreSync = <T>(code: string, onData: (data: T | null) => 
     });
   };
   fetchLatest();
-  const pollTimer = setInterval(fetchLatest, 2500);
+  const pollTimer = setInterval(fetchLatest, 2000);
 
-  // Cross-origin P2P WebRTC DataChannel subscriber (works across any external webpage/domain without Firestore quota)
+  // Cross-origin P2P WebRTC DataChannel subscriber (atraviesa páginas externas / iframes / ais-pre <-> ais-dev)
   let subscriberPeer: Peer | null = null;
   let activeConn: DataConnection | null = null;
+  let connectedTargetId = '';
   let peerRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
   if (typeof window !== 'undefined' && cleanCode) {
-    const targetPeerId = getScorePeerId(cleanCode);
-    const connectToPublisher = () => {
+    const connectToPublisher = (explicitId?: string) => {
       if (!active || !subscriberPeer || subscriberPeer.destroyed) return;
-      if (activeConn && activeConn.open) return;
+      const targetPeerId = explicitId || discoveredHostPeerId || getScorePeerId(cleanCode);
+      if (!targetPeerId) return;
+      if (activeConn && activeConn.open && connectedTargetId === targetPeerId) return;
+      if (activeConn && connectedTargetId !== targetPeerId) {
+        try { activeConn.close(); } catch {}
+        activeConn = null;
+      }
+      connectedTargetId = targetPeerId;
       try {
         const conn = subscriberPeer.connect(targetPeerId, { reliable: true });
         activeConn = conn;
+        conn.on('open', () => {
+          try { conn.send({ type: 'REQUEST_SCORE', code: cleanCode }); } catch {}
+        });
         conn.on('data', (msg: any) => {
           if (msg && msg.type === 'SCORE_SYNC' && msg.data) {
             deliver(msg.data);
@@ -737,7 +867,7 @@ export const subscribeScoreSync = <T>(code: string, onData: (data: T | null) => 
           if (activeConn === conn) activeConn = null;
           if (active) {
             if (peerRetryTimer) clearTimeout(peerRetryTimer);
-            peerRetryTimer = setTimeout(connectToPublisher, 3000);
+            peerRetryTimer = setTimeout(() => connectToPublisher(), 3000);
           }
         });
         conn.on('error', () => {
@@ -745,6 +875,7 @@ export const subscribeScoreSync = <T>(code: string, onData: (data: T | null) => 
         });
       } catch {}
     };
+    connectToHostFn = connectToPublisher;
 
     try {
       subscriberPeer = new Peer(PEER_CONFIG);
@@ -754,7 +885,7 @@ export const subscribeScoreSync = <T>(code: string, onData: (data: T | null) => 
       subscriberPeer.on('error', () => {
         if (active) {
           if (peerRetryTimer) clearTimeout(peerRetryTimer);
-          peerRetryTimer = setTimeout(connectToPublisher, 3500);
+          peerRetryTimer = setTimeout(() => connectToPublisher(), 3500);
         }
       });
     } catch {}
@@ -767,6 +898,7 @@ export const subscribeScoreSync = <T>(code: string, onData: (data: T | null) => 
     unsubPrefixed();
     unsubDirect();
     try { ch?.close(); } catch {}
+    try { ws?.close(); } catch {}
     try { es?.close(); } catch {}
     try { activeConn?.close(); } catch {}
     try { subscriberPeer?.destroy(); } catch {}

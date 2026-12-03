@@ -1,7 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Peer } from 'peerjs';
 import { LiveMatchState, Team, Tournament, VarChallengeState } from '../types';
-import { PEER_CONFIG, getVarPeerId, getVarDirectUrl } from '../constants/peerConfig';
+import {
+  PEER_CONFIG,
+  generateVarConnectCode,
+  getVarCodePeerId,
+  getVarDirectUrl,
+  getVarRelayOrigins,
+  normalizeVarMatchKey,
+  probeSharedOriginAvailable,
+} from '../constants/peerConfig';
 import { QRCodeSVG } from 'qrcode.react';
 
 interface VARConsoleProps {
@@ -33,6 +41,8 @@ interface AddedCamera {
   stream?: MediaStream;
   peerId?: string;
   deviceId?: string;
+  transmitterId?: string;
+  relayLastSeen?: number;
 }
 
 interface RecordedFrame {
@@ -150,6 +160,11 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   const [usbDevices, setUsbDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedUsbDeviceId, setSelectedUsbDeviceId] = useState<string>('');
   const [cameraModalError, setCameraModalError] = useState<string | null>(null);
+  const [cameraModalSuccess, setCameraModalSuccess] = useState<string | null>(null);
+  const [varHostPeerId, setVarHostPeerId] = useState<string>('');
+  const [varConnectCode, setVarConnectCode] = useState<string>('');
+  const [wirelessConnectTab, setWirelessConnectTab] = useState<'code' | 'qr'>('code');
+  const [sharedOriginAvailable, setSharedOriginAvailable] = useState<boolean>(false);
 
   // Cámaras agregadas por sección
   const [addedCameras, setAddedCameras] = useState<AddedCamera[]>([]);
@@ -157,6 +172,9 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   addedCamerasRef.current = addedCameras;
 
   const peerRef = useRef<Peer | null>(null);
+  const codePeersRef = useRef<Map<string, Peer>>(new Map());
+  const attachPeerListenersRef = useRef<((p: Peer) => void) | null>(null);
+  const wsSendRef = useRef<((msg: any) => void) | null>(null);
   const selectionStartRef = useRef<{ x: number; y: number } | null>(null);
 
   // Búfer Continuo de 5 Minutos por cada cámara/ángulo (Máx 1200 frames a 4 fps = 5 min)
@@ -178,30 +196,143 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // 1. Iniciar Receptor WebRTC único para recibir cámaras inalámbricas y ubicarlas en su sección
+  // 1. Iniciar Receptor Híbrido sin colisiones (PeerJS ID efímero + Códigos de Conexión + DataChannel + WebSocket /ws + Relay HTTP)
   useEffect(() => {
-    const peerId = getVarPeerId(match.matchId);
+    const matchKey = normalizeVarMatchKey(match.matchId);
+    const relayOrigins = getVarRelayOrigins(false);
+    let mounted = true;
     let peer: Peer | null = null;
-    try {
-      peer = new Peer(peerId, PEER_CONFIG);
-      peerRef.current = peer;
+    let peerRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    let hostHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
-      peer.on('call', (call) => {
-        call.answer(new MediaStream());
+    probeSharedOriginAvailable().then((ok) => {
+      if (mounted) setSharedOriginAvailable(ok);
+    });
+
+    const pushFrameToBuffer = (camId: string, frameDataUrl: string) => {
+      if (!frameDataUrl || !frameDataUrl.startsWith('data:image/')) return;
+      if (!buffersRef.current[camId]) buffersRef.current[camId] = [];
+      const list = buffersRef.current[camId];
+      const last = list[list.length - 1];
+      if (last && last.dataUrl === frameDataUrl) return;
+      list.push({ timestamp: Date.now(), dataUrl: frameDataUrl });
+      if (list.length > MAX_BUFFER_FRAMES) list.shift();
+    };
+
+    const upsertWirelessRelayCam = (
+      txId: string,
+      sectionRaw: string | undefined,
+      labelRaw: string | undefined,
+      frameDataUrl?: string
+    ) => {
+      const metaSection = normalizeSectionId(sectionRaw);
+      const camId = `cam_tx_${txId}`;
+      const existing = addedCamerasRef.current.find((c) => c.id === camId);
+      const hasLiveWebRtc = Boolean(existing?.stream && existing.stream.active);
+
+      if (frameDataUrl && !hasLiveWebRtc) {
+        pushFrameToBuffer(camId, frameDataUrl);
+      }
+
+      const cleanRawLabel = (labelRaw || '').trim();
+      const now = Date.now();
+
+      setAddedCameras((prev) => {
+        const idx = prev.findIndex((c) => c.id === camId);
+        if (idx >= 0) {
+          const cur = prev[idx];
+          const nextLabel =
+            cleanRawLabel && cleanRawLabel !== 'Cámara Celular VAR' ? cleanRawLabel : cur.label;
+          if (cur.sectionId === metaSection && cur.label === nextLabel) {
+            cur.relayLastSeen = now;
+            return prev;
+          }
+          const updated = [...prev];
+          updated[idx] = {
+            ...cur,
+            sectionId: metaSection,
+            label: nextLabel,
+            relayLastSeen: now,
+          };
+          return updated;
+        }
+
+        const sectionCount = prev.filter((c) => c.sectionId === metaSection).length;
+        const secDef = CHALLENGE_SECTIONS.find((s) => s.id === metaSection);
+        const camLabel =
+          cleanRawLabel && cleanRawLabel !== 'Cámara Celular VAR'
+            ? cleanRawLabel
+            : `${secDef?.label || 'Cámara'} #${sectionCount + 1}`;
+
+        if (!buffersRef.current[camId]) buffersRef.current[camId] = [];
+        setCameraModalError(null);
+        setCameraModalSuccess(`✅ Conectada: ${camLabel}`);
+
+        return [
+          ...prev,
+          {
+            id: camId,
+            sectionId: metaSection,
+            label: camLabel,
+            kind: 'wireless',
+            transmitterId: txId,
+            relayLastSeen: now,
+          },
+        ];
+      });
+    };
+
+    const registerHostPeerId = (hostId: string) => {
+      relayOrigins.forEach((origin) => {
+        fetch(`${origin}/api/var/host/${encodeURIComponent(matchKey)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ hostPeerId: hostId }),
+        }).catch(() => {});
+      });
+    };
+
+    const attachInboundPeerHandlers = (targetPeer: Peer) => {
+      // Recibir transmisión de frames por DataChannel PeerJS
+      targetPeer.on('connection', (conn) => {
+        conn.on('data', (raw: any) => {
+          if (!mounted || !raw) return;
+          if (raw.type === 'VAR_FRAME' && raw.camId) {
+            upsertWirelessRelayCam(raw.camId, raw.sectionId, raw.label, raw.frameDataUrl);
+          }
+        });
+      });
+
+      // Recibir video 30fps por MediaCall WebRTC
+      targetPeer.on('call', (call) => {
+        try {
+          call.answer();
+        } catch {
+          try {
+            call.answer(new MediaStream());
+          } catch {}
+        }
+
+        const txId =
+          typeof call.metadata?.transmitterId === 'string' && call.metadata.transmitterId.trim()
+            ? call.metadata.transmitterId.trim()
+            : call.peer;
+        const camId = `cam_tx_${txId}`;
+
         call.on('stream', (remoteStream) => {
+          if (!mounted) return;
           const metaSection = normalizeSectionId(
             typeof call.metadata?.section === 'string' ? call.metadata.section : undefined
           );
           setAddedCameras((prev) => {
-            const existingIdx = prev.findIndex((c) => c.peerId === call.peer);
+            const existingIdx = prev.findIndex((c) => c.id === camId || c.peerId === call.peer);
             const sectionCount = prev.filter((c) => c.sectionId === metaSection).length;
             const rawLabel = typeof call.metadata?.label === 'string' ? call.metadata.label.trim() : '';
             const secDef = CHALLENGE_SECTIONS.find((s) => s.id === metaSection);
             const camLabel =
               rawLabel && rawLabel !== 'Cámara Celular VAR'
                 ? rawLabel
-                : `${secDef?.label || 'Cámara'} #${sectionCount + 2}`;
-            const camId = existingIdx >= 0 ? prev[existingIdx].id : `cam_peer_${call.peer}`;
+                : `${secDef?.label || 'Cámara'} #${sectionCount + 1}`;
 
             if (!buffersRef.current[camId]) {
               buffersRef.current[camId] = [];
@@ -214,35 +345,218 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
               kind: 'wireless',
               stream: remoteStream,
               peerId: call.peer,
+              transmitterId: txId,
+              relayLastSeen: Date.now(),
             };
+
+            setCameraModalError(null);
+            setCameraModalSuccess(`✅ Conectada: ${camLabel}`);
 
             if (existingIdx >= 0) {
               const updated = [...prev];
-              updated[existingIdx] = newEntry;
+              updated[existingIdx] = { ...prev[existingIdx], ...newEntry };
               return updated;
             }
             return [...prev, newEntry];
           });
         });
 
-        call.on('close', () => {
-          setAddedCameras((prev) => prev.filter((c) => c.peerId !== call.peer));
+        const handleCallDrop = () => {
+          setAddedCameras((prev) =>
+            prev
+              .map((c) => {
+                if (c.peerId !== call.peer) return c;
+                const hasRecentRelay = c.relayLastSeen && Date.now() - c.relayLastSeen < 6000;
+                if (hasRecentRelay) {
+                  return { ...c, stream: undefined };
+                }
+                return null;
+              })
+              .filter(Boolean) as AddedCamera[]
+          );
+        };
+
+        call.on('close', handleCallDrop);
+        call.on('error', handleCallDrop);
+      });
+    };
+
+    attachPeerListenersRef.current = attachInboundPeerHandlers;
+
+    const initPeer = () => {
+      if (!mounted) return;
+      if (peer) {
+        try {
+          peer.destroy();
+        } catch {}
+        peer = null;
+      }
+
+      try {
+        peer = new Peer(PEER_CONFIG);
+        peerRef.current = peer;
+
+        peer.on('open', (assignedId) => {
+          if (!mounted) return;
+          setVarHostPeerId(assignedId);
+          registerHostPeerId(assignedId);
+          if (hostHeartbeatTimer) clearInterval(hostHeartbeatTimer);
+          hostHeartbeatTimer = setInterval(() => registerHostPeerId(assignedId), 15000);
         });
-      });
 
-      peer.on('error', (err) => {
-        console.warn('PeerJS receptor en VARConsole:', err?.type || err);
-      });
-    } catch (e) {
-      console.error('Error al iniciar PeerJS en VARConsole:', e);
-    }
+        attachInboundPeerHandlers(peer);
 
-    return () => {
+        peer.on('disconnected', () => {
+          if (mounted && peer && !peer.destroyed) {
+            try {
+              peer.reconnect();
+            } catch {}
+          }
+        });
+
+        peer.on('error', () => {
+          if (mounted) {
+            if (peerRetryTimer) clearTimeout(peerRetryTimer);
+            peerRetryTimer = setTimeout(initPeer, 3500);
+          }
+        });
+      } catch {}
+    };
+
+    initPeer();
+
+    // Canal local rápido entre pestañas (BroadcastChannel)
+    let bc: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel(`jsport_var_${matchKey}`);
+        bc.onmessage = (ev) => {
+          const d = ev.data;
+          if (d?.type === 'VAR_FRAME' && d?.camId) {
+            upsertWirelessRelayCam(d.camId, d.sectionId, d.label, d.frameDataUrl);
+          }
+        };
+      }
+    } catch {}
+
+    // Canal WebSocket /ws de baja latencia
+    let ws: WebSocket | null = null;
+    try {
+      if (typeof window !== 'undefined' && typeof WebSocket !== 'undefined') {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+        wsSendRef.current = (msg: any) => {
+          try {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify(msg));
+            }
+          } catch {}
+        };
+        ws.onmessage = (ev) => {
+          if (!mounted || !ev.data) return;
+          try {
+            const msg = JSON.parse(String(ev.data));
+            const payload = msg?.camera || msg;
+            if (
+              msg?.type === 'VAR_FRAME' &&
+              payload?.camId &&
+              (!msg.matchId || normalizeVarMatchKey(msg.matchId) === matchKey)
+            ) {
+              upsertWirelessRelayCam(payload.camId, payload.sectionId, payload.label, payload.frameDataUrl);
+            }
+          } catch {}
+        };
+      }
+    } catch {}
+
+    // Canal Relay HTTP cross-origin
+    let pollInFlight = false;
+    const pollRelay = async () => {
+      if (!mounted || pollInFlight) return;
+      pollInFlight = true;
+      try {
+        const responses = await Promise.all(
+          relayOrigins.map((origin) =>
+            fetch(`${origin}/api/var/cameras/${encodeURIComponent(matchKey)}`, { cache: 'no-store' })
+              .then((r) => (r.ok ? r.json() : null))
+              .catch(() => null)
+          )
+        );
+        if (!mounted) return;
+        const mergedByTx = new Map<string, any>();
+        let anyOriginSucceeded = false;
+        responses.forEach((resp) => {
+          if (resp && resp.ok && Array.isArray(resp.cameras)) {
+            anyOriginSucceeded = true;
+            resp.cameras.forEach((cam: any) => {
+              if (!cam?.camId) return;
+              const prev = mergedByTx.get(cam.camId);
+              if (!prev || (cam.updatedAt || 0) >= (prev.updatedAt || 0)) {
+                mergedByTx.set(cam.camId, cam);
+              }
+            });
+          }
+        });
+
+        mergedByTx.forEach((cam) => {
+          upsertWirelessRelayCam(cam.camId, cam.sectionId, cam.label, cam.frameDataUrl);
+        });
+
+        if (anyOriginSucceeded) {
+          const now = Date.now();
+          setAddedCameras((prev) => {
+            const next = prev.filter((c) => {
+              if (c.kind !== 'wireless') return true;
+              if (c.stream && c.stream.active) return true;
+              const txKey = c.transmitterId || c.id.replace(/^cam_tx_/, '');
+              if (mergedByTx.has(txKey)) return true;
+              return Boolean(c.relayLastSeen && now - c.relayLastSeen < 16000);
+            });
+            return next.length === prev.length ? prev : next;
+          });
+        }
+      } finally {
+        pollInFlight = false;
+      }
+    };
+
+    pollRelay();
+    const relayPollTimer = setInterval(pollRelay, 350);
+
+    const handleBeforeUnload = () => {
       if (peer) {
         try {
           peer.destroy();
         } catch {}
       }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+
+    return () => {
+      mounted = false;
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      clearInterval(relayPollTimer);
+      if (hostHeartbeatTimer) clearInterval(hostHeartbeatTimer);
+      if (peerRetryTimer) clearTimeout(peerRetryTimer);
+      try {
+        bc?.close();
+      } catch {}
+      try {
+        ws?.close();
+      } catch {}
+      wsSendRef.current = null;
+      attachPeerListenersRef.current = null;
+      if (peer) {
+        try {
+          peer.destroy();
+        } catch {}
+      }
+      codePeersRef.current.forEach((cp) => {
+        try {
+          cp.destroy();
+        } catch {}
+      });
+      codePeersRef.current.clear();
       addedCamerasRef.current.forEach((c) => {
         if (c.stream && (c.kind === 'usb' || c.kind === 'screen')) {
           try {
@@ -253,29 +567,110 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     };
   }, [match.matchId]);
 
+  const hasConnectedCameras = addedCameras.length > 0;
+
+  // Auto-seleccionar la cámara agregada y quitar la selección de simulación cuando el usuario se conecta
+  useEffect(() => {
+    if (addedCameras.length > 0) {
+      const stillExists = addedCameras.some((c) => c.id === selectedCamId);
+      if (!stillExists) {
+        const preferred = addedCameras[addedCameras.length - 1];
+        setSelectedCamId(preferred.id);
+        setActiveSectionId(preferred.sectionId);
+      }
+    } else {
+      const isBuiltin = CHALLENGE_SECTIONS.some((s) => s.id === selectedCamId);
+      if (!isBuiltin) {
+        setSelectedCamId(activeSectionId);
+      }
+    }
+  }, [addedCameras, selectedCamId, activeSectionId]);
+
   const getCamerasForSection = useCallback(
     (sectionId: ChallengeSectionId) => {
+      const extras = addedCameras.filter((c) => c.sectionId === sectionId);
+      // En cuanto haya cámaras agregadas/conectadas, se quitan todos los videos de simulación
+      if (addedCameras.length > 0) {
+        return extras;
+      }
       const secDef = CHALLENGE_SECTIONS.find((s) => s.id === sectionId)!;
       const baseCam = {
         id: secDef.id,
         sectionId: secDef.id,
-        label: `${secDef.label} · Principal`,
+        label: `${secDef.label} · Simulación`,
         kind: 'builtin' as const,
       };
-      const extras = addedCameras.filter((c) => c.sectionId === sectionId);
-      return [baseCam, ...extras];
+      return [baseCam];
     },
     [addedCameras]
   );
 
-  // Abrir modal de cámara para UNA sección específica
-  const openAddCameraForSection = async (sectionId: ChallengeSectionId) => {
+  const registerCameraConnectCode = useCallback(
+    (code: string, sectionId: ChallengeSectionId, label: string, ensurePeer = true) => {
+      if (!code) return;
+      const matchKey = normalizeVarMatchKey(match.matchId);
+      const body = {
+        code,
+        matchId: matchKey,
+        sectionId,
+        label,
+        hostPeerId: varHostPeerId || '',
+      };
+
+      getVarRelayOrigins(false).forEach((origin) => {
+        fetch(`${origin}/api/var/code/${encodeURIComponent(code)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }).catch(() => {});
+      });
+
+      wsSendRef.current?.({ type: 'VAR_REGISTER_CODE', ...body });
+
+      if (ensurePeer && !codePeersRef.current.has(code)) {
+        const peerIdForCode = getVarCodePeerId(code);
+        if (peerIdForCode) {
+          try {
+            if (codePeersRef.current.size >= 8) {
+              const oldestKey = codePeersRef.current.keys().next().value;
+              if (oldestKey) {
+                const oldPeer = codePeersRef.current.get(oldestKey);
+                try {
+                  oldPeer?.destroy();
+                } catch {}
+                codePeersRef.current.delete(oldestKey);
+              }
+            }
+            const codePeer = new Peer(peerIdForCode, PEER_CONFIG);
+            codePeersRef.current.set(code, codePeer);
+            attachPeerListenersRef.current?.(codePeer);
+            codePeer.on('error', () => {
+              // Ignorar silenciosamente si el ID ya estaba tomado; el canal /api/var/code + varHostPeerId cubre la conexión
+            });
+          } catch {}
+        }
+      }
+    },
+    [match.matchId, varHostPeerId]
+  );
+
+  // Abrir modal de cámara para UNA sección específica (con código de conexión en tiempo real)
+  const openAddCameraForSection = async (sectionId: ChallengeSectionId, slotNumber?: number) => {
     const secDef = CHALLENGE_SECTIONS.find((s) => s.id === sectionId)!;
-    const countInSection = getCamerasForSection(sectionId).length + 1;
+    const realCountInSection = addedCameras.filter((c) => c.sectionId === sectionId).length + 1;
+    const targetNum = slotNumber || realCountInSection;
+    const initialLabel = `${secDef.label} - Cám ${targetNum}`;
+    const newCode = generateVarConnectCode('CAM');
+
     setModalSectionId(sectionId);
-    setNewCameraName(`${secDef.label} - Cám ${countInSection}`);
+    setNewCameraName(initialLabel);
+    setVarConnectCode(newCode);
     setCameraModalError(null);
+    setCameraModalSuccess(null);
     setCopiedLink(false);
+
+    registerCameraConnectCode(newCode, sectionId, initialLabel, true);
+
     try {
       if (navigator.mediaDevices?.enumerateDevices) {
         const devices = await navigator.mediaDevices.enumerateDevices();
@@ -288,60 +683,149 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     } catch {}
   };
 
-  // Agregar cámara USB / Webcam a la sección seleccionada
+  useEffect(() => {
+    if (!modalSectionId || !varConnectCode) return;
+    const secDef = CHALLENGE_SECTIONS.find((s) => s.id === modalSectionId);
+    const labelToSync = newCameraName.trim() || `${secDef?.label || 'Cámara'} - Cám`;
+    const timer = setTimeout(() => {
+      registerCameraConnectCode(varConnectCode, modalSectionId, labelToSync, false);
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [modalSectionId, varConnectCode, newCameraName, varHostPeerId, registerCameraConnectCode]);
+
+  // Agregar cámara del propio celular (Trasera o Frontal) directamente al desafío
+  const handleAddDeviceCamera = async (preferredFacing: 'environment' | 'user') => {
+    if (!modalSectionId) return;
+    setCameraModalError(null);
+    setCameraModalSuccess(null);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraModalError('Tu navegador no permite acceso a la cámara. Verifica usar HTTPS.');
+      return;
+    }
+
+    const attempts: MediaStreamConstraints[] = [
+      { video: { facingMode: { exact: preferredFacing }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+      { video: { facingMode: preferredFacing, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+      { video: { facingMode: preferredFacing }, audio: false },
+      { video: true, audio: false },
+    ];
+
+    let stream: MediaStream | null = null;
+    for (const constraints of attempts) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        if (stream) break;
+      } catch {}
+    }
+
+    if (!stream) {
+      setCameraModalError('No se pudo activar la cámara del celular. Autoriza los permisos en el navegador.');
+      return;
+    }
+
+    const countInSection = addedCameras.filter((c) => c.sectionId === modalSectionId).length + 1;
+    const facingTag = preferredFacing === 'environment' ? 'Trasera' : 'Frontal';
+    const cleanLabel = newCameraName.trim() || `Celular ${facingTag} ${countInSection}`;
+    const camId = `cam_mob_${modalSectionId}_${Date.now()}`;
+    buffersRef.current[camId] = [];
+
+    setAddedCameras((prev) => [
+      ...prev,
+      {
+        id: camId,
+        sectionId: modalSectionId,
+        label: cleanLabel,
+        kind: 'usb',
+        stream,
+      },
+    ]);
+    setSelectedCamId(camId);
+    setActiveSectionId(modalSectionId);
+    setCameraModalSuccess(`✅ Conectada: ${cleanLabel}`);
+    const secDef = CHALLENGE_SECTIONS.find((s) => s.id === modalSectionId);
+    setNewCameraName(`${secDef?.label || 'Cámara'} - Cám ${countInSection + 1}`);
+
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      setUsbDevices(devices.filter((d) => d.kind === 'videoinput'));
+    } catch {}
+  };
+
+  // Agregar cámara USB / Webcam a la sección seleccionada (con fallback de resolución compatible)
   const handleAddUsbCamera = async () => {
     if (!modalSectionId) return;
     setCameraModalError(null);
+    setCameraModalSuccess(null);
     if (!navigator.mediaDevices?.getUserMedia) {
       setCameraModalError('Tu navegador no permite acceso a cámaras USB locales.');
       return;
     }
+
+    const attempts: MediaStreamConstraints[] = selectedUsbDeviceId
+      ? [
+          { video: { deviceId: { exact: selectedUsbDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+          { video: { deviceId: { ideal: selectedUsbDeviceId } }, audio: false },
+          { video: true, audio: false },
+        ]
+      : [
+          { video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+          { video: true, audio: false },
+        ];
+
+    let stream: MediaStream | null = null;
+    for (const constraints of attempts) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        if (stream) break;
+      } catch {}
+    }
+
+    if (!stream) {
+      setCameraModalError('No se pudo abrir la cámara USB seleccionada. Verifica permisos en el navegador.');
+      return;
+    }
+
+    const countInSection = addedCameras.filter((c) => c.sectionId === modalSectionId).length + 1;
+    const cleanLabel = newCameraName.trim() || `Cámara USB ${countInSection}`;
+    const camId = `cam_usb_${modalSectionId}_${Date.now()}`;
+    buffersRef.current[camId] = [];
+
+    setAddedCameras((prev) => [
+      ...prev,
+      {
+        id: camId,
+        sectionId: modalSectionId,
+        label: cleanLabel,
+        kind: 'usb',
+        stream,
+        deviceId: selectedUsbDeviceId || undefined,
+      },
+    ]);
+    setSelectedCamId(camId);
+    setActiveSectionId(modalSectionId);
+    setCameraModalSuccess(`✅ Conectada: ${cleanLabel}`);
+    const secDef = CHALLENGE_SECTIONS.find((s) => s.id === modalSectionId);
+    setNewCameraName(`${secDef?.label || 'Cámara'} - Cám ${countInSection + 1}`);
+
     try {
-      const constraints: MediaStreamConstraints = {
-        video: selectedUsbDeviceId
-          ? { deviceId: { exact: selectedUsbDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
-          : { width: { ideal: 1280 }, height: { ideal: 720 } },
-        audio: false,
-      };
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      const countInSection = getCamerasForSection(modalSectionId).length + 1;
-      const cleanLabel = newCameraName.trim() || `Cámara ${countInSection}`;
-      const camId = `cam_usb_${modalSectionId}_${Date.now()}`;
-      buffersRef.current[camId] = [];
-
-      setAddedCameras((prev) => [
-        ...prev,
-        {
-          id: camId,
-          sectionId: modalSectionId,
-          label: cleanLabel,
-          kind: 'usb',
-          stream,
-          deviceId: selectedUsbDeviceId || undefined,
-        },
-      ]);
-      const secDef = CHALLENGE_SECTIONS.find((s) => s.id === modalSectionId);
-      setNewCameraName(`${secDef?.label || 'Cámara'} - Cám ${countInSection + 1}`);
-
       const devices = await navigator.mediaDevices.enumerateDevices();
       setUsbDevices(devices.filter((d) => d.kind === 'videoinput'));
-    } catch {
-      setCameraModalError('No se pudo abrir la cámara USB seleccionada. Verifica permisos o si está en uso.');
-    }
+    } catch {}
   };
 
   // Agregar captura de ventana/pantalla (ideal para tarjetas capturadoras HDMI / OBS / multicámara)
   const handleAddScreenCamera = async () => {
     if (!modalSectionId) return;
     setCameraModalError(null);
+    setCameraModalSuccess(null);
     if (!navigator.mediaDevices?.getDisplayMedia) {
       setCameraModalError('Tu navegador no soporta captura de pantalla o ventana.');
       return;
     }
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
-      const countInSection = getCamerasForSection(modalSectionId).length + 1;
-      const cleanLabel = newCameraName.trim() || `Cámara ${countInSection}`;
+      const countInSection = addedCameras.filter((c) => c.sectionId === modalSectionId).length + 1;
+      const cleanLabel = newCameraName.trim() || `Captura ${countInSection}`;
       const camId = `cam_scr_${modalSectionId}_${Date.now()}`;
       buffersRef.current[camId] = [];
 
@@ -355,32 +839,14 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           stream,
         },
       ]);
+      setSelectedCamId(camId);
+      setActiveSectionId(modalSectionId);
+      setCameraModalSuccess(`✅ Conectada: ${cleanLabel}`);
       const secDef = CHALLENGE_SECTIONS.find((s) => s.id === modalSectionId);
       setNewCameraName(`${secDef?.label || 'Cámara'} - Cám ${countInSection + 1}`);
     } catch {
       setCameraModalError('Captura cancelada o sin permisos.');
     }
-  };
-
-  // Agregar ángulo virtual adicional dentro de la sección (para configurar/probar múltiples cámaras ej. 4 en Red/Ataque o 2 en Saque)
-  const handleAddVirtualCamera = () => {
-    if (!modalSectionId) return;
-    const countInSection = getCamerasForSection(modalSectionId).length + 1;
-    const cleanLabel = newCameraName.trim() || `Ángulo ${countInSection}`;
-    const camId = `cam_virt_${modalSectionId}_${Date.now()}_${countInSection}`;
-    buffersRef.current[camId] = [];
-
-    setAddedCameras((prev) => [
-      ...prev,
-      {
-        id: camId,
-        sectionId: modalSectionId,
-        label: cleanLabel,
-        kind: 'virtual',
-      },
-    ]);
-    const secDef = CHALLENGE_SECTIONS.find((s) => s.id === modalSectionId);
-    setNewCameraName(`${secDef?.label || 'Cámara'} - Cám ${countInSection + 1}`);
   };
 
   const handleRemoveCamera = (camId: string) => {
@@ -389,6 +855,14 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       try {
         target.stream.getTracks().forEach((t) => t.stop());
       } catch {}
+    }
+    if (target?.transmitterId) {
+      const matchKey = normalizeVarMatchKey(match.matchId);
+      getVarRelayOrigins().forEach((origin) => {
+        fetch(`${origin}/api/var/cameras/${encodeURIComponent(matchKey)}/${encodeURIComponent(target.transmitterId!)}`, {
+          method: 'DELETE',
+        }).catch(() => {});
+      });
     }
     delete buffersRef.current[camId];
     setAddedCameras((prev) => prev.filter((c) => c.id !== camId));
@@ -424,7 +898,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     setViewStage('general');
   };
 
-  // 2. Captura continua del Búfer de 5 Minutos para TODAS las cámaras de todas las secciones
+  // 2. Captura continua del Búfer de 5 Minutos para TODAS las cámaras conectadas (o simulación solo si aún no hay cámaras conectadas)
   useEffect(() => {
     const renderCanvas = document.createElement('canvas');
     renderCanvas.width = 480;
@@ -435,43 +909,44 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     const interval = setInterval(() => {
       const now = Date.now();
       const nextLengths: Record<string, number> = {};
+      const connectedCams = addedCamerasRef.current;
 
-      addedCamerasRef.current.forEach((cam, idx) => {
+      connectedCams.forEach((cam) => {
         if (!buffersRef.current[cam.id]) buffersRef.current[cam.id] = [];
-        if (cam.kind === 'virtual') {
+        const videoEl = document.getElementById(`var-cam-stream-${cam.id}`) as HTMLVideoElement | null;
+        if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
           rCtx.clearRect(0, 0, 480, 270);
-          drawBuiltinFrame(cam.sectionId, rCtx, 480, 270, now + idx * 420, cam.label.toUpperCase());
-          const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.6);
-          const list = buffersRef.current[cam.id];
-          list.push({ timestamp: now, dataUrl });
-          if (list.length > MAX_BUFFER_FRAMES) list.shift();
-        } else {
-          const videoEl = document.getElementById(`var-cam-stream-${cam.id}`) as HTMLVideoElement | null;
-          if (videoEl && videoEl.readyState >= 2) {
-            rCtx.clearRect(0, 0, 480, 270);
-            try {
-              rCtx.drawImage(videoEl, 0, 0, 480, 270);
-              drawHudOverlay(rCtx, 480, 270, cam.label.toUpperCase(), now);
-              const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.6);
-              const list = buffersRef.current[cam.id];
-              list.push({ timestamp: now, dataUrl });
-              if (list.length > MAX_BUFFER_FRAMES) list.shift();
-            } catch {}
-          }
+          try {
+            rCtx.drawImage(videoEl, 0, 0, 480, 270);
+            drawHudOverlay(rCtx, 480, 270, cam.label.toUpperCase(), now);
+            const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.6);
+            const list = buffersRef.current[cam.id];
+            list.push({ timestamp: now, dataUrl });
+            if (list.length > MAX_BUFFER_FRAMES) list.shift();
+          } catch {}
         }
         nextLengths[cam.id] = buffersRef.current[cam.id].length;
       });
 
-      CHALLENGE_SECTIONS.forEach((preset) => {
-        if (!buffersRef.current[preset.id]) buffersRef.current[preset.id] = [];
-        rCtx.clearRect(0, 0, 480, 270);
-        drawBuiltinFrame(preset.id, rCtx, 480, 270, now);
-        const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.6);
-        const list = buffersRef.current[preset.id];
-        list.push({ timestamp: now, dataUrl });
-        if (list.length > MAX_BUFFER_FRAMES) list.shift();
-        nextLengths[preset.id] = list.length;
-      });
+      // Solo generar frames de simulación cuando NO hay ninguna cámara agregada/conectada
+      if (connectedCams.length === 0) {
+        CHALLENGE_SECTIONS.forEach((preset) => {
+          if (!buffersRef.current[preset.id]) buffersRef.current[preset.id] = [];
+          rCtx.clearRect(0, 0, 480, 270);
+          drawBuiltinFrame(preset.id, rCtx, 480, 270, now);
+          const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.6);
+          const list = buffersRef.current[preset.id];
+          list.push({ timestamp: now, dataUrl });
+          if (list.length > MAX_BUFFER_FRAMES) list.shift();
+          nextLengths[preset.id] = list.length;
+        });
+      } else {
+        CHALLENGE_SECTIONS.forEach((preset) => {
+          if (buffersRef.current[preset.id]?.length) {
+            buffersRef.current[preset.id] = [];
+          }
+        });
+      }
 
       setBufferLengths(nextLengths);
     }, 250);
@@ -704,7 +1179,11 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
     ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
     ctx.beginPath();
-    ctx.roundRect(tagX, tagY, tagW, tagH, 4);
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(tagX, tagY, tagW, tagH, 4);
+    } else {
+      ctx.rect(tagX, tagY, tagW, tagH);
+    }
     ctx.fill();
     ctx.strokeStyle = '#ef4444';
     ctx.lineWidth = 1;
@@ -1114,7 +1593,9 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         <div className="space-y-4">
           <div className="text-xs text-slate-300 bg-slate-900/60 border border-white/10 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
             <span>
-              Agrega cámaras dentro de cada sección del desafío (por ejemplo 4 cámaras en <strong>Red / Ataque</strong> o 2 en <strong>Línea de Saque</strong>). Haz clic en cualquier cámara para abrir la <strong>Pantalla General</strong> de revisión.
+              {hasConnectedCameras
+                ? 'Cámaras conectadas activas (simulación desactivada). Haz clic en cualquier cámara conectada para revisarla en la Pantalla General.'
+                : 'Agrega cámaras dentro de cada sección del desafío (por ejemplo 4 cámaras en Red / Ataque o 2 en Línea de Saque). Al conectar una cámara se quitará el video de simulación.'}
             </span>
             {isLiveBroadcast && (
               <button
@@ -1130,7 +1611,9 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {CHALLENGE_SECTIONS.map((sec) => {
               const secCameras = getCamerasForSection(sec.id);
+              const realSecCount = addedCameras.filter((c) => c.sectionId === sec.id).length;
               const isActiveSec = activeSectionId === sec.id;
+              const missingRecommended = Math.max(0, sec.recommendedCount - secCameras.length);
               return (
                 <section
                   key={sec.id}
@@ -1140,7 +1623,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                       : 'bg-slate-900/55 border-white/10'
                   }`}
                 >
-                  {/* Encabezado de Sección con botón propio para agregar más cámaras */}
+                  {/* Encabezado de Sección con botón propio para agregar múltiples cámaras */}
                   <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-white/10">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
@@ -1153,7 +1636,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                         <span>{sec.shortDesc}</span>
                         <span aria-hidden="true">·</span>
                         <span className="text-cyan-300 font-semibold font-mono">
-                          {secCameras.length}/{sec.recommendedCount} cámaras
+                          {realSecCount}/{sec.recommendedCount} cámaras conectadas
                         </span>
                       </div>
                     </div>
@@ -1163,11 +1646,11 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                       onClick={() => openAddCameraForSection(sec.id)}
                       className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-black whitespace-nowrap shrink-0 transition"
                     >
-                      ➕ Cámara
+                      ➕ Agregar Cámara ({realSecCount + 1})
                     </button>
                   </div>
 
-                  {/* Cuadrícula de cámaras dentro de ESTA sección */}
+                  {/* Cuadrícula multi-cámara dentro de ESTA sección */}
                   <div className="grid grid-cols-2 gap-2.5">
                     {secCameras.map((cam, idx) => {
                       const frames = buffersRef.current[cam.id] || [];
@@ -1206,7 +1689,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                                 className="w-full h-full object-cover"
                               />
                             ) : (
-                              <span className="text-xs text-slate-500 font-mono">Iniciando...</span>
+                              <span className="text-xs text-emerald-400 font-mono animate-pulse">Conectando señal...</span>
                             )}
 
                             <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-black/30 opacity-90 group-hover:opacity-75 transition" />
@@ -1237,6 +1720,41 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                         </div>
                       );
                     })}
+
+                    {/* Ranuras visibles para agregar múltiples cámaras (ej. 4 en Red/Ataque, 2 en Saque) */}
+                    {Array.from({ length: missingRecommended }).map((_, slotOffset) => {
+                      const slotNum = secCameras.length + slotOffset + 1;
+                      return (
+                        <button
+                          key={`${sec.id}_slot_${slotNum}`}
+                          type="button"
+                          onClick={() => openAddCameraForSection(sec.id, slotNum)}
+                          className="aspect-video rounded-xl border border-dashed border-cyan-500/35 bg-black/35 hover:bg-cyan-500/10 hover:border-cyan-400 transition flex flex-col items-center justify-center gap-1 p-2 text-center"
+                        >
+                          <span className="text-base">📹</span>
+                          <span className="text-[11px] font-bold text-cyan-300">
+                            + Cámara {slotNum}
+                          </span>
+                          <span className="text-[9px] text-slate-400">
+                            Clic para conectar
+                          </span>
+                        </button>
+                      );
+                    })}
+
+                    {/* Botón extra si ya llenó las recomendadas para permitir seguir agregando más cámaras */}
+                    {missingRecommended === 0 && (
+                      <button
+                        type="button"
+                        onClick={() => openAddCameraForSection(sec.id, realSecCount + 1)}
+                        className="aspect-video rounded-xl border border-dashed border-white/20 bg-black/25 hover:bg-white/10 hover:border-cyan-400 transition flex flex-col items-center justify-center gap-1 p-2 text-center"
+                      >
+                        <span className="text-base">➕</span>
+                        <span className="text-[11px] font-bold text-slate-200">
+                          Otra Cámara ({realSecCount + 1})
+                        </span>
+                      </button>
+                    )}
                   </div>
                 </section>
               );
@@ -1420,7 +1938,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
               </div>
             )}
 
-            {activeSectionId === 'halcon' && (
+            {activeSectionId === 'halcon' && !hasConnectedCameras && (
               <div className="absolute bottom-3 left-3 z-20 flex items-center gap-2 bg-black/80 backdrop-blur p-1.5 rounded-xl border border-white/20">
                 <span className="text-[10px] font-bold text-slate-300 uppercase">Simulación:</span>
                 <button
@@ -1746,11 +2264,24 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       {/* Modal para agregar cámara DENTRO de la sección elegida */}
       {modalSectionId && (() => {
         const secDef = CHALLENGE_SECTIONS.find((s) => s.id === modalSectionId)!;
-        const secCameras = getCamerasForSection(modalSectionId);
-        const directUrl = getVarDirectUrl(
+        const secRealCameras = addedCameras.filter((c) => c.sectionId === modalSectionId);
+        const camTitle = newCameraName.trim() || `${secDef.label} - Cám ${secRealCameras.length + 1}`;
+        const activeCode = varConnectCode || generateVarConnectCode('CAM');
+        const qrDirectUrl = getVarDirectUrl(
           match.matchId,
           modalSectionId,
-          newCameraName.trim() || `${secDef.label} - Cám ${secCameras.length + 1}`
+          camTitle,
+          varHostPeerId || undefined,
+          !sharedOriginAvailable,
+          activeCode
+        );
+        const localTabUrl = getVarDirectUrl(
+          match.matchId,
+          modalSectionId,
+          camTitle,
+          varHostPeerId || undefined,
+          true,
+          activeCode
         );
 
         return (
@@ -1770,9 +2301,34 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                   Agregar Cámara en {secDef.label}
                 </h3>
                 <p className="text-xs text-slate-400">
-                  {secDef.shortDesc} · Cámaras actuales en esta sección: {secCameras.length}
+                  {secDef.shortDesc} · Cámaras conectadas aquí: {secRealCameras.length}
                 </p>
               </div>
+
+              {(cameraModalSuccess || secRealCameras.length > 0) && (
+                <div className="bg-emerald-950/60 border border-emerald-500/40 rounded-2xl p-3 flex flex-col gap-2">
+                  <div className="text-xs font-bold text-emerald-300">
+                    {cameraModalSuccess || `✅ ${secRealCameras.length} cámara(s) conectada(s) en ${secDef.label}`}
+                  </div>
+                  {secRealCameras.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {secRealCameras.map((cam) => (
+                        <button
+                          key={cam.id}
+                          type="button"
+                          onClick={() => {
+                            setModalSectionId(null);
+                            handleSelectCameraToGeneral(cam.id, modalSectionId, cam.label);
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 text-[11px] font-black hover:bg-emerald-400 transition"
+                        >
+                          👁️ Abrir {cam.label} →
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="space-y-1">
                 <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
@@ -1786,31 +2342,133 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                 />
               </div>
 
-              {/* Celular inalámbrico por QR */}
-              <div className="bg-black/60 p-4 rounded-2xl flex flex-col items-center gap-3 border border-white/10">
-                <div className="bg-white p-3 rounded-2xl shadow-xl">
-                  <QRCodeSVG value={directUrl} size={140} />
+              {/* Conexión de Celular Remoto: Código en Tiempo Real + Opción QR */}
+              <div className="bg-black/60 p-4 rounded-2xl flex flex-col items-center gap-3 border border-cyan-500/30">
+                <div className="grid grid-cols-2 gap-1.5 w-full bg-slate-900/90 p-1 rounded-xl border border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => setWirelessConnectTab('code')}
+                    className={`py-1.5 rounded-lg text-[11px] font-black uppercase transition ${
+                      wirelessConnectTab === 'code'
+                        ? 'bg-cyan-500 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    🔑 Por Código
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWirelessConnectTab('qr')}
+                    className={`py-1.5 rounded-lg text-[11px] font-black uppercase transition ${
+                      wirelessConnectTab === 'qr'
+                        ? 'bg-cyan-500 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    📲 Por QR
+                  </button>
                 </div>
-                <p className="text-[11px] text-slate-400 text-center">
-                  Escanea este QR desde otro celular para conectarlo directo a <strong>{secDef.label}</strong>.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (navigator.clipboard) {
-                      navigator.clipboard.writeText(directUrl);
-                      setCopiedLink(true);
-                      setTimeout(() => setCopiedLink(false), 2000);
-                    }
-                  }}
-                  className="w-full bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold py-2.5 rounded-xl uppercase transition border border-white/10"
+
+                {wirelessConnectTab === 'code' ? (
+                  <>
+                    <div className="text-center space-y-1">
+                      <span className="text-[10px] font-black uppercase tracking-widest text-cyan-300 block">
+                        🔑 Código de Conexión en Tiempo Real
+                      </span>
+                      <div className="text-3xl sm:text-4xl font-mono font-black tracking-[0.2em] text-white bg-slate-900/90 border border-cyan-400/50 rounded-2xl px-6 py-3 select-all shadow-lg">
+                        {activeCode}
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] text-slate-300 text-center leading-relaxed">
+                      En el otro celular, abre la app → pulsa <strong>Conectar Celular (Código Cámara VAR)</strong> e ingresa este código para transmitir a <strong>{secDef.label}</strong>.
+                    </p>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (navigator.clipboard) {
+                            navigator.clipboard.writeText(activeCode).catch(() => {});
+                          }
+                          setCopiedLink(true);
+                          setTimeout(() => setCopiedLink(false), 2000);
+                        }}
+                        className="w-full bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-black py-2.5 px-3 rounded-xl uppercase transition"
+                      >
+                        {copiedLink ? '✅ Código Copiado' : '📋 Copiar Código'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const regenerated = generateVarConnectCode('CAM');
+                          setVarConnectCode(regenerated);
+                          setCopiedLink(false);
+                          registerCameraConnectCode(regenerated, modalSectionId, camTitle, true);
+                        }}
+                        className="w-full bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold py-2.5 px-3 rounded-xl uppercase transition border border-white/10"
+                      >
+                        🔄 Nuevo Código
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="bg-white p-3 rounded-2xl shadow-xl">
+                      <QRCodeSVG value={qrDirectUrl} size={136} />
+                    </div>
+                    <p className="text-[11px] text-slate-300 text-center leading-relaxed">
+                      Escanea este QR desde el celular con sesión iniciada (o app publicada) para conectar directo a <strong>{secDef.label}</strong>.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (navigator.clipboard) {
+                          navigator.clipboard.writeText(qrDirectUrl).catch(() => {});
+                        }
+                        setCopiedLink(true);
+                        setTimeout(() => setCopiedLink(false), 2000);
+                      }}
+                      className="w-full bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold py-2.5 px-3 rounded-xl uppercase transition border border-white/10"
+                    >
+                      {copiedLink ? '✅ Enlace Copiado' : '📋 Copiar Enlace Directo'}
+                    </button>
+                  </>
+                )}
+
+                <a
+                  href={localTabUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full bg-white/5 hover:bg-white/10 text-cyan-200 text-[11px] font-bold py-2 px-3 rounded-xl uppercase transition border border-white/10 text-center"
                 >
-                  {copiedLink ? '✅ Enlace Copiado' : '📋 Copiar Enlace de Cámara'}
-                </button>
+                  ↗️ Abrir Cámara en Otra Pestaña de Este Dispositivo
+                </a>
               </div>
 
-              {/* Cámara USB / Captura / Ángulo adicional */}
+              {/* Cámara directa de ESTE Celular / USB / Ventana */}
               <div className="bg-black/40 p-3.5 rounded-2xl border border-white/10 space-y-2.5">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-300 block">
+                  📱 Usar Cámara de Este Dispositivo / USB
+                </span>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleAddDeviceCamera('environment')}
+                    className="bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/35 text-emerald-200 text-xs font-bold py-2.5 px-3 rounded-xl uppercase transition"
+                  >
+                    📸 Celular Trasera
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAddDeviceCamera('user')}
+                    className="bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/35 text-emerald-200 text-xs font-bold py-2.5 px-3 rounded-xl uppercase transition"
+                  >
+                    🤳 Celular Frontal
+                  </button>
+                </div>
+
                 {usbDevices.length > 0 && (
                   <select
                     value={selectedUsbDeviceId}
@@ -1826,27 +2484,20 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                 )}
                 {cameraModalError && <p className="text-[11px] text-rose-400 font-bold">{cameraModalError}</p>}
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
                     type="button"
                     onClick={handleAddUsbCamera}
-                    className="bg-white/10 hover:bg-white/20 text-white text-xs font-bold py-2.5 px-2 rounded-xl uppercase transition"
+                    className="bg-white/10 hover:bg-white/20 text-white text-xs font-bold py-2.5 px-3 rounded-xl uppercase transition"
                   >
                     📷 Cámara USB
                   </button>
                   <button
                     type="button"
                     onClick={handleAddScreenCamera}
-                    className="bg-white/10 hover:bg-white/20 text-white text-xs font-bold py-2.5 px-2 rounded-xl uppercase transition"
+                    className="bg-white/10 hover:bg-white/20 text-white text-xs font-bold py-2.5 px-3 rounded-xl uppercase transition"
                   >
                     🖥️ Captura Ventana
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleAddVirtualCamera}
-                    className="bg-white/10 hover:bg-white/20 text-cyan-300 text-xs font-bold py-2.5 px-2 rounded-xl uppercase transition"
-                  >
-                    🎥 Ángulo Extra
                   </button>
                 </div>
               </div>

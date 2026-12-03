@@ -114,8 +114,8 @@ async function startServer() {
   // Create HTTP server
   const server = http.createServer(app);
 
-  // WebSocket Server
-  const wss = new WebSocketServer({ server });
+  // WebSocket Server on dedicated /ws path
+  const wss = new WebSocketServer({ server, path: '/ws' });
 
   // In-memory state
   let state: any = {
@@ -126,28 +126,77 @@ async function startServer() {
   };
 
   wss.on('connection', (ws) => {
-    console.log('Client connected');
-
-    // Send initial state
     ws.send(JSON.stringify({ type: 'INIT', data: state }));
 
     ws.on('message', (message) => {
       try {
         const parsed = JSON.parse(message.toString());
-        
+
         if (parsed.type === 'UPDATE') {
-          const { path, data } = parsed;
-          // Update state
-          state[path] = data;
-          
-          // Broadcast to all other clients
+          const { path: statePath, data } = parsed;
+          state[statePath] = data;
           wss.clients.forEach((client) => {
             if (client !== ws && client.readyState === WebSocket.OPEN) {
-              client.send(JSON.stringify({ type: 'UPDATE', path, data }));
+              client.send(JSON.stringify({ type: 'UPDATE', path: statePath, data }));
+            }
+          });
+        } else if (parsed.type === 'SYNC_SCORE' && parsed.code && parsed.data) {
+          const cleanCode = normalizeRoomCode(parsed.code);
+          if (cleanCode) {
+            syncRooms.score[cleanCode] = parsed.data;
+            broadcastSse('score', cleanCode, parsed.data);
+            wss.clients.forEach((client) => {
+              if (client !== ws && client.readyState === WebSocket.OPEN) {
+                client.send(JSON.stringify({ type: 'SYNC_SCORE', code: cleanCode, data: parsed.data }));
+              }
+            });
+          }
+        } else if (parsed.type === 'SUBSCRIBE_SCORE' && parsed.code) {
+          const cleanCode = normalizeRoomCode(parsed.code);
+          if (cleanCode && syncRooms.score[cleanCode]) {
+            ws.send(JSON.stringify({ type: 'SYNC_SCORE', code: cleanCode, data: syncRooms.score[cleanCode] }));
+          }
+        } else if (parsed.type === 'VAR_REGISTER_CODE' && parsed.code) {
+          const cleanCode = normalizeRoomCode(parsed.code);
+          if (cleanCode) {
+            varCodeRegistry[cleanCode] = {
+              code: cleanCode,
+              matchId: normalizeVarMatchKey(parsed.matchId || 'partido'),
+              sectionId: String(parsed.sectionId || 'attack'),
+              label: String(parsed.label || 'Cámara Celular VAR').slice(0, 80),
+              hostPeerId: String(parsed.hostPeerId || '').trim().slice(0, 96),
+              updatedAt: Date.now(),
+            };
+          }
+        } else if (parsed.type === 'VAR_JOIN_CODE' && parsed.code) {
+          const cleanCode = normalizeRoomCode(parsed.code);
+          const entry = cleanCode ? varCodeRegistry[cleanCode] : undefined;
+          if (entry && Date.now() - entry.updatedAt < 6 * 3600 * 1000) {
+            ws.send(JSON.stringify({ type: 'VAR_CODE_INFO', found: true, ...entry }));
+          } else {
+            ws.send(JSON.stringify({ type: 'VAR_CODE_INFO', found: false, code: cleanCode }));
+          }
+        } else if (parsed.type === 'VAR_FRAME' && parsed.matchId && parsed.camId) {
+          const matchKey = normalizeVarMatchKey(parsed.matchId);
+          if (!varCameraRooms[matchKey]) varCameraRooms[matchKey] = {};
+          const prev = varCameraRooms[matchKey][parsed.camId];
+          const camEntry = {
+            camId: String(parsed.camId).slice(0, 64),
+            sectionId: String(parsed.sectionId || prev?.sectionId || 'attack'),
+            label: String(parsed.label || prev?.label || 'Cámara Celular VAR').slice(0, 80),
+            frameDataUrl: typeof parsed.frameDataUrl === 'string' && parsed.frameDataUrl.startsWith('data:image/')
+              ? parsed.frameDataUrl
+              : (prev?.frameDataUrl || ''),
+            updatedAt: Date.now(),
+          };
+          varCameraRooms[matchKey][parsed.camId] = camEntry;
+          wss.clients.forEach((client) => {
+            if (client !== ws && client.readyState === WebSocket.OPEN) {
+              client.send(JSON.stringify({ type: 'VAR_FRAME', matchId: matchKey, ...camEntry, camera: camEntry }));
             }
           });
         } else if (parsed.type === 'SYNC_REQUEST') {
-             ws.send(JSON.stringify({ type: 'INIT', data: state }));
+          ws.send(JSON.stringify({ type: 'INIT', data: state }));
         }
       } catch (e) {
         console.error('Error processing message', e);
@@ -210,8 +259,8 @@ async function startServer() {
       return remote;
     }
     if (local) return local;
-    // Fallback: if liveMatch in Firestore is currently publishing this code, build minimal live scoreboard payload
-    const liveMatch = await readFirestoreAppState("liveMatch");
+    // Fallback: if liveMatch in memory or Firestore is currently publishing this code, build minimal live scoreboard payload
+    const liveMatch = appStateRooms["liveMatch"]?.data || state.liveMatch || (await readFirestoreAppState("liveMatch"));
     if (liveMatch && liveMatch?.tvSettings?.scoreSyncCode && normalizeRoomCode(liveMatch.tvSettings.scoreSyncCode) === code) {
       const sets: any[] = Array.isArray(liveMatch.sets) ? liveMatch.sets : [];
       const curSet = Number(liveMatch.currentSet || 1);
@@ -602,6 +651,155 @@ async function startServer() {
     } catch (e: any) {
       return res.status(502).json({ ok: false, kind: "error", error: e?.message || "Fetch error" });
     }
+  });
+
+  // Proxy server-side POST for external scoreboard receivers (avoids browser CORS blocks)
+  app.post("/api/sync/push-external", async (req, res) => {
+    const targetUrl = String(req.body?.targetUrl || "").trim();
+    const payload = req.body?.payload;
+    if (!/^https?:\/\//i.test(targetUrl)) {
+      return res.status(400).json({ ok: false, error: "Invalid target URL" });
+    }
+    try {
+      const parsed = new URL(targetUrl);
+      if (["localhost", "127.0.0.1", "0.0.0.0"].includes(parsed.hostname)) {
+        return res.status(400).json({ ok: false, error: "Disallowed host" });
+      }
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      const resp = await fetch(targetUrl, {
+        method: "POST",
+        signal: controller.signal,
+        headers: { "Content-Type": "application/json", "User-Agent": "JSportSync/1.0" },
+        body: JSON.stringify(payload || {}),
+      });
+      clearTimeout(timeout);
+      res.json({ ok: resp.ok, status: resp.status });
+    } catch (e: any) {
+      res.status(502).json({ ok: false, error: e?.message || "External push error" });
+    }
+  });
+
+  // Real-time VAR wireless camera signaling + frame relay
+  const varCameraRooms: Record<
+    string,
+    Record<string, { camId: string; sectionId: string; label: string; frameDataUrl: string; updatedAt: number }>
+  > = {};
+  const varHostPeers: Record<string, { hostPeerId: string; updatedAt: number }> = {};
+  const varCodeRegistry: Record<
+    string,
+    { code: string; matchId: string; sectionId: string; label: string; hostPeerId: string; updatedAt: number }
+  > = {};
+
+  const normalizeVarMatchKey = (raw: string) =>
+    String(raw || "partido")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, "_")
+      .slice(0, 64);
+
+  const pruneVarRoom = (matchKey: string) => {
+    const room = varCameraRooms[matchKey];
+    if (!room) return [];
+    const cutoff = Date.now() - 15000;
+    for (const [camId, cam] of Object.entries(room)) {
+      if (!cam || cam.updatedAt < cutoff) {
+        delete room[camId];
+      }
+    }
+    return Object.values(room);
+  };
+
+  app.use("/api/var", (_req, res, next) => {
+    res.header("Access-Control-Allow-Origin", "*");
+    res.header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+    res.header("Access-Control-Allow-Headers", "Content-Type");
+    res.header("Cache-Control", "no-store, no-cache, must-revalidate");
+    if (_req.method === "OPTIONS") return res.sendStatus(204);
+    next();
+  });
+
+  app.get("/api/var/code/:code", (req, res) => {
+    const cleanCode = normalizeRoomCode(req.params.code);
+    if (!cleanCode) return res.status(400).json({ ok: false, found: false });
+    const entry = varCodeRegistry[cleanCode];
+    if (!entry || Date.now() - entry.updatedAt > 6 * 3600 * 1000) {
+      return res.json({ ok: true, found: false, code: cleanCode });
+    }
+    res.json({ ok: true, found: true, ...entry });
+  });
+
+  app.post("/api/var/code/:code", (req, res) => {
+    const cleanCode = normalizeRoomCode(req.params.code);
+    if (!cleanCode) return res.status(400).json({ ok: false, error: "Invalid code" });
+    const matchId = normalizeVarMatchKey(req.body?.matchId || "partido");
+    const hostPeerId = String(req.body?.hostPeerId || varHostPeers[matchId]?.hostPeerId || "").trim().slice(0, 96);
+    varCodeRegistry[cleanCode] = {
+      code: cleanCode,
+      matchId,
+      sectionId: String(req.body?.sectionId || "attack"),
+      label: String(req.body?.label || "Cámara Celular VAR").slice(0, 80),
+      hostPeerId,
+      updatedAt: Date.now(),
+    };
+    res.json({ ok: true, ...varCodeRegistry[cleanCode] });
+  });
+
+  app.get("/api/var/host/:matchId", (req, res) => {
+    const matchKey = normalizeVarMatchKey(req.params.matchId);
+    const entry = varHostPeers[matchKey];
+    if (!entry || Date.now() - entry.updatedAt > 60000) {
+      return res.json({ ok: true, hostPeerId: null });
+    }
+    res.json({ ok: true, hostPeerId: entry.hostPeerId, updatedAt: entry.updatedAt });
+  });
+
+  app.post("/api/var/host/:matchId", (req, res) => {
+    const matchKey = normalizeVarMatchKey(req.params.matchId);
+    const hostPeerId = String(req.body?.hostPeerId || "").trim().slice(0, 96);
+    if (!hostPeerId) return res.status(400).json({ ok: false, error: "Missing hostPeerId" });
+    varHostPeers[matchKey] = { hostPeerId, updatedAt: Date.now() };
+    res.json({ ok: true, hostPeerId });
+  });
+
+  app.get("/api/var/cameras/:matchId", (req, res) => {
+    const matchKey = normalizeVarMatchKey(req.params.matchId);
+    const cameras = pruneVarRoom(matchKey);
+    res.json({ ok: true, matchId: matchKey, cameras });
+  });
+
+  app.post("/api/var/cameras/:matchId", (req, res) => {
+    const matchKey = normalizeVarMatchKey(req.params.matchId);
+    const camId = String(req.body?.camId || "")
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, "_")
+      .slice(0, 64);
+    if (!camId) return res.status(400).json({ ok: false, error: "Missing camId" });
+    if (!varCameraRooms[matchKey]) varCameraRooms[matchKey] = {};
+    const prev = varCameraRooms[matchKey][camId];
+    varCameraRooms[matchKey][camId] = {
+      camId,
+      sectionId: String(req.body?.sectionId || prev?.sectionId || "attack"),
+      label: String(req.body?.label || prev?.label || "Cámara Celular VAR").slice(0, 80),
+      frameDataUrl: typeof req.body?.frameDataUrl === "string" && req.body.frameDataUrl.startsWith("data:image/")
+        ? req.body.frameDataUrl
+        : (prev?.frameDataUrl || ""),
+      updatedAt: Date.now(),
+    };
+    const cameras = pruneVarRoom(matchKey);
+    res.json({ ok: true, count: cameras.length });
+  });
+
+  app.delete("/api/var/cameras/:matchId/:camId", (req, res) => {
+    const matchKey = normalizeVarMatchKey(req.params.matchId);
+    const camId = String(req.params.camId || "")
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, "_")
+      .slice(0, 64);
+    if (varCameraRooms[matchKey] && camId) {
+      delete varCameraRooms[matchKey][camId];
+    }
+    res.json({ ok: true });
   });
 
   app.get("/api/health", (_req, res) => {

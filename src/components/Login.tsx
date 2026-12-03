@@ -113,7 +113,7 @@ export const Login: React.FC<LoginProps> = ({ onLogin, users, isCloudConnected, 
                 onClick={onEnterTransmitter}
                 className="w-full bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold py-3.5 rounded-lg border border-white/5 shadow-md transition-all transform active:scale-[0.98] mt-3 text-sm uppercase tracking-wide flex items-center justify-center gap-2 min-h-[46px]"
               >
-                <span>📱</span> Conectar Celular (Cámara VAR)
+                <span>📱</span> Conectar Celular (Código Cámara VAR)
               </button>
             )}
             </form>

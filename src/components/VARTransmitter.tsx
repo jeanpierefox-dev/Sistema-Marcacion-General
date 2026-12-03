@@ -1,233 +1,692 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Peer } from 'peerjs';
-import { PEER_CONFIG, getVarPeerId } from '../constants/peerConfig';
+import { Peer, DataConnection } from 'peerjs';
+import {
+  PEER_CONFIG,
+  getVarCodePeerId,
+  getVarPeerId,
+  getVarRelayOrigins,
+  normalizeVarConnectCode,
+  normalizeVarMatchKey,
+} from '../constants/peerConfig';
 
 interface VARTransmitterProps {
   onExit: () => void;
 }
 
+const SECTION_OPTIONS = [
+  { id: 'attack', label: '🏐 Red / Ataque' },
+  { id: 'serve', label: '🚀 Línea de Saque' },
+  { id: 'halcon', label: '🦅 Ojo de Halcón' },
+  { id: 'crowd', label: '👥 Vista General' },
+  { id: 'timeout', label: '⏱️ Tiempo Técnico' },
+] as const;
+
+interface ResolvedCodeInfo {
+  found: boolean;
+  code?: string;
+  matchId?: string;
+  sectionId?: string;
+  label?: string;
+  hostPeerId?: string;
+}
+
 export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
+  const [connectCode, setConnectCode] = useState('');
   const [matchId, setMatchId] = useState('');
   const [cameraLabel, setCameraLabel] = useState('Cámara Celular VAR');
-  const [assignedSection, setAssignedSection] = useState<string>('wireless');
+  const [assignedSection, setAssignedSection] = useState<string>('attack');
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [status, setStatus] = useState<'idle' | 'connecting' | 'streaming' | 'error'>('idle');
   const [errorMessage, setErrorMessage] = useState('');
-  
+  const [resolvedCodeBadge, setResolvedCodeBadge] = useState<string | null>(null);
+
+  const statusRef = useRef<'idle' | 'connecting' | 'streaming' | 'error'>('idle');
+  const setStatusSafe = (next: 'idle' | 'connecting' | 'streaming' | 'error') => {
+    statusRef.current = next;
+    setStatus(next);
+  };
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const peerRef = useRef<Peer | null>(null);
+  const dataConnsRef = useRef<DataConnection[]>([]);
+  const hostPeerIdFromUrlRef = useRef<string>('');
+  const resolvedHostPeerIdRef = useRef<string>('');
+  const transmitterIdRef = useRef<string>(
+    `cam_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+  );
+  const wsRef = useRef<WebSocket | null>(null);
+  const relayTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const peerRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const relayConnectedRef = useRef<boolean>(false);
+  const p2pConnectedRef = useRef<boolean>(false);
+  const activeSessionRef = useRef<{ matchId: string; label: string; section: string; code: string } | null>(null);
+  const stoppedRef = useRef<boolean>(false);
 
-  // 1. Leer Match ID y Cámara asignada de la URL
+  const resolveCodeFromServer = async (rawCode: string): Promise<ResolvedCodeInfo> => {
+    const clean = normalizeVarConnectCode(rawCode);
+    if (!clean) return { found: false };
+    const origins = getVarRelayOrigins(false);
+
+    for (const origin of origins) {
+      try {
+        const resp = await fetch(`${origin}/api/var/code/${encodeURIComponent(clean)}`, { cache: 'no-store' });
+        if (resp.ok) {
+          const json = await resp.json();
+          if (json?.found) {
+            return {
+              found: true,
+              code: clean,
+              matchId: json.matchId,
+              sectionId: json.sectionId,
+              label: json.label,
+              hostPeerId: json.hostPeerId,
+            };
+          }
+        }
+      } catch {}
+    }
+
+    // Fallback por WebSocket /ws si está disponible
+    if (typeof window !== 'undefined' && typeof WebSocket !== 'undefined') {
+      try {
+        const wsResult = await new Promise<ResolvedCodeInfo>((resolve) => {
+          const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+          const tempWs = new WebSocket(`${proto}//${window.location.host}/ws`);
+          const timer = setTimeout(() => {
+            try { tempWs.close(); } catch {}
+            resolve({ found: false, code: clean });
+          }, 900);
+          tempWs.onopen = () => {
+            try { tempWs.send(JSON.stringify({ type: 'VAR_JOIN_CODE', code: clean })); } catch {}
+          };
+          tempWs.onmessage = (ev) => {
+            try {
+              const msg = JSON.parse(String(ev.data));
+              if (msg?.type === 'VAR_CODE_INFO') {
+                clearTimeout(timer);
+                try { tempWs.close(); } catch {}
+                if (msg.found) {
+                  resolve({
+                    found: true,
+                    code: clean,
+                    matchId: msg.matchId,
+                    sectionId: msg.sectionId,
+                    label: msg.label,
+                    hostPeerId: msg.hostPeerId,
+                  });
+                } else {
+                  resolve({ found: false, code: clean });
+                }
+              }
+            } catch {}
+          };
+          tempWs.onerror = () => {
+            clearTimeout(timer);
+            resolve({ found: false, code: clean });
+          };
+        });
+        if (wsResult.found) return wsResult;
+      } catch {}
+    }
+
+    return { found: false, code: clean };
+  };
+
+  // Verificar código mientras el usuario escribe para pre-rellenar sección y nombre automáticamente
   useEffect(() => {
+    const clean = normalizeVarConnectCode(connectCode);
+    if (clean.length < 4) {
+      setResolvedCodeBadge(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      const info = await resolveCodeFromServer(clean);
+      if (cancelled) return;
+      if (info.found) {
+        if (info.matchId) setMatchId(info.matchId);
+        if (info.sectionId) setAssignedSection(info.sectionId);
+        if (info.label) setCameraLabel(info.label);
+        if (info.hostPeerId) resolvedHostPeerIdRef.current = info.hostPeerId;
+        const secName = SECTION_OPTIONS.find((s) => s.id === info.sectionId)?.label || info.sectionId || 'VAR';
+        setResolvedCodeBadge(`✓ Código vinculado: ${secName}${info.label ? ` · ${info.label}` : ''}`);
+      } else {
+        setResolvedCodeBadge(null);
+      }
+    }, 280);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [connectCode]);
+
+  // 1. Leer parámetros opcionales de la URL (si se abrió en pestaña directa desde consola)
+  useEffect(() => {
+    stoppedRef.current = false;
     try {
       if (typeof window !== 'undefined') {
-        const params = new URLSearchParams(window.location.search);
-        const urlMatchId = params.get('var') || params.get('var_code') || params.get('matchId') || params.get('id');
+        const searchParams = new URLSearchParams(window.location.search);
+        const hashRaw = (window.location.hash || '').replace(/^#/, '');
+        const hashQuery = hashRaw.includes('?') ? hashRaw.slice(hashRaw.indexOf('?') + 1) : hashRaw;
+        const hashParams = new URLSearchParams(hashQuery);
+        const getParam = (key: string) => searchParams.get(key) || hashParams.get(key);
+
+        const urlCamCode = getParam('camCode') || getParam('code') || '';
+        const cleanCode = normalizeVarConnectCode(urlCamCode);
+        if (cleanCode) setConnectCode(cleanCode);
+
+        const urlMatchId = getParam('var') || getParam('var_code') || getParam('matchId') || getParam('id');
         let currentMatchId = '';
         if (urlMatchId) {
           currentMatchId = urlMatchId.trim();
           setMatchId(currentMatchId);
         }
 
-        const sec = params.get('section') || params.get('sec');
-        let secLabel = 'Cámara Celular VAR';
-        if (sec) {
-          setAssignedSection(sec);
-          if (sec === 'attack') secLabel = 'Cámara de Red / Ataque';
-          else if (sec === 'serve') secLabel = 'Cámara de Saque / Fondo';
-          else if (sec === 'halcon') secLabel = 'Cámara de Línea In/Out';
-          else if (sec === 'crowd') secLabel = 'Cámara Vista General';
-          else if (sec === 'timeout') secLabel = 'Cámara de Tiempo Técnico';
+        const hostParam = (getParam('host') || getParam('hostPeer') || '').trim();
+        if (hostParam) {
+          hostPeerIdFromUrlRef.current = hostParam;
+          resolvedHostPeerIdRef.current = hostParam;
         }
 
-        const lbl = params.get('label');
+        const sec = getParam('section') || getParam('sec') || 'attack';
+        let secLabel = 'Cámara Celular VAR';
+        setAssignedSection(sec);
+        if (sec === 'attack') secLabel = 'Cámara de Red / Ataque';
+        else if (sec === 'serve') secLabel = 'Cámara de Saque / Fondo';
+        else if (sec === 'halcon') secLabel = 'Cámara de Línea In/Out';
+        else if (sec === 'crowd') secLabel = 'Cámara Vista General';
+        else if (sec === 'timeout') secLabel = 'Cámara de Tiempo Técnico';
+
+        const lbl = getParam('label');
         if (lbl) {
-          secLabel = decodeURIComponent(lbl);
+          try {
+            secLabel = decodeURIComponent(lbl);
+          } catch {
+            secLabel = lbl;
+          }
         }
         setCameraLabel(secLabel);
 
-        // Auto-iniciar transmisión si se abre desde el código QR con el Match ID
-        if (currentMatchId) {
-          initAndAutoConnect(currentMatchId, secLabel, sec || 'wireless');
+        // Auto-iniciar transmisión si se abrió con enlace directo de pestaña
+        if (currentMatchId || cleanCode) {
+          initAndAutoConnect(currentMatchId || cleanCode, secLabel, sec, cleanCode);
         }
       }
     } catch (e) {
-      console.warn("Error leyendo parámetros de cámara VAR:", e);
+      console.warn('Error leyendo parámetros de cámara VAR:', e);
     }
-  }, []);
 
-  // 2. Limpieza al desmontar
-  useEffect(() => {
+    const handleUnload = () => {
+      cleanupRemoteRegistration();
+    };
+    window.addEventListener('beforeunload', handleUnload);
+
     return () => {
+      window.removeEventListener('beforeunload', handleUnload);
+      stoppedRef.current = true;
       stopTransmission();
     };
   }, []);
 
+  const cleanupRemoteRegistration = () => {
+    const sess = activeSessionRef.current;
+    if (!sess) return;
+    const matchKey = normalizeVarMatchKey(sess.matchId);
+    const camId = transmitterIdRef.current;
+    getVarRelayOrigins(false).forEach((origin) => {
+      try {
+        fetch(`${origin}/api/var/cameras/${encodeURIComponent(matchKey)}/${encodeURIComponent(camId)}`, {
+          method: 'DELETE',
+          keepalive: true,
+        }).catch(() => {});
+      } catch {}
+    });
+  };
+
   const startLocalCamera = async (preferredFacing: 'environment' | 'user' = facingMode) => {
     if (streamRef.current) {
-      streamRef.current.getTracks().forEach(t => t.stop());
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
     }
 
-    try {
-      const constraints: MediaStreamConstraints = {
-        video: { 
-          facingMode: preferredFacing, 
-          width: { ideal: 1280 }, 
-          height: { ideal: 720 },
-          frameRate: { ideal: 30 }
-        },
-        audio: false // Sin audio para repeticiones VAR
-      };
-      
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        videoRef.current.play().catch(e => console.warn("Autoplay:", e));
-      }
-      return stream;
-    } catch (err: any) {
-      console.error("Error al iniciar cámara:", err);
-      setErrorMessage("No se pudo acceder a la cámara. Por favor autoriza los permisos en el navegador.");
-      setStatus('error');
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setErrorMessage('Tu navegador no permite acceso a la cámara. Usa Chrome o Safari con HTTPS.');
+      setStatusSafe('error');
       return null;
+    }
+
+    const attempts: MediaStreamConstraints[] = [
+      {
+        video: {
+          facingMode: preferredFacing,
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 30 },
+        },
+        audio: false,
+      },
+      {
+        video: { facingMode: preferredFacing },
+        audio: false,
+      },
+      {
+        video: true,
+        audio: false,
+      },
+    ];
+
+    for (const constraints of attempts) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.muted = true;
+          videoRef.current.playsInline = true;
+          videoRef.current.setAttribute('webkit-playsinline', 'true');
+          videoRef.current.srcObject = stream;
+          videoRef.current.play().catch(() => {});
+        }
+        return stream;
+      } catch {
+        // Intentar siguiente conjunto de restricciones más compatible
+      }
+    }
+
+    setErrorMessage('Presiona "Conectar y Transmitir" y autoriza el permiso de cámara en tu celular.');
+    setStatusSafe('error');
+    return null;
+  };
+
+  const clearConnectionLoops = () => {
+    if (relayTimerRef.current) {
+      clearInterval(relayTimerRef.current);
+      relayTimerRef.current = null;
+    }
+    if (peerRetryTimerRef.current) {
+      clearTimeout(peerRetryTimerRef.current);
+      peerRetryTimerRef.current = null;
+    }
+    if (wsRef.current) {
+      try {
+        wsRef.current.close();
+      } catch {}
+      wsRef.current = null;
+    }
+    dataConnsRef.current.forEach((conn) => {
+      try {
+        conn.close();
+      } catch {}
+    });
+    dataConnsRef.current = [];
+    if (peerRef.current) {
+      try {
+        peerRef.current.destroy();
+      } catch {}
+      peerRef.current = null;
     }
   };
 
-  const connectToMaster = (activeStream: MediaStream, targetMatchId = matchId, label = cameraLabel, section = assignedSection) => {
-    const cleanId = targetMatchId.trim();
-    if (!cleanId) {
-      setErrorMessage("Código de partido no especificado.");
-      setStatus('error');
+  const connectToMaster = (
+    activeStream: MediaStream,
+    targetMatchId = matchId,
+    label = cameraLabel,
+    section = assignedSection,
+    codeToUse = connectCode
+  ) => {
+    const cleanCode = normalizeVarConnectCode(codeToUse);
+    const cleanId = (targetMatchId || cleanCode || '').trim();
+    if (!cleanId && !cleanCode) {
+      setErrorMessage('Ingresa el código de conexión mostrado en la consola VAR.');
+      setStatusSafe('error');
       return;
     }
 
-    setStatus('connecting');
+    clearConnectionLoops();
+    relayConnectedRef.current = false;
+    p2pConnectedRef.current = false;
+    activeSessionRef.current = { matchId: cleanId, label, section, code: cleanCode };
+
+    setStatusSafe('connecting');
     setErrorMessage('');
-    
-    // Iniciar cliente PeerJS
-    const peer = new Peer(PEER_CONFIG);
-    peerRef.current = peer;
 
-    peer.on('open', (localId) => {
-      console.log('Transmitter Peer ID asignado:', localId);
-      const targetMasterId = getVarPeerId(cleanId);
-      console.log('Llamando a consola VAR:', targetMasterId);
-      
-      const call = peer.call(targetMasterId, activeStream, {
-        metadata: { 
-          label: label || 'Cámara Celular',
-          section: section || 'wireless'
+    const matchKey = normalizeVarMatchKey(cleanId);
+    const camId = transmitterIdRef.current;
+    const relayOrigins = getVarRelayOrigins(false);
+
+    // Canal WebSocket /ws en tiempo real
+    try {
+      if (typeof window !== 'undefined' && typeof WebSocket !== 'undefined') {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+        wsRef.current = ws;
+      }
+    } catch {}
+
+    const captureCanvas = document.createElement('canvas');
+    captureCanvas.width = 480;
+    captureCanvas.height = 270;
+    const captureCtx = captureCanvas.getContext('2d');
+    let relayFailures = 0;
+    let postInFlight = false;
+
+    const captureFrame = (): string => {
+      const videoEl = videoRef.current;
+      if (captureCtx && videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+        try {
+          captureCtx.drawImage(videoEl, 0, 0, 480, 270);
+          return captureCanvas.toDataURL('image/jpeg', 0.58);
+        } catch {}
+      }
+      return '';
+    };
+
+    const resolveTargetPeerIds = async (): Promise<string[]> => {
+      const targets = new Set<string>();
+      if (hostPeerIdFromUrlRef.current) targets.add(hostPeerIdFromUrlRef.current);
+      if (resolvedHostPeerIdRef.current) targets.add(resolvedHostPeerIdRef.current);
+
+      if (cleanCode) {
+        const info = await resolveCodeFromServer(cleanCode);
+        if (info.hostPeerId) {
+          resolvedHostPeerIdRef.current = info.hostPeerId;
+          targets.add(info.hostPeerId);
         }
-      });
-
-      if (!call) {
-        setStatus('error');
-        setErrorMessage("No se pudo iniciar el canal WebRTC hacia la consola.");
-        return;
+        const codePeerId = getVarCodePeerId(cleanCode);
+        if (codePeerId) targets.add(codePeerId);
       }
 
-      call.on('close', () => {
-        if (status === 'streaming') {
-          setStatus('idle');
-          setErrorMessage("Se cerró la conexión con la consola VAR.");
+      if (targets.size === 0 && cleanId) {
+        for (const origin of relayOrigins) {
+          try {
+            const resp = await fetch(`${origin}/api/var/host/${encodeURIComponent(matchKey)}`, { cache: 'no-store' });
+            if (resp.ok) {
+              const json = await resp.json();
+              if (json?.hostPeerId) {
+                resolvedHostPeerIdRef.current = String(json.hostPeerId);
+                targets.add(resolvedHostPeerIdRef.current);
+                break;
+              }
+            }
+          } catch {}
         }
-      });
-
-      call.on('error', (err) => {
-        console.error("Error en llamada:", err);
-        setStatus('error');
-        setErrorMessage("Error de conexión: " + (err.message || 'Desconectado'));
-      });
-
-      setStatus('streaming');
-    });
-
-    peer.on('error', (err: any) => {
-      console.error("Error PeerJS en Transmisor:", err);
-      setStatus('error');
-      if (err.type === 'peer-unavailable') {
-        setErrorMessage(`No se encontró la consola VAR (${cleanId}). Asegúrate de tener abierta la Consola de Desafío en la PC.`);
-      } else {
-        setErrorMessage("Error de conexión: " + (err.message || err.type || 'Fallo de red'));
+        if (targets.size === 0) targets.add(getVarPeerId(cleanId));
       }
-    });
 
-    peer.on('disconnected', () => {
-      if (status === 'streaming') {
-        setStatus('idle');
+      return Array.from(targets);
+    };
+
+    // CANAL 1 y 2: WebSocket /ws + PeerJS DataChannel + HTTP Relay + BroadcastChannel
+    const sendRelayFrame = async () => {
+      if (stoppedRef.current || postInFlight) return;
+      postInFlight = true;
+      try {
+        const frameDataUrl = captureFrame();
+        const bodyPayload = {
+          camId,
+          sectionId: section || 'attack',
+          label: label || 'Cámara Celular VAR',
+          frameDataUrl,
+          updatedAt: Date.now(),
+        };
+
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          try {
+            wsRef.current.send(JSON.stringify({ type: 'VAR_FRAME', matchId: matchKey, ...bodyPayload }));
+            relayConnectedRef.current = true;
+            if (statusRef.current !== 'streaming') {
+              setStatusSafe('streaming');
+              setErrorMessage('');
+            }
+          } catch {}
+        }
+
+        let sentViaDataChannel = false;
+        dataConnsRef.current.forEach((conn) => {
+          if (conn && conn.open) {
+            try {
+              conn.send({ type: 'VAR_FRAME', ...bodyPayload });
+              sentViaDataChannel = true;
+            } catch {}
+          }
+        });
+        if (sentViaDataChannel) {
+          p2pConnectedRef.current = true;
+          if (statusRef.current !== 'streaming') {
+            setStatusSafe('streaming');
+            setErrorMessage('');
+          }
+        }
+
+        try {
+          if (typeof BroadcastChannel !== 'undefined') {
+            const ch = new BroadcastChannel(`jsport_var_${matchKey}`);
+            ch.postMessage({ type: 'VAR_FRAME', ...bodyPayload });
+            ch.close();
+          }
+        } catch {}
+
+        const results = await Promise.all(
+          relayOrigins.map((origin) =>
+            fetch(`${origin}/api/var/cameras/${encodeURIComponent(matchKey)}`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(bodyPayload),
+            })
+              .then((r) => r.ok)
+              .catch(() => false)
+          )
+        );
+
+        if (results.some(Boolean)) {
+          relayFailures = 0;
+          relayConnectedRef.current = true;
+          if (statusRef.current !== 'streaming') {
+            setStatusSafe('streaming');
+            setErrorMessage('');
+          }
+        } else {
+          relayFailures++;
+          if (relayFailures >= 18 && !p2pConnectedRef.current && !relayConnectedRef.current) {
+            setStatusSafe('error');
+            setErrorMessage('No se encontró la consola VAR activa. Verifica el código ingresado.');
+          }
+        }
+      } finally {
+        postInFlight = false;
       }
-    });
+    };
+
+    sendRelayFrame();
+    relayTimerRef.current = setInterval(sendRelayFrame, 280);
+
+    // CANAL 3: PeerJS WebRTC (MediaCall 30fps + DataChannel directo al código / hostPeerId)
+    let peerRetries = 0;
+    const startPeerConnection = async () => {
+      if (stoppedRef.current) return;
+      dataConnsRef.current.forEach((c) => {
+        try {
+          c.close();
+        } catch {}
+      });
+      dataConnsRef.current = [];
+      if (peerRef.current) {
+        try {
+          peerRef.current.destroy();
+        } catch {}
+        peerRef.current = null;
+      }
+
+      const targetIds = await resolveTargetPeerIds();
+      if (stoppedRef.current || targetIds.length === 0) return;
+
+      try {
+        const peer = new Peer(PEER_CONFIG);
+        peerRef.current = peer;
+
+        peer.on('open', () => {
+          if (stoppedRef.current) return;
+          const currentStream = streamRef.current || activeStream;
+
+          targetIds.forEach((targetHostId) => {
+            // 3A. DataChannel fiable
+            try {
+              const conn = peer.connect(targetHostId, { reliable: true });
+              dataConnsRef.current.push(conn);
+              conn.on('open', () => {
+                p2pConnectedRef.current = true;
+                setStatusSafe('streaming');
+                setErrorMessage('');
+                try {
+                  conn.send({
+                    type: 'VAR_FRAME',
+                    camId,
+                    sectionId: section || 'attack',
+                    label: label || 'Cámara Celular VAR',
+                    frameDataUrl: captureFrame(),
+                    updatedAt: Date.now(),
+                  });
+                } catch {}
+              });
+              conn.on('close', () => {
+                dataConnsRef.current = dataConnsRef.current.filter((c) => c !== conn);
+              });
+              conn.on('error', () => {
+                dataConnsRef.current = dataConnsRef.current.filter((c) => c !== conn);
+              });
+            } catch {}
+
+            // 3B. MediaCall 30fps
+            try {
+              const call = peer.call(targetHostId, currentStream, {
+                metadata: {
+                  label: label || 'Cámara Celular',
+                  section: section || 'attack',
+                  transmitterId: camId,
+                },
+              });
+              if (call) {
+                call.on('close', () => {
+                  if (!stoppedRef.current && !relayConnectedRef.current && dataConnsRef.current.every((c) => !c.open)) {
+                    p2pConnectedRef.current = false;
+                    if (peerRetries < 10) {
+                      peerRetries++;
+                      peerRetryTimerRef.current = setTimeout(startPeerConnection, 3000);
+                    }
+                  }
+                });
+              }
+            } catch {}
+          });
+        });
+
+        peer.on('error', () => {
+          p2pConnectedRef.current = false;
+          if (!stoppedRef.current && peerRetries < 10) {
+            peerRetries++;
+            peerRetryTimerRef.current = setTimeout(startPeerConnection, 3200);
+          }
+        });
+      } catch {}
+    };
+
+    startPeerConnection();
   };
 
-  const initAndAutoConnect = async (cleanMatchId: string, label: string, section: any) => {
+  const initAndAutoConnect = async (
+    cleanMatchId: string,
+    label: string,
+    section: string,
+    cleanCode = ''
+  ) => {
     const stream = await startLocalCamera('environment');
     if (stream) {
-      connectToMaster(stream, cleanMatchId, label, section);
+      connectToMaster(stream, cleanMatchId, label, section, cleanCode);
     }
   };
 
-  // Alternar entre cámara trasera y delantera
   const toggleFacingMode = async () => {
     const newFacing = facingMode === 'environment' ? 'user' : 'environment';
     setFacingMode(newFacing);
     const newStream = await startLocalCamera(newFacing);
-    if (newStream && status === 'streaming') {
-      if (peerRef.current) {
-        try { peerRef.current.destroy(); } catch(e){}
-      }
-      connectToMaster(newStream);
+    if (newStream && (statusRef.current === 'streaming' || statusRef.current === 'connecting')) {
+      connectToMaster(newStream, matchId, cameraLabel, assignedSection, connectCode);
     }
   };
 
   const stopTransmission = () => {
-    if (peerRef.current) {
-      try { peerRef.current.destroy(); } catch (e) {}
-      peerRef.current = null;
-    }
+    cleanupRemoteRegistration();
+    clearConnectionLoops();
     if (streamRef.current) {
-      try { streamRef.current.getTracks().forEach(t => t.stop()); } catch (e) {}
+      try {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+      } catch {}
       streamRef.current = null;
     }
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
-    setStatus('idle');
+    relayConnectedRef.current = false;
+    p2pConnectedRef.current = false;
+    setStatusSafe('idle');
   };
 
   const handleManualStart = async () => {
-    if (!matchId.trim()) {
-      setErrorMessage("Por favor ingresa el código del partido.");
+    const cleanCode = normalizeVarConnectCode(connectCode);
+    if (!cleanCode && !matchId.trim()) {
+      setErrorMessage('Por favor ingresa el Código de Conexión (ej: CAM-4K9M).');
       return;
     }
+    stoppedRef.current = false;
+
+    let targetMatch = matchId.trim() || cleanCode;
+    let targetSection = assignedSection;
+    let targetLabel = cameraLabel;
+
+    if (cleanCode) {
+      const info = await resolveCodeFromServer(cleanCode);
+      if (info.found) {
+        if (info.matchId) {
+          targetMatch = info.matchId;
+          setMatchId(info.matchId);
+        }
+        if (info.sectionId) {
+          targetSection = info.sectionId;
+          setAssignedSection(info.sectionId);
+        }
+        if (info.label && (cameraLabel === 'Cámara Celular VAR' || !cameraLabel.trim())) {
+          targetLabel = info.label;
+          setCameraLabel(info.label);
+        }
+        if (info.hostPeerId) {
+          resolvedHostPeerIdRef.current = info.hostPeerId;
+        }
+      }
+    }
+
     const stream = await startLocalCamera(facingMode);
     if (stream) {
-      connectToMaster(stream, matchId, cameraLabel, assignedSection);
+      connectToMaster(stream, targetMatch, targetLabel, targetSection, cleanCode);
     }
   };
 
-  // INTERFAZ LIMPIA FULL-SCREEN: Solo la cámara grabando sin botones de configuración molestos
   return (
     <div className="fixed inset-0 w-full h-full bg-black text-white overflow-hidden select-none touch-none">
-      
-      {/* Video en Vivo de la Cámara a Pantalla Completa */}
-      <video 
+      <video
         ref={videoRef}
-        autoPlay 
-        playsInline 
-        muted 
+        autoPlay
+        playsInline
+        muted
         className="absolute inset-0 w-full h-full object-cover z-0"
       />
 
-      {/* Rótulo Superior Minimalista: Estado de Transmisión */}
       <div className="absolute top-4 inset-x-4 z-30 flex items-center justify-between pointer-events-none">
         <div className="flex items-center gap-2 bg-black/75 backdrop-blur-md px-3.5 py-1.5 rounded-full border border-white/20 shadow-xl pointer-events-auto">
           {status === 'streaming' ? (
             <>
               <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse"></span>
               <span className="text-[11px] font-black uppercase tracking-wider text-white">
-                🔴 GRABANDO • {cameraLabel}
+                🔴 EN VIVO • {cameraLabel}
               </span>
             </>
           ) : status === 'connecting' ? (
@@ -248,24 +707,29 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
             <>
               <span className="w-2.5 h-2.5 rounded-full bg-slate-400"></span>
               <span className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
-                LISTO PARA TRANSMITIR
+                LISTO PARA CONECTAR
               </span>
             </>
           )}
         </div>
 
-        {/* Botones Flotantes Mínimos (Cambiar Lente y Salir) */}
         <div className="flex items-center gap-2 pointer-events-auto">
           <button
+            type="button"
             onClick={toggleFacingMode}
             className="w-10 h-10 rounded-full bg-black/70 backdrop-blur-md border border-white/20 text-white flex items-center justify-center text-base shadow-xl active:scale-95 transition"
             title="Cambiar Cámara Delantera / Trasera"
           >
             🔄
           </button>
-          
-          <button 
-            onClick={onExit}
+
+          <button
+            type="button"
+            onClick={() => {
+              stoppedRef.current = true;
+              stopTransmission();
+              onExit();
+            }}
             className="w-10 h-10 rounded-full bg-black/70 backdrop-blur-md border border-white/20 text-white flex items-center justify-center text-sm font-bold shadow-xl active:scale-95 transition"
             title="Cerrar Transmisión"
           >
@@ -274,13 +738,11 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         </div>
       </div>
 
-      {/* Marca de agua de encuadre VAR (Líneas sutiles de referencia de cancha) */}
       <div className="absolute inset-0 pointer-events-none z-10 flex items-center justify-center">
         <div className="w-[85%] h-[75%] border border-white/15 rounded-3xl relative">
           <div className="absolute top-2 left-3 text-[9px] font-mono text-white/40 uppercase tracking-widest">
-            VAR CHALLENGE • 720p HD 30 FPS
+            VAR CHALLENGE • EN VIVO
           </div>
-          {/* Pequeñas cruces en las esquinas */}
           <div className="absolute -top-1 -left-1 w-3 h-3 border-t-2 border-l-2 border-cyan-400"></div>
           <div className="absolute -top-1 -right-1 w-3 h-3 border-t-2 border-r-2 border-cyan-400"></div>
           <div className="absolute -bottom-1 -left-1 w-3 h-3 border-b-2 border-l-2 border-cyan-400"></div>
@@ -288,17 +750,16 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         </div>
       </div>
 
-      {/* Si no está transmitiendo, pantalla simple para iniciar con 1 toque */}
       {status !== 'streaming' && status !== 'connecting' && (
-        <div className="absolute inset-0 bg-black/80 backdrop-blur-md z-40 flex flex-col items-center justify-center p-6 text-center">
-          <div className="max-w-sm w-full bg-slate-900/90 border border-white/15 p-6 rounded-3xl shadow-2xl flex flex-col gap-4">
+        <div className="absolute inset-0 bg-black/85 backdrop-blur-md z-40 flex flex-col items-center justify-center p-5 text-center overflow-y-auto">
+          <div className="max-w-sm w-full bg-slate-900/95 border border-cyan-500/35 p-6 rounded-3xl shadow-2xl flex flex-col gap-3.5">
             <span className="text-4xl">📹</span>
             <div>
               <h2 className="text-lg font-black uppercase text-white tracking-wide">
-                Cámara de Desafío VAR
+                Conectar Cámara VAR
               </h2>
               <p className="text-xs text-slate-400 mt-1">
-                {cameraLabel ? `Sección: ${cameraLabel}` : 'Transmite la cámara de este teléfono a la consola central.'}
+                Ingresa el código de conexión de tu consola para sincronizar en tiempo real.
               </p>
             </div>
 
@@ -308,34 +769,69 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
               </div>
             )}
 
-            {!matchId && (
-              <>
-                <input
-                  type="text"
-                  placeholder="CÓDIGO DEL PARTIDO"
-                  value={matchId}
-                  onChange={e => setMatchId(e.target.value)}
-                  className="w-full bg-black/60 border border-white/20 rounded-xl px-4 py-2.5 text-center text-sm font-mono uppercase tracking-widest text-white outline-none focus:border-cyan-400"
-                />
-                <input
-                  type="text"
-                  placeholder="Nombre de cámara (ej: Cámara 3 - Red)"
-                  value={cameraLabel}
-                  onChange={e => setCameraLabel(e.target.value)}
-                  className="w-full bg-black/60 border border-white/20 rounded-xl px-4 py-2 text-center text-xs font-bold text-white outline-none focus:border-cyan-400"
-                />
-              </>
-            )}
+            <div className="space-y-1 text-left">
+              <label className="text-[10px] font-bold uppercase tracking-wider text-cyan-300 block">
+                🔑 Código de Conexión de Cámara
+              </label>
+              <input
+                type="text"
+                placeholder="EJ: CAM-4K9M"
+                value={connectCode}
+                onChange={(e) => setConnectCode(e.target.value.toUpperCase())}
+                className="w-full bg-black/70 border border-cyan-500/40 rounded-xl px-4 py-3 text-center text-lg font-mono font-black uppercase tracking-[0.2em] text-cyan-200 outline-none focus:border-cyan-400"
+              />
+              {resolvedCodeBadge && (
+                <p className="text-[11px] font-bold text-emerald-300 pt-0.5 text-center">
+                  {resolvedCodeBadge}
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-1 text-left">
+              <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                Sección del Desafío
+              </label>
+              <select
+                value={assignedSection}
+                onChange={(e) => setAssignedSection(e.target.value)}
+                className="w-full bg-black/70 border border-white/15 rounded-xl px-3 py-2.5 text-xs font-bold text-white outline-none focus:border-cyan-400"
+              >
+                {SECTION_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1 text-left">
+              <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                Nombre de Cámara (Opcional)
+              </label>
+              <input
+                type="text"
+                placeholder="Ej: Red / Ataque - Cám 2"
+                value={cameraLabel}
+                onChange={(e) => setCameraLabel(e.target.value)}
+                className="w-full bg-black/70 border border-white/15 rounded-xl px-3 py-2 text-center text-xs font-bold text-white outline-none focus:border-cyan-400"
+              />
+            </div>
 
             <button
+              type="button"
               onClick={handleManualStart}
-              className="w-full bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white font-black text-sm py-3.5 rounded-2xl uppercase tracking-wider shadow-lg shadow-red-600/30 active:scale-95 transition"
+              className="w-full bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white font-black text-sm py-3.5 rounded-2xl uppercase tracking-wider shadow-lg shadow-red-600/30 active:scale-95 transition mt-1"
             >
-              🔴 Comenzar a Filmar
+              🔴 Conectar y Transmitir
             </button>
 
             <button
-              onClick={onExit}
+              type="button"
+              onClick={() => {
+                stoppedRef.current = true;
+                stopTransmission();
+                onExit();
+              }}
               className="text-xs text-slate-400 hover:text-white uppercase tracking-wider py-1"
             >
               Cancelar y Salir
@@ -344,13 +840,11 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         </div>
       )}
 
-      {/* Rótulo inferior sutil: Todo se controla desde la PC */}
       <div className="absolute bottom-4 inset-x-4 z-20 flex justify-center pointer-events-none">
         <div className="bg-black/60 backdrop-blur-sm text-slate-300 text-[10px] px-3.5 py-1 rounded-full border border-white/10 uppercase tracking-widest font-mono">
-          Controlado desde el Panel Arbitral
+          {activeSessionRef.current?.code ? `Código: ${activeSessionRef.current.code} · ` : ''}Controlado desde el Panel Arbitral
         </div>
       </div>
-
     </div>
   );
 };
