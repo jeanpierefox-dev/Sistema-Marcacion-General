@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Peer, DataConnection } from 'peerjs';
 import {
   PEER_CONFIG,
+  expandVarCodeCandidates,
+  getVarCodeFallbackPeerIds,
   getVarCodePeerId,
   getVarPeerId,
   getVarRelayOrigins,
@@ -29,6 +31,7 @@ interface ResolvedCodeInfo {
   sectionId?: string;
   label?: string;
   hostPeerId?: string;
+  hostPeerIds?: string[];
 }
 
 export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
@@ -53,6 +56,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
   const dataConnsRef = useRef<DataConnection[]>([]);
   const hostPeerIdFromUrlRef = useRef<string>('');
   const resolvedHostPeerIdRef = useRef<string>('');
+  const resolvedHostPeerIdsRef = useRef<string[]>([]);
   const transmitterIdRef = useRef<string>(
     `cam_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
   );
@@ -66,28 +70,32 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
   const stoppedRef = useRef<boolean>(false);
 
   const resolveCodeFromServer = async (rawCode: string): Promise<ResolvedCodeInfo> => {
-    const clean = normalizeVarConnectCode(rawCode);
-    if (!clean) return { found: false };
+    const candidates = expandVarCodeCandidates(rawCode);
+    if (candidates.length === 0) return { found: false };
+    const clean = candidates[0];
     const origins = getVarRelayOrigins(false);
 
-    for (const origin of origins) {
-      try {
-        const resp = await fetch(`${origin}/api/var/code/${encodeURIComponent(clean)}`, { cache: 'no-store' });
-        const ct = resp.headers.get('content-type') || '';
-        if (resp.ok && ct.includes('application/json')) {
-          const json = await resp.json();
-          if (json?.found) {
-            return {
-              found: true,
-              code: clean,
-              matchId: json.matchId,
-              sectionId: json.sectionId,
-              label: json.label,
-              hostPeerId: json.hostPeerId,
-            };
+    for (const candidate of candidates) {
+      for (const origin of origins) {
+        try {
+          const resp = await fetch(`${origin}/api/var/code/${encodeURIComponent(candidate)}`, { cache: 'no-store' });
+          const ct = resp.headers.get('content-type') || '';
+          if (resp.ok && ct.includes('application/json')) {
+            const json = await resp.json();
+            if (json?.found) {
+              return {
+                found: true,
+                code: json.code || candidate,
+                matchId: json.matchId,
+                sectionId: json.sectionId,
+                label: json.label,
+                hostPeerId: json.hostPeerId,
+                hostPeerIds: Array.isArray(json.hostPeerIds) ? json.hostPeerIds : undefined,
+              };
+            }
           }
-        }
-      } catch {}
+        } catch {}
+      }
     }
 
     // Fallback por WebSocket /ws si está disponible
@@ -96,45 +104,44 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         const wsResult = await new Promise<ResolvedCodeInfo>((resolve) => {
           const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
           const tempWs = new WebSocket(`${proto}//${window.location.host}/ws`);
-          const timer = setTimeout(() => {
+          let settled = false;
+          const finish = (res: ResolvedCodeInfo) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
             try { tempWs.close(); } catch {}
-            resolve({ found: false, code: clean });
-          }, 1100);
+            resolve(res);
+          };
+          const timer = setTimeout(() => finish({ found: false, code: clean }), 1100);
           tempWs.onopen = () => {
-            try { tempWs.send(JSON.stringify({ type: 'VAR_JOIN_CODE', code: clean })); } catch {}
+            candidates.forEach((candidate) => {
+              try { tempWs.send(JSON.stringify({ type: 'VAR_JOIN_CODE', code: candidate })); } catch {}
+            });
           };
           tempWs.onmessage = (ev) => {
             try {
               const msg = JSON.parse(String(ev.data));
-              if (msg?.type === 'VAR_CODE_INFO') {
-                clearTimeout(timer);
-                try { tempWs.close(); } catch {}
-                if (msg.found) {
-                  resolve({
-                    found: true,
-                    code: clean,
-                    matchId: msg.matchId,
-                    sectionId: msg.sectionId,
-                    label: msg.label,
-                    hostPeerId: msg.hostPeerId,
-                  });
-                } else {
-                  resolve({ found: false, code: clean });
-                }
+              if (msg?.type === 'VAR_CODE_INFO' && msg.found) {
+                finish({
+                  found: true,
+                  code: msg.code || clean,
+                  matchId: msg.matchId,
+                  sectionId: msg.sectionId,
+                  label: msg.label,
+                  hostPeerId: msg.hostPeerId,
+                  hostPeerIds: Array.isArray(msg.hostPeerIds) ? msg.hostPeerIds : undefined,
+                });
               }
             } catch {}
           };
-          tempWs.onerror = () => {
-            clearTimeout(timer);
-            resolve({ found: false, code: clean });
-          };
+          tempWs.onerror = () => finish({ found: false, code: clean });
         });
         if (wsResult.found) return wsResult;
       } catch {}
     }
 
-    // Fallback directo vía Firestore REST (útil entre orígenes distintos sin cookie de sesión)
-    const fsInfo = await readVarCodeFromFirestore(clean);
+    // Fallback directo vía Firestore REST (útil entre orígenes distintos o sin backend activo)
+    const fsInfo = await readVarCodeFromFirestore(rawCode);
     if (fsInfo.found) return fsInfo;
 
     return { found: false, code: clean };
@@ -152,11 +159,18 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       const info = await resolveCodeFromServer(clean);
       if (cancelled) return;
       if (info.found) {
-        const isMasterVarCode = clean.startsWith('VAR-');
+        const effectiveCode = info.code || clean;
+        const isMasterVarCode = effectiveCode.startsWith('VAR-');
         if (info.matchId) setMatchId(info.matchId);
         if (info.sectionId && !isMasterVarCode) setAssignedSection(info.sectionId);
         if (info.label && !isMasterVarCode) setCameraLabel(info.label);
-        if (info.hostPeerId) resolvedHostPeerIdRef.current = info.hostPeerId;
+        const ids = Array.from(
+          new Set([info.hostPeerId, ...(info.hostPeerIds || [])].map((x) => (x || '').trim()).filter(Boolean))
+        );
+        if (ids.length > 0) {
+          resolvedHostPeerIdRef.current = ids[0];
+          resolvedHostPeerIdsRef.current = ids;
+        }
         const secName = isMasterVarCode
           ? 'Consola Multi-Cámara VAR'
           : SECTION_OPTIONS.find((s) => s.id === info.sectionId)?.label || info.sectionId || 'VAR';
@@ -358,7 +372,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
     codeToUse = connectCode,
     codeAlreadyConfirmed = false
   ) => {
-    const cleanCode = normalizeVarConnectCode(codeToUse);
+    let cleanCode = normalizeVarConnectCode(codeToUse);
     const cleanId = (targetMatchId || cleanCode || '').trim();
     if (!cleanId && !cleanCode) {
       setErrorMessage('Ingresa el código de conexión mostrado en la consola VAR.');
@@ -386,7 +400,23 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
     let relayFailures = 0;
     let postInFlight = false;
     let lastResolveCheck = 0;
+    const pendingDialTargets = new Set<string>();
+    const dialedTargetsAt = new Map<string, number>();
+    let dialTargetRef: ((targetHostId: string, force?: boolean) => void) | null = null;
     let triggerPeerRef: (() => void) | null = null;
+
+    const ensureTargetsDialed = (ids: string[], force = false) => {
+      const cleaned = ids.map((x) => (x || '').trim()).filter(Boolean);
+      if (cleaned.length === 0) return;
+      if (peerRef.current && !peerRef.current.destroyed && peerRef.current.open) {
+        cleaned.forEach((id) => dialTargetRef?.(id, force));
+      } else {
+        cleaned.forEach((id) => pendingDialTargets.add(id));
+        if (!peerRef.current || peerRef.current.destroyed) {
+          triggerPeerRef?.();
+        }
+      }
+    };
 
     const captureFrame = (): string => {
       const videoEl = videoRef.current;
@@ -412,6 +442,10 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
     const applyResolvedInfo = (info: ResolvedCodeInfo) => {
       if (!info.found) return;
       codeConfirmed = true;
+      if (info.code) {
+        cleanCode = normalizeVarConnectCode(info.code);
+        if (activeSessionRef.current) activeSessionRef.current.code = cleanCode;
+      }
       const isMasterVarCode = cleanCode.startsWith('VAR-');
       if (info.matchId) {
         const nextKey = normalizeVarMatchKey(info.matchId);
@@ -429,10 +463,16 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         resolvedLabel = info.label;
         setCameraLabel(info.label);
       }
-      if (info.hostPeerId && info.hostPeerId !== resolvedHostPeerIdRef.current) {
-        resolvedHostPeerIdRef.current = info.hostPeerId;
-        if (!p2pConnectedRef.current) {
-          triggerPeerRef?.();
+      const discoveredIds = Array.from(
+        new Set([info.hostPeerId, ...(info.hostPeerIds || [])].map((x) => (x || '').trim()).filter(Boolean))
+      );
+      if (discoveredIds.length > 0) {
+        const merged = Array.from(new Set([...discoveredIds, ...resolvedHostPeerIdsRef.current]));
+        const hasNew = discoveredIds.some((id) => !resolvedHostPeerIdsRef.current.includes(id));
+        resolvedHostPeerIdsRef.current = merged;
+        resolvedHostPeerIdRef.current = discoveredIds[0];
+        if (hasNew && !p2pConnectedRef.current) {
+          ensureTargetsDialed(discoveredIds);
         }
       }
     };
@@ -447,7 +487,9 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         ws.onopen = () => {
           if (stoppedRef.current) return;
           if (cleanCode) {
-            try { ws.send(JSON.stringify({ type: 'VAR_JOIN_CODE', code: cleanCode })); } catch {}
+            expandVarCodeCandidates(cleanCode).forEach((candidate) => {
+              try { ws.send(JSON.stringify({ type: 'VAR_JOIN_CODE', code: candidate })); } catch {}
+            });
           }
           try {
             ws.send(
@@ -475,11 +517,12 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
             if (msg?.type === 'VAR_CODE_INFO' && msg.found) {
               applyResolvedInfo({
                 found: true,
-                code: cleanCode,
+                code: msg.code || cleanCode,
                 matchId: msg.matchId,
                 sectionId: msg.sectionId,
                 label: msg.label,
                 hostPeerId: msg.hostPeerId,
+                hostPeerIds: Array.isArray(msg.hostPeerIds) ? msg.hostPeerIds : undefined,
               });
             }
           } catch {}
@@ -494,17 +537,31 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
     };
     openWebSocket();
 
+    const getCandidateFallbackPeerIds = (): string[] => {
+      if (!cleanCode) return [];
+      const all = new Set<string>();
+      expandVarCodeCandidates(cleanCode).forEach((candidate) => {
+        getVarCodeFallbackPeerIds(candidate).forEach((pid) => all.add(pid));
+      });
+      return Array.from(all);
+    };
+
     const resolveTargetPeerIds = async (): Promise<string[]> => {
       const targets = new Set<string>();
       if (hostPeerIdFromUrlRef.current) targets.add(hostPeerIdFromUrlRef.current);
       if (resolvedHostPeerIdRef.current) targets.add(resolvedHostPeerIdRef.current);
+      resolvedHostPeerIdsRef.current.forEach((id) => targets.add(id));
+      pendingDialTargets.forEach((id) => targets.add(id));
 
       if (cleanCode) {
         const info = await resolveCodeFromServer(cleanCode);
         if (info.found) {
           applyResolvedInfo(info);
           if (info.hostPeerId) targets.add(info.hostPeerId);
+          (info.hostPeerIds || []).forEach((id) => targets.add(id));
         }
+        const primaryFallbacks = getVarCodeFallbackPeerIds(info.code || cleanCode).slice(0, 2);
+        primaryFallbacks.forEach((id) => targets.add(id));
         const codePeerId = getVarCodePeerId(cleanCode);
         if (codePeerId) targets.add(codePeerId);
       }
@@ -535,9 +592,13 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       if (stoppedRef.current || postInFlight) return;
       postInFlight = true;
       try {
-        // Si aún no resolvemos el matchId/hostPeerId real del código, reintentar consulta cada ~2.8s
+        // Si aún no resolvemos o no tenemos canal P2P activo, reconsultar periódicamente código y hostPeerIds
         const now = Date.now();
-        if (cleanCode && (!codeConfirmed || !resolvedHostPeerIdRef.current) && now - lastResolveCheck > 2800) {
+        if (
+          cleanCode &&
+          (!codeConfirmed || resolvedHostPeerIdsRef.current.length === 0 || !p2pConnectedRef.current) &&
+          now - lastResolveCheck > 2800
+        ) {
           lastResolveCheck = now;
           resolveCodeFromServer(cleanCode)
             .then((info) => {
@@ -623,7 +684,11 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
           const wsStillConnecting = wsRef.current && wsRef.current.readyState === WebSocket.CONNECTING;
           if (relayFailures >= 75 && !p2pConnectedRef.current && !relayConnectedRef.current && !wsStillConnecting) {
             setStatusSafe('error');
-            setErrorMessage('No se encontró la consola VAR activa. Verifica el código ingresado y que la consola esté abierta.');
+            setErrorMessage(
+              codeConfirmed
+                ? 'Consola VAR encontrada, conectando señal de video P2P... Verifica usar la misma app o red e intenta nuevamente.'
+                : 'No se encontró la consola VAR activa. Verifica el código ingresado y que la consola esté abierta.'
+            );
           }
         }
       } finally {
@@ -634,7 +699,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
     sendRelayFrame();
     relayTimerRef.current = setInterval(sendRelayFrame, 280);
 
-    // CANAL 3: PeerJS WebRTC (MediaCall 30fps + DataChannel directo al código / hostPeerId)
+    // CANAL 3: PeerJS WebRTC (MediaCall 30fps + DataChannel directo al código / hostPeerIds sin tumbar llamadas vivas)
     let peerRetries = 0;
     const startPeerConnection = async () => {
       if (stoppedRef.current) return;
@@ -644,6 +709,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         } catch {}
       });
       dataConnsRef.current = [];
+      dialedTargetsAt.clear();
       if (peerRef.current) {
         try {
           peerRef.current.destroy();
@@ -658,13 +724,22 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         const peer = new Peer(PEER_CONFIG);
         peerRef.current = peer;
 
-        const dialHost = (targetHostId: string) => {
-          if (!targetHostId || stoppedRef.current || peer.destroyed) return;
+        const dialHost = (targetHostId: string, force = false) => {
+          const targetId = (targetHostId || '').trim();
+          if (!targetId || stoppedRef.current || peer.destroyed || !peer.open) return;
+
+          const alreadyOpen = dataConnsRef.current.some((c) => c.open && c.peer === targetId);
+          if (alreadyOpen) return;
+
+          const lastDial = dialedTargetsAt.get(targetId) || 0;
+          if (!force && Date.now() - lastDial < 6000) return;
+          dialedTargetsAt.set(targetId, Date.now());
+
           const currentStream = streamRef.current || activeStream;
 
           // 3A. DataChannel fiable
           try {
-            const conn = peer.connect(targetHostId, { reliable: true });
+            const conn = peer.connect(targetId, { reliable: true });
             dataConnsRef.current.push(conn);
             conn.on('open', () => {
               p2pConnectedRef.current = true;
@@ -684,7 +759,11 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
             });
             conn.on('data', (msg: any) => {
               if (msg?.type === 'VAR_HOST_HANDOFF' && msg.hostPeerId) {
-                resolvedHostPeerIdRef.current = String(msg.hostPeerId);
+                const handoffId = String(msg.hostPeerId).trim();
+                resolvedHostPeerIdRef.current = handoffId;
+                if (handoffId && !resolvedHostPeerIdsRef.current.includes(handoffId)) {
+                  resolvedHostPeerIdsRef.current = [handoffId, ...resolvedHostPeerIdsRef.current];
+                }
                 if (msg.matchId) {
                   matchKey = normalizeVarMatchKey(String(msg.matchId));
                   setMatchId(String(msg.matchId));
@@ -703,7 +782,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
 
           // 3B. MediaCall 30fps
           try {
-            const call = peer.call(targetHostId, currentStream, {
+            const call = peer.call(targetId, currentStream, {
               metadata: {
                 label: resolvedLabel || 'Cámara Celular',
                 section: resolvedSection || 'attack',
@@ -715,8 +794,9 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
               call.on('close', () => {
                 if (!stoppedRef.current && !relayConnectedRef.current && dataConnsRef.current.every((c) => !c.open)) {
                   p2pConnectedRef.current = false;
-                  if (peerRetries < 12) {
+                  if (peerRetries < 15) {
                     peerRetries++;
+                    if (peerRetryTimerRef.current) clearTimeout(peerRetryTimerRef.current);
                     peerRetryTimerRef.current = setTimeout(startPeerConnection, 3000);
                   }
                 }
@@ -725,15 +805,52 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
           } catch {}
         };
 
+        dialTargetRef = dialHost;
+
         peer.on('open', () => {
           if (stoppedRef.current) return;
-          targetIds.forEach(dialHost);
+          const allInitial = Array.from(
+            new Set([
+              ...targetIds,
+              ...resolvedHostPeerIdsRef.current,
+              ...Array.from(pendingDialTargets),
+            ])
+          );
+          pendingDialTargets.clear();
+          allInitial.forEach((id) => dialHost(id));
         });
 
-        peer.on('error', () => {
+        peer.on('error', (err: any) => {
+          if (stoppedRef.current) return;
+          const errType = err?.type || '';
           const stillOpen = dataConnsRef.current.some((c) => c.open);
           p2pConnectedRef.current = stillOpen;
-          if (!stoppedRef.current && !stillOpen && peerRetries < 12) {
+
+          // Un peer objetivo faltante (ej. ranura base tomada por pestaña vieja) NO debe destruir el Peer ni matar las conexiones activas
+          if (errType === 'peer-unavailable') {
+            if (!stillOpen && peer.open && !peer.destroyed) {
+              const fallbackSlots = [
+                ...resolvedHostPeerIdsRef.current,
+                ...getCandidateFallbackPeerIds(),
+              ];
+              fallbackSlots.forEach((id) => dialHost(id));
+              if (cleanCode) {
+                setTimeout(() => {
+                  if (stoppedRef.current || p2pConnectedRef.current) return;
+                  resolveCodeFromServer(cleanCode)
+                    .then((info) => {
+                      if (!stoppedRef.current && info.found) {
+                        applyResolvedInfo(info);
+                      }
+                    })
+                    .catch(() => {});
+                }, 1800);
+              }
+            }
+            return;
+          }
+
+          if (!stillOpen && peerRetries < 15) {
             peerRetries++;
             if (peerRetryTimerRef.current) clearTimeout(peerRetryTimerRef.current);
             peerRetryTimerRef.current = setTimeout(startPeerConnection, 3200);
@@ -798,10 +915,13 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
     let codeConfirmed = false;
 
     if (cleanCode) {
+      resolvedHostPeerIdRef.current = hostPeerIdFromUrlRef.current || '';
+      resolvedHostPeerIdsRef.current = hostPeerIdFromUrlRef.current ? [hostPeerIdFromUrlRef.current] : [];
       const info = await resolveCodeFromServer(cleanCode);
       if (info.found) {
         codeConfirmed = true;
-        const isMasterVarCode = cleanCode.startsWith('VAR-');
+        const effectiveCode = normalizeVarConnectCode(info.code || cleanCode);
+        const isMasterVarCode = effectiveCode.startsWith('VAR-');
         if (info.matchId) {
           targetMatch = info.matchId;
           setMatchId(info.matchId);
@@ -814,8 +934,12 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
           targetLabel = info.label;
           setCameraLabel(info.label);
         }
-        if (info.hostPeerId) {
-          resolvedHostPeerIdRef.current = info.hostPeerId;
+        const ids = Array.from(
+          new Set([info.hostPeerId, ...(info.hostPeerIds || [])].map((x) => (x || '').trim()).filter(Boolean))
+        );
+        if (ids.length > 0) {
+          resolvedHostPeerIdRef.current = ids[0];
+          resolvedHostPeerIdsRef.current = ids;
         }
       }
     }

@@ -4,12 +4,14 @@ import { LiveMatchState, Team, Tournament, VarChallengeState } from '../types';
 import {
   PEER_CONFIG,
   generateVarConnectCode,
+  getVarCodeFallbackPeerIds,
   getVarCodePeerId,
   getVarDirectUrl,
   getVarRelayOrigins,
   normalizeVarConnectCode,
   normalizeVarMatchKey,
   probeSharedOriginAvailable,
+  writeVarCodeToFirestore,
 } from '../constants/peerConfig';
 import { QRCodeSVG } from 'qrcode.react';
 
@@ -193,6 +195,8 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
   const peerRef = useRef<Peer | null>(null);
   const codePeersRef = useRef<Map<string, Peer>>(new Map());
+  const boundCodePeerIdsRef = useRef<Map<string, string>>(new Map());
+  const lastFsSyncSigRef = useRef<Record<string, string>>({});
   const registeredCodesRef = useRef<
     Map<string, { code: string; sectionId: ChallengeSectionId; label: string }>
   >(new Map());
@@ -312,6 +316,31 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       label: 'Cámara Celular VAR',
     });
 
+    const buildHostPeerIdsForCode = (code: string, primaryHostId: string): string[] => {
+      const boundForCode = boundCodePeerIdsRef.current.get(code) || '';
+      const boundForMaster = boundCodePeerIdsRef.current.get(consoleVarCode) || '';
+      return Array.from(new Set([primaryHostId, boundForCode, boundForMaster].filter(Boolean)));
+    };
+
+    const syncCodeToFirestoreIfChanged = (entry: {
+      code: string;
+      matchId: string;
+      sectionId: string;
+      label: string;
+      hostPeerId: string;
+      hostPeerIds: string[];
+    }) => {
+      const sig = JSON.stringify({
+        m: entry.matchId,
+        s: entry.sectionId,
+        h: entry.hostPeerId,
+        hs: entry.hostPeerIds,
+      });
+      if (lastFsSyncSigRef.current[entry.code] === sig) return;
+      lastFsSyncSigRef.current[entry.code] = sig;
+      writeVarCodeToFirestore(entry).catch(() => {});
+    };
+
     const registerHostPeerId = (hostId: string) => {
       if (hostId) {
         relayOrigins.forEach((origin) => {
@@ -322,14 +351,16 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           }).catch(() => {});
         });
       }
-      // Re-sincronizar todos los códigos registrados con el hostPeerId activo (o vacío si aún inicia)
+      // Re-sincronizar todos los códigos registrados con los hostPeerIds activos en servidor, WS y Firestore
       registeredCodesRef.current.forEach((reg) => {
+        const hostPeerIds = buildHostPeerIdsForCode(reg.code, hostId);
         const body = {
           code: reg.code,
           matchId: matchKey,
           sectionId: reg.sectionId,
           label: reg.label,
-          hostPeerId: hostId,
+          hostPeerId: hostId || hostPeerIds[0] || '',
+          hostPeerIds,
         };
         relayOrigins.forEach((origin) => {
           fetch(`${origin}/api/var/code/${encodeURIComponent(reg.code)}`, {
@@ -339,6 +370,9 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           }).catch(() => {});
         });
         wsSendRef.current?.({ type: 'VAR_REGISTER_CODE', ...body });
+        if (body.hostPeerIds.length > 0) {
+          syncCodeToFirestoreIfChanged(body);
+        }
       });
     };
 
@@ -498,33 +532,41 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
     initPeer();
 
-    // Asegurar que el Código Maestro de Consola (VAR-XXXX) esté escuchando en PeerJS siempre
-    const consolePeerId = getVarCodePeerId(consoleVarCode);
+    // Asegurar que el Código Maestro de Consola (VAR-XXXX) esté escuchando en PeerJS siempre (con slots de respaldo si el ID sigue ocupado)
+    const consolePeerCandidates = getVarCodeFallbackPeerIds(consoleVarCode);
     let consolePeerRetryTimer: ReturnType<typeof setTimeout> | null = null;
-    const initConsoleCodePeer = () => {
-      if (!mounted || !consolePeerId) return;
+    const initConsoleCodePeer = (slotIdx = 0) => {
+      const targetPeerId = consolePeerCandidates[slotIdx];
+      if (!mounted || !targetPeerId) return;
       const prevCp = codePeersRef.current.get(consoleVarCode);
       if (prevCp && !prevCp.destroyed) {
+        try { prevCp.disconnect(); } catch {}
         try { prevCp.destroy(); } catch {}
       }
       try {
-        const cp = new Peer(consolePeerId, PEER_CONFIG);
+        const cp = new Peer(targetPeerId, PEER_CONFIG);
         codePeersRef.current.set(consoleVarCode, cp);
         attachInboundPeerHandlers(cp);
+        cp.on('open', (assignedCodePeerId) => {
+          if (!mounted) return;
+          boundCodePeerIdsRef.current.set(consoleVarCode, assignedCodePeerId);
+          registerHostPeerId(varHostPeerIdRef.current || '');
+        });
         cp.on('disconnected', () => {
           if (mounted && !cp.destroyed) {
             try { cp.reconnect(); } catch {}
           }
         });
-        cp.on('error', () => {
-          if (mounted) {
-            if (consolePeerRetryTimer) clearTimeout(consolePeerRetryTimer);
-            consolePeerRetryTimer = setTimeout(initConsoleCodePeer, 4500);
-          }
+        cp.on('error', (err: any) => {
+          if (!mounted) return;
+          if (consolePeerRetryTimer) clearTimeout(consolePeerRetryTimer);
+          const nextSlot = err?.type === 'unavailable-id' && slotIdx + 1 < consolePeerCandidates.length ? slotIdx + 1 : 0;
+          const delay = err?.type === 'unavailable-id' ? 200 : 4500;
+          consolePeerRetryTimer = setTimeout(() => initConsoleCodePeer(nextSlot), delay);
         });
       } catch {}
     };
-    initConsoleCodePeer();
+    initConsoleCodePeer(0);
 
     // Canal local rápido entre pestañas (BroadcastChannel)
     let bc: BroadcastChannel | null = null;
@@ -683,10 +725,13 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
     const handleBeforeUnload = () => {
       if (peer) {
-        try {
-          peer.destroy();
-        } catch {}
+        try { peer.disconnect(); } catch {}
+        try { peer.destroy(); } catch {}
       }
+      codePeersRef.current.forEach((cp) => {
+        try { cp.disconnect(); } catch {}
+        try { cp.destroy(); } catch {}
+      });
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
 
@@ -710,16 +755,15 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       wsSendRef.current = null;
       attachPeerListenersRef.current = null;
       if (peer) {
-        try {
-          peer.destroy();
-        } catch {}
+        try { peer.disconnect(); } catch {}
+        try { peer.destroy(); } catch {}
       }
       codePeersRef.current.forEach((cp) => {
-        try {
-          cp.destroy();
-        } catch {}
+        try { cp.disconnect(); } catch {}
+        try { cp.destroy(); } catch {}
       });
       codePeersRef.current.clear();
+      boundCodePeerIdsRef.current.clear();
       addedCamerasRef.current.forEach((c) => {
         if (c.stream && (c.kind === 'usb' || c.kind === 'screen')) {
           try {
@@ -775,65 +819,98 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       registeredCodesRef.current.set(cleanCode, { code: cleanCode, sectionId, label });
 
       const matchKey = normalizeVarMatchKey(match.matchId);
-      const body = {
-        code: cleanCode,
-        matchId: matchKey,
-        sectionId,
-        label,
-        hostPeerId: varHostPeerIdRef.current || varHostPeerId || '',
+      const syncCodePayload = () => {
+        const primaryHost = varHostPeerIdRef.current || varHostPeerId || '';
+        const boundCode = boundCodePeerIdsRef.current.get(cleanCode) || '';
+        const boundMaster = boundCodePeerIdsRef.current.get(consoleVarCode) || '';
+        const hostPeerIds = Array.from(new Set([primaryHost, boundCode, boundMaster].filter(Boolean)));
+        const body = {
+          code: cleanCode,
+          matchId: matchKey,
+          sectionId,
+          label,
+          hostPeerId: primaryHost || hostPeerIds[0] || '',
+          hostPeerIds,
+        };
+
+        getVarRelayOrigins(false).forEach((origin) => {
+          fetch(`${origin}/api/var/code/${encodeURIComponent(cleanCode)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          }).catch(() => {});
+        });
+
+        wsSendRef.current?.({ type: 'VAR_REGISTER_CODE', ...body });
+        if (hostPeerIds.length > 0) {
+          const sig = JSON.stringify({ m: matchKey, s: sectionId, h: body.hostPeerId, hs: hostPeerIds });
+          if (lastFsSyncSigRef.current[cleanCode] !== sig) {
+            lastFsSyncSigRef.current[cleanCode] = sig;
+            writeVarCodeToFirestore(body).catch(() => {});
+          }
+        }
       };
 
-      getVarRelayOrigins(false).forEach((origin) => {
-        fetch(`${origin}/api/var/code/${encodeURIComponent(cleanCode)}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        }).catch(() => {});
-      });
-
-      wsSendRef.current?.({ type: 'VAR_REGISTER_CODE', ...body });
+      syncCodePayload();
 
       if (ensurePeer && !codePeersRef.current.has(cleanCode)) {
-        const peerIdForCode = getVarCodePeerId(cleanCode);
-        if (peerIdForCode) {
+        const candidateIds = getVarCodeFallbackPeerIds(cleanCode);
+        if (candidateIds.length > 0) {
           let retryCount = 0;
-          const createCodePeer = () => {
+          const createCodePeer = (slotIdx = 0) => {
+            const peerIdForCode = candidateIds[slotIdx];
+            if (!peerIdForCode) return;
             try {
               // Mantener hasta 8 Peers de código activos (1 consola + 7 códigos recientes)
               if (codePeersRef.current.size >= 8) {
                 for (const oldestKey of codePeersRef.current.keys()) {
                   if (oldestKey === consoleVarCode) continue;
                   const oldPeer = codePeersRef.current.get(oldestKey);
-                  try {
-                    oldPeer?.destroy();
-                  } catch {}
+                  try { oldPeer?.disconnect(); } catch {}
+                  try { oldPeer?.destroy(); } catch {}
                   codePeersRef.current.delete(oldestKey);
+                  boundCodePeerIdsRef.current.delete(oldestKey);
                   break;
                 }
               }
               const codePeer = new Peer(peerIdForCode, PEER_CONFIG);
               codePeersRef.current.set(cleanCode, codePeer);
               attachPeerListenersRef.current?.(codePeer);
+              codePeer.on('open', (assignedId) => {
+                boundCodePeerIdsRef.current.set(cleanCode, assignedId);
+                syncCodePayload();
+              });
               codePeer.on('disconnected', () => {
                 if (!codePeer.destroyed) {
                   try { codePeer.reconnect(); } catch {}
                 }
               });
-              codePeer.on('error', () => {
-                if (retryCount < 5 && codePeersRef.current.get(cleanCode) === codePeer) {
+              codePeer.on('error', (err: any) => {
+                if (codePeersRef.current.get(cleanCode) !== codePeer) return;
+                if (err?.type === 'unavailable-id' && slotIdx + 1 < candidateIds.length) {
+                  setTimeout(() => {
+                    if (codePeersRef.current.get(cleanCode) === codePeer) {
+                      try { codePeer.destroy(); } catch {}
+                      codePeersRef.current.delete(cleanCode);
+                      createCodePeer(slotIdx + 1);
+                    }
+                  }, 200);
+                  return;
+                }
+                if (retryCount < 5) {
                   retryCount++;
                   setTimeout(() => {
                     if (codePeersRef.current.get(cleanCode) === codePeer) {
                       try { codePeer.destroy(); } catch {}
                       codePeersRef.current.delete(cleanCode);
-                      createCodePeer();
+                      createCodePeer(0);
                     }
                   }, 3200);
                 }
               });
             } catch {}
           };
-          createCodePeer();
+          createCodePeer(0);
         }
       }
     },

@@ -67,8 +67,10 @@ function toFirestoreValue(val: any): any {
 
 async function readFirestoreAppState(docId: string): Promise<any | null> {
   if (!FB_BASE_URL || !docId) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1500);
   try {
-    const resp = await fetch(`${FB_BASE_URL}/${encodeURIComponent(docId)}`);
+    const resp = await fetch(`${FB_BASE_URL}/${encodeURIComponent(docId)}`, { signal: controller.signal });
     if (!resp.ok) return null;
     const json: any = await resp.json();
     const dataField = json?.fields?.data;
@@ -76,6 +78,8 @@ async function readFirestoreAppState(docId: string): Promise<any | null> {
     return fromFirestoreValue(dataField);
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -161,12 +165,18 @@ async function startServer() {
           if (cleanCode) {
             const matchKey = normalizeVarMatchKey(parsed.matchId || 'partido');
             const prev = varCodeRegistry[cleanCode];
+            const incomingIds = Array.isArray(parsed.hostPeerIds)
+              ? parsed.hostPeerIds.map((x: any) => String(x || '').trim().slice(0, 96)).filter(Boolean)
+              : [];
+            const hostPeerId = String(parsed.hostPeerId || varHostPeers[matchKey]?.hostPeerId || prev?.hostPeerId || incomingIds[0] || '').trim().slice(0, 96);
+            const mergedIds = Array.from(new Set([hostPeerId, ...incomingIds, ...(prev?.hostPeerIds || [])].filter(Boolean))).slice(0, 8);
             const entry = {
               code: cleanCode,
               matchId: matchKey,
               sectionId: String(parsed.sectionId || prev?.sectionId || 'attack'),
               label: String(parsed.label || prev?.label || 'Cámara Celular VAR').slice(0, 80),
-              hostPeerId: String(parsed.hostPeerId || varHostPeers[matchKey]?.hostPeerId || prev?.hostPeerId || '').trim().slice(0, 96),
+              hostPeerId,
+              hostPeerIds: mergedIds,
               updatedAt: Date.now(),
             };
             varCodeRegistry[cleanCode] = entry;
@@ -703,7 +713,7 @@ async function startServer() {
   const varHostPeers: Record<string, { hostPeerId: string; updatedAt: number }> = {};
   const varCodeRegistry: Record<
     string,
-    { code: string; matchId: string; sectionId: string; label: string; hostPeerId: string; updatedAt: number }
+    { code: string; matchId: string; sectionId: string; label: string; hostPeerId: string; hostPeerIds?: string[]; updatedAt: number }
   > = {};
 
   const normalizeVarMatchKey = (raw: string) =>
@@ -713,23 +723,37 @@ async function startServer() {
       .replace(/[^a-z0-9_-]/g, "_")
       .slice(0, 64);
 
+  const expandVarCandidates = (cleanCode: string) => {
+    if (!cleanCode) return [];
+    if (cleanCode.startsWith("CAM-") || cleanCode.startsWith("VAR-")) return [cleanCode];
+    return [cleanCode, `CAM-${cleanCode}`, `VAR-${cleanCode}`];
+  };
+
   const resolveVarCodeEntry = async (cleanCode: string) => {
-    const local = varCodeRegistry[cleanCode];
-    if (local && Date.now() - local.updatedAt < 6 * 3600 * 1000) {
-      return local;
+    const candidates = expandVarCandidates(cleanCode);
+    for (const candidate of candidates) {
+      const local = varCodeRegistry[candidate];
+      if (local && Date.now() - local.updatedAt < 6 * 3600 * 1000) {
+        return local;
+      }
     }
-    const remote = await readFirestoreAppState(`var_code_${cleanCode}`);
-    if (remote && remote.matchId && (!remote.updatedAt || Date.now() - Number(remote.updatedAt) < 6 * 3600 * 1000)) {
-      const hydrated = {
-        code: cleanCode,
-        matchId: normalizeVarMatchKey(remote.matchId),
-        sectionId: String(remote.sectionId || "attack"),
-        label: String(remote.label || "Cámara Celular VAR").slice(0, 80),
-        hostPeerId: String(remote.hostPeerId || "").trim().slice(0, 96),
-        updatedAt: Number(remote.updatedAt || Date.now()),
-      };
-      varCodeRegistry[cleanCode] = hydrated;
-      return hydrated;
+    for (const candidate of candidates) {
+      const remote = await readFirestoreAppState(`var_code_${candidate}`);
+      if (remote && remote.matchId && (!remote.updatedAt || Date.now() - Number(remote.updatedAt) < 6 * 3600 * 1000)) {
+        const hostPeerIds = Array.isArray(remote.hostPeerIds) ? remote.hostPeerIds.map(String).filter(Boolean) : [];
+        const hostPeerId = String(remote.hostPeerId || hostPeerIds[0] || "").trim().slice(0, 96);
+        const hydrated = {
+          code: candidate,
+          matchId: normalizeVarMatchKey(remote.matchId),
+          sectionId: String(remote.sectionId || "attack"),
+          label: String(remote.label || "Cámara Celular VAR").slice(0, 80),
+          hostPeerId,
+          hostPeerIds: Array.from(new Set([hostPeerId, ...hostPeerIds].filter(Boolean))).slice(0, 8),
+          updatedAt: Number(remote.updatedAt || Date.now()),
+        };
+        varCodeRegistry[candidate] = hydrated;
+        return hydrated;
+      }
     }
     return null;
   };
@@ -770,13 +794,18 @@ async function startServer() {
     if (!cleanCode) return res.status(400).json({ ok: false, error: "Invalid code" });
     const matchId = normalizeVarMatchKey(req.body?.matchId || "partido");
     const prev = varCodeRegistry[cleanCode];
-    const hostPeerId = String(req.body?.hostPeerId || varHostPeers[matchId]?.hostPeerId || prev?.hostPeerId || "").trim().slice(0, 96);
+    const incomingIds = Array.isArray(req.body?.hostPeerIds)
+      ? req.body.hostPeerIds.map((x: any) => String(x || "").trim().slice(0, 96)).filter(Boolean)
+      : [];
+    const hostPeerId = String(req.body?.hostPeerId || varHostPeers[matchId]?.hostPeerId || prev?.hostPeerId || incomingIds[0] || "").trim().slice(0, 96);
+    const mergedIds = Array.from(new Set([hostPeerId, ...incomingIds, ...(prev?.hostPeerIds || [])].filter(Boolean))).slice(0, 8);
     const entry = {
       code: cleanCode,
       matchId,
       sectionId: String(req.body?.sectionId || prev?.sectionId || "attack"),
       label: String(req.body?.label || prev?.label || "Cámara Celular VAR").slice(0, 80),
       hostPeerId,
+      hostPeerIds: mergedIds,
       updatedAt: Date.now(),
     };
     varCodeRegistry[cleanCode] = entry;
