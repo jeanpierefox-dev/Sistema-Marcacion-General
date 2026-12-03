@@ -1,5 +1,6 @@
 // Configuración compartida de WebRTC y PeerJS para conexión de cámara VAR y marcador
 import type { PeerOptions } from 'peerjs';
+import firebaseConfig from '../../firebase-applet-config.json';
 
 export const PEER_CONFIG: PeerOptions = {
   debug: 0,
@@ -32,7 +33,7 @@ export function normalizeVarConnectCode(raw: string): string {
   if (!trimmed) return '';
   const cleaned = trimmed
     .replace(/^(CAM|VAR)\s+([A-Z0-9_-]{3,})$/, '$1-$2')
-    .replace(/^(CAM|VAR)([A-Z0-9]{4})$/, '$1-$2')
+    .replace(/^(CAM|VAR)([A-Z0-9]{3,8})$/, '$1-$2')
     .replace(/[^A-Z0-9_-]/g, '')
     .slice(0, 32);
   return cleaned;
@@ -56,6 +57,62 @@ export function generateVarConnectCode(prefix = 'CAM'): string {
 export function getVarCodePeerId(code: string): string {
   const clean = normalizeVarConnectCode(code).toLowerCase().replace(/[^a-z0-9_-]/g, '-');
   return clean ? `jsport-varcode-${clean}` : '';
+}
+
+const decodeFsVal = (v: any): any => {
+  if (!v || typeof v !== 'object') return undefined;
+  if ('nullValue' in v) return null;
+  if ('booleanValue' in v) return Boolean(v.booleanValue);
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return Number(v.doubleValue);
+  if ('stringValue' in v) return String(v.stringValue);
+  if ('mapValue' in v) {
+    const out: Record<string, any> = {};
+    for (const [k, fv] of Object.entries(v.mapValue?.fields || {})) {
+      const dec = decodeFsVal(fv);
+      if (dec !== undefined) out[k] = dec;
+    }
+    return out;
+  }
+  return undefined;
+};
+
+/**
+ * Consulta directa de respaldo vía Firestore REST (funciona entre orígenes distintos sin cookies)
+ */
+export async function readVarCodeFromFirestore(rawCode: string): Promise<{
+  found: boolean;
+  code?: string;
+  matchId?: string;
+  sectionId?: string;
+  label?: string;
+  hostPeerId?: string;
+}> {
+  const clean = normalizeVarConnectCode(rawCode);
+  if (!clean || !firebaseConfig?.projectId) return { found: false };
+  const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+  const docId = `var_code_${clean}`;
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(dbId)}/documents/app_state/${encodeURIComponent(docId)}`;
+  try {
+    const resp = await fetch(url, { cache: 'no-store' });
+    if (!resp.ok) return { found: false };
+    const json = await resp.json();
+    const data = decodeFsVal(json?.fields?.data);
+    if (!data || !data.matchId) return { found: false };
+    if (data.updatedAt && Date.now() - Number(data.updatedAt) > 6 * 3600 * 1000) {
+      return { found: false };
+    }
+    return {
+      found: true,
+      code: clean,
+      matchId: String(data.matchId),
+      sectionId: data.sectionId ? String(data.sectionId) : undefined,
+      label: data.label ? String(data.label) : undefined,
+      hostPeerId: data.hostPeerId ? String(data.hostPeerId) : undefined,
+    };
+  } catch {
+    return { found: false };
+  }
 }
 
 /**

@@ -159,31 +159,44 @@ async function startServer() {
         } else if (parsed.type === 'VAR_REGISTER_CODE' && parsed.code) {
           const cleanCode = normalizeRoomCode(parsed.code);
           if (cleanCode) {
-            varCodeRegistry[cleanCode] = {
+            const matchKey = normalizeVarMatchKey(parsed.matchId || 'partido');
+            const prev = varCodeRegistry[cleanCode];
+            const entry = {
               code: cleanCode,
-              matchId: normalizeVarMatchKey(parsed.matchId || 'partido'),
-              sectionId: String(parsed.sectionId || 'attack'),
-              label: String(parsed.label || 'Cámara Celular VAR').slice(0, 80),
-              hostPeerId: String(parsed.hostPeerId || '').trim().slice(0, 96),
+              matchId: matchKey,
+              sectionId: String(parsed.sectionId || prev?.sectionId || 'attack'),
+              label: String(parsed.label || prev?.label || 'Cámara Celular VAR').slice(0, 80),
+              hostPeerId: String(parsed.hostPeerId || varHostPeers[matchKey]?.hostPeerId || prev?.hostPeerId || '').trim().slice(0, 96),
               updatedAt: Date.now(),
             };
+            varCodeRegistry[cleanCode] = entry;
+            if (!prev || prev.hostPeerId !== entry.hostPeerId || prev.sectionId !== entry.sectionId || prev.matchId !== entry.matchId) {
+              writeFirestoreAppState(`var_code_${cleanCode}`, entry).catch(() => {});
+            }
           }
         } else if (parsed.type === 'VAR_JOIN_CODE' && parsed.code) {
           const cleanCode = normalizeRoomCode(parsed.code);
-          const entry = cleanCode ? varCodeRegistry[cleanCode] : undefined;
-          if (entry && Date.now() - entry.updatedAt < 6 * 3600 * 1000) {
-            ws.send(JSON.stringify({ type: 'VAR_CODE_INFO', found: true, ...entry }));
-          } else {
-            ws.send(JSON.stringify({ type: 'VAR_CODE_INFO', found: false, code: cleanCode }));
+          if (cleanCode) {
+            resolveVarCodeEntry(cleanCode).then((entry) => {
+              if (ws.readyState !== WebSocket.OPEN) return;
+              if (entry) {
+                ws.send(JSON.stringify({ type: 'VAR_CODE_INFO', found: true, ...entry }));
+              } else {
+                ws.send(JSON.stringify({ type: 'VAR_CODE_INFO', found: false, code: cleanCode }));
+              }
+            }).catch(() => {});
           }
-        } else if (parsed.type === 'VAR_FRAME' && parsed.matchId && parsed.camId) {
-          const matchKey = normalizeVarMatchKey(parsed.matchId);
+        } else if (parsed.type === 'VAR_FRAME' && (parsed.matchId || parsed.camCode) && parsed.camId) {
+          const cleanCode = parsed.camCode ? normalizeRoomCode(String(parsed.camCode)) : '';
+          const codeEntry = cleanCode ? varCodeRegistry[cleanCode] : undefined;
+          const matchKey = codeEntry?.matchId || normalizeVarMatchKey(parsed.matchId || cleanCode || 'partido');
           if (!varCameraRooms[matchKey]) varCameraRooms[matchKey] = {};
           const prev = varCameraRooms[matchKey][parsed.camId];
           const camEntry = {
             camId: String(parsed.camId).slice(0, 64),
-            sectionId: String(parsed.sectionId || prev?.sectionId || 'attack'),
-            label: String(parsed.label || prev?.label || 'Cámara Celular VAR').slice(0, 80),
+            sectionId: String(parsed.sectionId || prev?.sectionId || codeEntry?.sectionId || 'attack'),
+            label: String(parsed.label || prev?.label || codeEntry?.label || 'Cámara Celular VAR').slice(0, 80),
+            camCode: cleanCode || undefined,
             frameDataUrl: typeof parsed.frameDataUrl === 'string' && parsed.frameDataUrl.startsWith('data:image/')
               ? parsed.frameDataUrl
               : (prev?.frameDataUrl || ''),
@@ -231,8 +244,10 @@ async function startServer() {
   const normalizeRoomCode = (raw: string) => {
     let clean = String(raw || "").trim().replace(/[^a-zA-Z0-9_-]/g, "").toUpperCase();
     clean = clean.replace(/^(SCORE_SYNC_|ROULETTE_SYNC_)/, "");
-    if (/^MRC[A-Z0-9]{4,}$/.test(clean)) clean = `MRC-${clean.slice(3)}`;
-    if (/^RUL[A-Z0-9]{4,}$/.test(clean)) clean = `RUL-${clean.slice(3)}`;
+    if (/^MRC[A-Z0-9]{3,}$/.test(clean)) clean = `MRC-${clean.slice(3)}`;
+    if (/^RUL[A-Z0-9]{3,}$/.test(clean)) clean = `RUL-${clean.slice(3)}`;
+    if (/^CAM[A-Z0-9]{3,}$/.test(clean)) clean = `CAM-${clean.slice(3)}`;
+    if (/^VAR[A-Z0-9]{3,}$/.test(clean)) clean = `VAR-${clean.slice(3)}`;
     return clean;
   };
 
@@ -683,7 +698,7 @@ async function startServer() {
   // Real-time VAR wireless camera signaling + frame relay
   const varCameraRooms: Record<
     string,
-    Record<string, { camId: string; sectionId: string; label: string; frameDataUrl: string; updatedAt: number }>
+    Record<string, { camId: string; sectionId: string; label: string; camCode?: string; frameDataUrl: string; updatedAt: number }>
   > = {};
   const varHostPeers: Record<string, { hostPeerId: string; updatedAt: number }> = {};
   const varCodeRegistry: Record<
@@ -698,10 +713,31 @@ async function startServer() {
       .replace(/[^a-z0-9_-]/g, "_")
       .slice(0, 64);
 
+  const resolveVarCodeEntry = async (cleanCode: string) => {
+    const local = varCodeRegistry[cleanCode];
+    if (local && Date.now() - local.updatedAt < 6 * 3600 * 1000) {
+      return local;
+    }
+    const remote = await readFirestoreAppState(`var_code_${cleanCode}`);
+    if (remote && remote.matchId && (!remote.updatedAt || Date.now() - Number(remote.updatedAt) < 6 * 3600 * 1000)) {
+      const hydrated = {
+        code: cleanCode,
+        matchId: normalizeVarMatchKey(remote.matchId),
+        sectionId: String(remote.sectionId || "attack"),
+        label: String(remote.label || "Cámara Celular VAR").slice(0, 80),
+        hostPeerId: String(remote.hostPeerId || "").trim().slice(0, 96),
+        updatedAt: Number(remote.updatedAt || Date.now()),
+      };
+      varCodeRegistry[cleanCode] = hydrated;
+      return hydrated;
+    }
+    return null;
+  };
+
   const pruneVarRoom = (matchKey: string) => {
     const room = varCameraRooms[matchKey];
     if (!room) return [];
-    const cutoff = Date.now() - 15000;
+    const cutoff = Date.now() - 25000;
     for (const [camId, cam] of Object.entries(room)) {
       if (!cam || cam.updatedAt < cutoff) {
         delete room[camId];
@@ -719,11 +755,11 @@ async function startServer() {
     next();
   });
 
-  app.get("/api/var/code/:code", (req, res) => {
+  app.get("/api/var/code/:code", async (req, res) => {
     const cleanCode = normalizeRoomCode(req.params.code);
     if (!cleanCode) return res.status(400).json({ ok: false, found: false });
-    const entry = varCodeRegistry[cleanCode];
-    if (!entry || Date.now() - entry.updatedAt > 6 * 3600 * 1000) {
+    const entry = await resolveVarCodeEntry(cleanCode);
+    if (!entry) {
       return res.json({ ok: true, found: false, code: cleanCode });
     }
     res.json({ ok: true, found: true, ...entry });
@@ -733,22 +769,27 @@ async function startServer() {
     const cleanCode = normalizeRoomCode(req.params.code);
     if (!cleanCode) return res.status(400).json({ ok: false, error: "Invalid code" });
     const matchId = normalizeVarMatchKey(req.body?.matchId || "partido");
-    const hostPeerId = String(req.body?.hostPeerId || varHostPeers[matchId]?.hostPeerId || "").trim().slice(0, 96);
-    varCodeRegistry[cleanCode] = {
+    const prev = varCodeRegistry[cleanCode];
+    const hostPeerId = String(req.body?.hostPeerId || varHostPeers[matchId]?.hostPeerId || prev?.hostPeerId || "").trim().slice(0, 96);
+    const entry = {
       code: cleanCode,
       matchId,
-      sectionId: String(req.body?.sectionId || "attack"),
-      label: String(req.body?.label || "Cámara Celular VAR").slice(0, 80),
+      sectionId: String(req.body?.sectionId || prev?.sectionId || "attack"),
+      label: String(req.body?.label || prev?.label || "Cámara Celular VAR").slice(0, 80),
       hostPeerId,
       updatedAt: Date.now(),
     };
-    res.json({ ok: true, ...varCodeRegistry[cleanCode] });
+    varCodeRegistry[cleanCode] = entry;
+    if (!prev || prev.hostPeerId !== entry.hostPeerId || prev.sectionId !== entry.sectionId || prev.matchId !== entry.matchId) {
+      writeFirestoreAppState(`var_code_${cleanCode}`, entry).catch(() => {});
+    }
+    res.json({ ok: true, ...entry });
   });
 
   app.get("/api/var/host/:matchId", (req, res) => {
     const matchKey = normalizeVarMatchKey(req.params.matchId);
     const entry = varHostPeers[matchKey];
-    if (!entry || Date.now() - entry.updatedAt > 60000) {
+    if (!entry || Date.now() - entry.updatedAt > 90000) {
       return res.json({ ok: true, hostPeerId: null });
     }
     res.json({ ok: true, hostPeerId: entry.hostPeerId, updatedAt: entry.updatedAt });
@@ -768,8 +809,10 @@ async function startServer() {
     res.json({ ok: true, matchId: matchKey, cameras });
   });
 
-  app.post("/api/var/cameras/:matchId", (req, res) => {
-    const matchKey = normalizeVarMatchKey(req.params.matchId);
+  app.post("/api/var/cameras/:matchId", async (req, res) => {
+    const cleanCode = req.body?.camCode ? normalizeRoomCode(String(req.body.camCode)) : "";
+    const codeEntry = cleanCode ? await resolveVarCodeEntry(cleanCode) : null;
+    const matchKey = codeEntry?.matchId || normalizeVarMatchKey(req.params.matchId);
     const camId = String(req.body?.camId || "")
       .trim()
       .replace(/[^a-zA-Z0-9_-]/g, "_")
@@ -777,17 +820,19 @@ async function startServer() {
     if (!camId) return res.status(400).json({ ok: false, error: "Missing camId" });
     if (!varCameraRooms[matchKey]) varCameraRooms[matchKey] = {};
     const prev = varCameraRooms[matchKey][camId];
-    varCameraRooms[matchKey][camId] = {
+    const camEntry = {
       camId,
-      sectionId: String(req.body?.sectionId || prev?.sectionId || "attack"),
-      label: String(req.body?.label || prev?.label || "Cámara Celular VAR").slice(0, 80),
+      sectionId: String(req.body?.sectionId || prev?.sectionId || codeEntry?.sectionId || "attack"),
+      label: String(req.body?.label || prev?.label || codeEntry?.label || "Cámara Celular VAR").slice(0, 80),
+      camCode: cleanCode || prev?.camCode,
       frameDataUrl: typeof req.body?.frameDataUrl === "string" && req.body.frameDataUrl.startsWith("data:image/")
         ? req.body.frameDataUrl
         : (prev?.frameDataUrl || ""),
       updatedAt: Date.now(),
     };
+    varCameraRooms[matchKey][camId] = camEntry;
     const cameras = pruneVarRoom(matchKey);
-    res.json({ ok: true, count: cameras.length });
+    res.json({ ok: true, matchId: matchKey, count: cameras.length });
   });
 
   app.delete("/api/var/cameras/:matchId/:camId", (req, res) => {

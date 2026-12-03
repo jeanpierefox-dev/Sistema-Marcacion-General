@@ -7,6 +7,7 @@ import {
   getVarCodePeerId,
   getVarDirectUrl,
   getVarRelayOrigins,
+  normalizeVarConnectCode,
   normalizeVarMatchKey,
   probeSharedOriginAvailable,
 } from '../constants/peerConfig';
@@ -162,6 +163,8 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   const [cameraModalError, setCameraModalError] = useState<string | null>(null);
   const [cameraModalSuccess, setCameraModalSuccess] = useState<string | null>(null);
   const [varHostPeerId, setVarHostPeerId] = useState<string>('');
+  const varHostPeerIdRef = useRef<string>('');
+  const [consoleVarCode] = useState<string>(() => generateVarConnectCode('VAR'));
   const [varConnectCode, setVarConnectCode] = useState<string>('');
   const [wirelessConnectTab, setWirelessConnectTab] = useState<'code' | 'qr'>('code');
   const [sharedOriginAvailable, setSharedOriginAvailable] = useState<boolean>(false);
@@ -173,6 +176,9 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
   const peerRef = useRef<Peer | null>(null);
   const codePeersRef = useRef<Map<string, Peer>>(new Map());
+  const registeredCodesRef = useRef<
+    Map<string, { code: string; sectionId: ChallengeSectionId; label: string }>
+  >(new Map());
   const attachPeerListenersRef = useRef<((p: Peer) => void) | null>(null);
   const wsSendRef = useRef<((msg: any) => void) | null>(null);
   const selectionStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -290,15 +296,45 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           body: JSON.stringify({ hostPeerId: hostId }),
         }).catch(() => {});
       });
+      // Re-sincronizar todos los códigos registrados con el hostPeerId activo
+      registeredCodesRef.current.forEach((reg) => {
+        const body = {
+          code: reg.code,
+          matchId: matchKey,
+          sectionId: reg.sectionId,
+          label: reg.label,
+          hostPeerId: hostId,
+        };
+        relayOrigins.forEach((origin) => {
+          fetch(`${origin}/api/var/code/${encodeURIComponent(reg.code)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          }).catch(() => {});
+        });
+        wsSendRef.current?.({ type: 'VAR_REGISTER_CODE', ...body });
+      });
     };
 
     const attachInboundPeerHandlers = (targetPeer: Peer) => {
       // Recibir transmisión de frames por DataChannel PeerJS
       targetPeer.on('connection', (conn) => {
+        conn.on('open', () => {
+          try {
+            conn.send({
+              type: 'VAR_HOST_HANDOFF',
+              hostPeerId: varHostPeerIdRef.current || '',
+              matchId: matchKey,
+            });
+          } catch {}
+        });
         conn.on('data', (raw: any) => {
           if (!mounted || !raw) return;
           if (raw.type === 'VAR_FRAME' && raw.camId) {
-            upsertWirelessRelayCam(raw.camId, raw.sectionId, raw.label, raw.frameDataUrl);
+            const reg = raw.camCode ? registeredCodesRef.current.get(normalizeVarConnectCode(raw.camCode)) : undefined;
+            const resolvedSec = raw.sectionId || reg?.sectionId;
+            const resolvedLabel = raw.label && raw.label !== 'Cámara Celular VAR' ? raw.label : reg?.label || raw.label;
+            upsertWirelessRelayCam(raw.camId, resolvedSec, resolvedLabel, raw.frameDataUrl);
           }
         });
       });
@@ -398,6 +434,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
         peer.on('open', (assignedId) => {
           if (!mounted) return;
+          varHostPeerIdRef.current = assignedId;
           setVarHostPeerId(assignedId);
           registerHostPeerId(assignedId);
           if (hostHeartbeatTimer) clearInterval(hostHeartbeatTimer);
@@ -425,8 +462,42 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
     initPeer();
 
+    // Asegurar que el Código Maestro de Consola (VAR-XXXX) esté registrado y escuchando siempre
+    registeredCodesRef.current.set(consoleVarCode, {
+      code: consoleVarCode,
+      sectionId: activeSectionId,
+      label: 'Cámara Celular VAR',
+    });
+    const consolePeerId = getVarCodePeerId(consoleVarCode);
+    let consolePeerRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    const initConsoleCodePeer = () => {
+      if (!mounted || !consolePeerId) return;
+      const prevCp = codePeersRef.current.get(consoleVarCode);
+      if (prevCp && !prevCp.destroyed) {
+        try { prevCp.destroy(); } catch {}
+      }
+      try {
+        const cp = new Peer(consolePeerId, PEER_CONFIG);
+        codePeersRef.current.set(consoleVarCode, cp);
+        attachInboundPeerHandlers(cp);
+        cp.on('disconnected', () => {
+          if (mounted && !cp.destroyed) {
+            try { cp.reconnect(); } catch {}
+          }
+        });
+        cp.on('error', () => {
+          if (mounted) {
+            if (consolePeerRetryTimer) clearTimeout(consolePeerRetryTimer);
+            consolePeerRetryTimer = setTimeout(initConsoleCodePeer, 4500);
+          }
+        });
+      } catch {}
+    };
+    initConsoleCodePeer();
+
     // Canal local rápido entre pestañas (BroadcastChannel)
     let bc: BroadcastChannel | null = null;
+    let bcCodes: BroadcastChannel | null = null;
     try {
       if (typeof BroadcastChannel !== 'undefined') {
         bc = new BroadcastChannel(`jsport_var_${matchKey}`);
@@ -436,38 +507,94 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
             upsertWirelessRelayCam(d.camId, d.sectionId, d.label, d.frameDataUrl);
           }
         };
+        bcCodes = new BroadcastChannel('jsport_var_codes');
+        bcCodes.onmessage = (ev) => {
+          const d = ev.data;
+          if (d?.type === 'VAR_FRAME' && d?.camId && d?.camCode) {
+            const normCode = normalizeVarConnectCode(d.camCode);
+            const reg = registeredCodesRef.current.get(normCode);
+            if (reg) {
+              upsertWirelessRelayCam(
+                d.camId,
+                d.sectionId || reg.sectionId,
+                d.label && d.label !== 'Cámara Celular VAR' ? d.label : reg.label,
+                d.frameDataUrl
+              );
+            }
+          }
+        };
       }
     } catch {}
 
-    // Canal WebSocket /ws de baja latencia
+    // Canal WebSocket /ws de baja latencia con auto-reconexión
     let ws: WebSocket | null = null;
-    try {
-      if (typeof window !== 'undefined' && typeof WebSocket !== 'undefined') {
+    let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    const connectWs = () => {
+      if (!mounted || typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+      try {
         const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+        const socket = new WebSocket(`${proto}//${window.location.host}/ws`);
+        ws = socket;
         wsSendRef.current = (msg: any) => {
           try {
-            if (ws && ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify(msg));
+            if (socket.readyState === WebSocket.OPEN) {
+              socket.send(JSON.stringify(msg));
             }
           } catch {}
         };
-        ws.onmessage = (ev) => {
+        socket.onopen = () => {
+          if (!mounted) return;
+          registeredCodesRef.current.forEach((reg) => {
+            try {
+              socket.send(
+                JSON.stringify({
+                  type: 'VAR_REGISTER_CODE',
+                  code: reg.code,
+                  matchId: matchKey,
+                  sectionId: reg.sectionId,
+                  label: reg.label,
+                  hostPeerId: varHostPeerIdRef.current || '',
+                })
+              );
+            } catch {}
+          });
+        };
+        socket.onmessage = (ev) => {
           if (!mounted || !ev.data) return;
           try {
             const msg = JSON.parse(String(ev.data));
             const payload = msg?.camera || msg;
-            if (
-              msg?.type === 'VAR_FRAME' &&
-              payload?.camId &&
-              (!msg.matchId || normalizeVarMatchKey(msg.matchId) === matchKey)
-            ) {
-              upsertWirelessRelayCam(payload.camId, payload.sectionId, payload.label, payload.frameDataUrl);
+            if (msg?.type === 'VAR_FRAME' && payload?.camId) {
+              const msgCode = normalizeVarConnectCode(msg.camCode || payload.camCode || '');
+              const msgMatchAsCode = normalizeVarConnectCode(msg.matchId || '');
+              const isForThisMatch =
+                !msg.matchId ||
+                normalizeVarMatchKey(msg.matchId) === matchKey ||
+                (msgCode && registeredCodesRef.current.has(msgCode)) ||
+                (msgMatchAsCode && registeredCodesRef.current.has(msgMatchAsCode));
+              if (isForThisMatch) {
+                const reg =
+                  (msgCode ? registeredCodesRef.current.get(msgCode) : undefined) ||
+                  (msgMatchAsCode ? registeredCodesRef.current.get(msgMatchAsCode) : undefined);
+                upsertWirelessRelayCam(
+                  payload.camId,
+                  payload.sectionId || reg?.sectionId,
+                  payload.label && payload.label !== 'Cámara Celular VAR' ? payload.label : reg?.label || payload.label,
+                  payload.frameDataUrl
+                );
+              }
             }
           } catch {}
         };
-      }
-    } catch {}
+        socket.onclose = () => {
+          if (mounted) {
+            if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+            wsReconnectTimer = setTimeout(connectWs, 2500);
+          }
+        };
+      } catch {}
+    };
+    connectWs();
 
     // Canal Relay HTTP cross-origin
     let pollInFlight = false;
@@ -538,8 +665,13 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       clearInterval(relayPollTimer);
       if (hostHeartbeatTimer) clearInterval(hostHeartbeatTimer);
       if (peerRetryTimer) clearTimeout(peerRetryTimer);
+      if (consolePeerRetryTimer) clearTimeout(consolePeerRetryTimer);
+      if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
       try {
         bc?.close();
+      } catch {}
+      try {
+        bcCodes?.close();
       } catch {}
       try {
         ws?.close();
@@ -565,7 +697,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         }
       });
     };
-  }, [match.matchId]);
+  }, [match.matchId, consoleVarCode]);
 
   const hasConnectedCameras = addedCameras.length > 0;
 
@@ -607,18 +739,21 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
   const registerCameraConnectCode = useCallback(
     (code: string, sectionId: ChallengeSectionId, label: string, ensurePeer = true) => {
-      if (!code) return;
+      const cleanCode = normalizeVarConnectCode(code);
+      if (!cleanCode) return;
+      registeredCodesRef.current.set(cleanCode, { code: cleanCode, sectionId, label });
+
       const matchKey = normalizeVarMatchKey(match.matchId);
       const body = {
-        code,
+        code: cleanCode,
         matchId: matchKey,
         sectionId,
         label,
-        hostPeerId: varHostPeerId || '',
+        hostPeerId: varHostPeerIdRef.current || varHostPeerId || '',
       };
 
       getVarRelayOrigins(false).forEach((origin) => {
-        fetch(`${origin}/api/var/code/${encodeURIComponent(code)}`, {
+        fetch(`${origin}/api/var/code/${encodeURIComponent(cleanCode)}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
@@ -627,31 +762,38 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
       wsSendRef.current?.({ type: 'VAR_REGISTER_CODE', ...body });
 
-      if (ensurePeer && !codePeersRef.current.has(code)) {
-        const peerIdForCode = getVarCodePeerId(code);
+      if (ensurePeer && !codePeersRef.current.has(cleanCode)) {
+        const peerIdForCode = getVarCodePeerId(cleanCode);
         if (peerIdForCode) {
           try {
-            if (codePeersRef.current.size >= 8) {
-              const oldestKey = codePeersRef.current.keys().next().value;
-              if (oldestKey) {
+            // Mantener máximo 3 Peers de código activos (1 consola + 2 códigos recientes) para no saturar PeerJS
+            if (codePeersRef.current.size >= 3) {
+              for (const oldestKey of codePeersRef.current.keys()) {
+                if (oldestKey === consoleVarCode) continue;
                 const oldPeer = codePeersRef.current.get(oldestKey);
                 try {
                   oldPeer?.destroy();
                 } catch {}
                 codePeersRef.current.delete(oldestKey);
+                break;
               }
             }
             const codePeer = new Peer(peerIdForCode, PEER_CONFIG);
-            codePeersRef.current.set(code, codePeer);
+            codePeersRef.current.set(cleanCode, codePeer);
             attachPeerListenersRef.current?.(codePeer);
+            codePeer.on('disconnected', () => {
+              if (!codePeer.destroyed) {
+                try { codePeer.reconnect(); } catch {}
+              }
+            });
             codePeer.on('error', () => {
-              // Ignorar silenciosamente si el ID ya estaba tomado; el canal /api/var/code + varHostPeerId cubre la conexión
+              // El código maestro + /api/var/code + varHostPeerId respaldan cualquier reconexión
             });
           } catch {}
         }
       }
     },
-    [match.matchId, varHostPeerId]
+    [match.matchId, varHostPeerId, consoleVarCode]
   );
 
   // Abrir modal de cámara para UNA sección específica (con código de conexión en tiempo real)
@@ -2378,10 +2520,13 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                       <div className="text-3xl sm:text-4xl font-mono font-black tracking-[0.2em] text-white bg-slate-900/90 border border-cyan-400/50 rounded-2xl px-6 py-3 select-all shadow-lg">
                         {activeCode}
                       </div>
+                      <div className="text-[10px] font-mono text-slate-400 pt-1">
+                        Código Consola Multi-Cámara: <strong className="text-cyan-200 select-all">{consoleVarCode}</strong>
+                      </div>
                     </div>
 
                     <p className="text-[11px] text-slate-300 text-center leading-relaxed">
-                      En el otro celular, abre la app → pulsa <strong>Conectar Celular (Código Cámara VAR)</strong> e ingresa este código para transmitir a <strong>{secDef.label}</strong>.
+                      En otros celulares, abre la app → pulsa <strong>Conectar Celular (Código Cámara VAR)</strong> e ingresa este código (o el Código Consola). Puedes conectar varios celulares a la vez en <strong>{secDef.label}</strong>.
                     </p>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full">
