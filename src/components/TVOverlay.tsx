@@ -876,106 +876,52 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
       {match.varChallenge?.isActive && (() => {
         const ch = match.varChallenge!;
         const requestingTeam = ch.requestingTeamId === teamB.id ? teamB : teamA;
-        
+        const matchedWirelessCam =
+          wirelessCams.find((c) => ch.assignedWirelessPeerId && c.id === ch.assignedWirelessPeerId) ||
+          wirelessCams[0];
+
         return (
-          <div className="absolute inset-0 w-full h-full z-[85] flex flex-col items-center justify-between bg-black/90 backdrop-blur-md animate-in fade-in duration-300 pointer-events-auto p-4 md:p-8">
-            {/* Top Bar with Tournament Logo and Challenge Header */}
-            <div className="w-full max-w-6xl flex items-center justify-between bg-gradient-to-r from-slate-950/95 via-[#0c162c]/95 to-slate-950/95 border border-cyan-500/40 rounded-2xl p-4 md:p-6 shadow-2xl">
-              <div className="flex items-center gap-4">
-                {tournament?.logoUrl ? (
-                  <img src={tournament.logoUrl} alt="Torneo" className="h-12 md:h-16 object-contain drop-shadow-[0_0_15px_rgba(255,255,255,0.4)]" />
-                ) : (
-                  <div className="w-12 h-12 rounded-xl bg-cyan-600/30 border border-cyan-400/40 flex items-center justify-center text-cyan-300 font-black text-xl">
-                    VAR
-                  </div>
-                )}
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3 h-3 rounded-full bg-red-600 animate-ping"></span>
-                    <span className="bg-red-600 text-white font-black text-[10px] md:text-xs px-2.5 py-0.5 rounded uppercase tracking-widest">
-                      DESAFÍO VAR EN VIVO
-                    </span>
-                    <span className="text-cyan-400 font-mono text-xs font-bold uppercase tracking-wider">
-                      SISTEMA OFICIAL DE DESAFÍO VAR
-                    </span>
-                  </div>
-                  <h1 className="text-2xl md:text-4xl font-black text-white uppercase italic tracking-wider mt-1 drop-shadow-md">
-                    {ch.challengeLabel || 'REVISIÓN DE JUGADA'}
-                  </h1>
-                </div>
-              </div>
-
-              {/* Requesting Team Badge */}
-              <div className="flex items-center gap-3 bg-black/60 border border-white/10 rounded-2xl p-2.5 px-4 shadow-inner">
-                {requestingTeam.logoUrl && (
-                  <img src={requestingTeam.logoUrl} alt={requestingTeam.name} className="w-10 h-10 object-contain" />
-                )}
-                <div className="text-right">
-                  <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest block">
-                    SOLICITADO POR
-                  </span>
-                  <span className="text-sm md:text-lg font-black text-white uppercase truncate">
-                    {requestingTeam.name}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* Center Content: Dynamic Camera / Replay Frame / Hawk Eye simulation */}
-            <div className="relative w-full max-w-5xl flex-1 my-4 flex items-center justify-center rounded-3xl overflow-hidden border-2 border-white/20 bg-slate-950 shadow-[0_0_50px_rgba(0,0,0,0.9)]">
+          <div className="absolute inset-0 w-full h-full z-[85] bg-black animate-in fade-in duration-300 pointer-events-auto overflow-hidden">
+            {/* Full-screen Media Viewport: Camera / Replay / Hawk-Eye at full real camera dimensions */}
+            <div className="absolute inset-0 w-full h-full flex items-center justify-center bg-black z-0">
               {ch.replayDataUrl ? (
-                <div className="relative w-full h-full flex items-center justify-center bg-black">
-                  <img src={ch.replayDataUrl} alt="Revisión VAR" className="w-full h-full object-contain" />
-                  <div className="absolute top-4 left-4 flex flex-col gap-1.5 z-20">
-                    <div className="bg-red-600/95 text-white font-mono font-black text-xs px-3 py-1.5 rounded-xl uppercase tracking-wider shadow-lg flex items-center gap-2 border border-red-400">
-                      <span className="w-2.5 h-2.5 rounded-full bg-white animate-pulse"></span>
-                      REPETICIÓN EN CÁMARA LENTA {Math.round((ch.slowMoSpeed || 0.25) * 100)}%
-                    </div>
-                    <div className="bg-black/80 backdrop-blur text-cyan-300 font-mono font-bold text-xs px-3 py-1 rounded-lg border border-cyan-500/30 uppercase flex items-center gap-1.5">
-                      <span>📹</span> CÁMARA: {ch.cameraLabel || ch.cameraAngle.toUpperCase()}
-                    </div>
-                  </div>
-                  <div className="absolute inset-0 pointer-events-none bg-[radial-gradient(ellipse_at_center,transparent_0%,rgba(0,0,0,0.4)_100%)]"></div>
-                </div>
+                <img
+                  src={ch.replayDataUrl}
+                  alt="Revisión VAR"
+                  className="w-full h-full object-contain select-none"
+                />
               ) : ch.cameraAngle === 'halcon' ? (
                 <div className="relative w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-[#0a1936] to-[#040915] p-6">
-                  {/* High Tech Court Line */}
-                  <div className="relative w-full max-w-3xl h-64 border-b-8 border-white flex flex-col items-center justify-end">
+                  <div className="relative w-full max-w-4xl h-72 border-b-8 border-white flex flex-col items-center justify-end">
                     <div className="absolute inset-0 bg-blue-900/10 pointer-events-none"></div>
-                    
-                    {/* Ripple on impact */}
                     <div className={`absolute bottom-0 w-32 h-12 border-4 rounded-full animate-ping ${ch.simulatedIn !== false ? 'border-green-400 bg-green-500/20' : 'border-red-500 bg-red-500/20'}`}></div>
-                    
-                    {/* Volleyball impact */}
                     <div className="relative -mb-4 w-20 h-20 rounded-full bg-gradient-to-br from-yellow-300 via-yellow-500 to-blue-700 border-2 border-white shadow-[0_0_25px_rgba(250,204,21,0.6)] flex items-center justify-center">
                       <span className="text-[10px] font-black text-slate-950 uppercase font-mono">240 FPS</span>
                     </div>
                   </div>
 
-                  {/* Impact Distance Metric */}
                   <div className="mt-8 flex items-center gap-3">
                     <div className={`px-6 py-2 rounded-2xl font-black text-lg md:text-2xl uppercase tracking-widest border-2 shadow-2xl ${
-                      ch.simulatedIn !== false 
-                        ? 'bg-green-600/30 border-green-400 text-green-300 shadow-[0_0_30px_rgba(34,197,94,0.4)]' 
+                      ch.simulatedIn !== false
+                        ? 'bg-green-600/30 border-green-400 text-green-300 shadow-[0_0_30px_rgba(34,197,94,0.4)]'
                         : 'bg-red-600/30 border-red-400 text-red-300 shadow-[0_0_30px_rgba(239,68,68,0.4)]'
                     }`}>
                       {ch.simulatedIn !== false ? '🟢 BALÓN DENTRO (+12 mm)' : '🔴 BALÓN FUERA (-18 mm)'}
                     </div>
                   </div>
                 </div>
-              ) : ch.cameraAngle === 'wireless' && wirelessCams.length > 0 ? (
-                <div className="relative w-full h-full flex items-center justify-center bg-black">
-                  <video 
-                    autoPlay 
-                    playsInline 
-                    muted 
-                    ref={el => { if (el && el.srcObject !== wirelessCams[0].stream) el.srcObject = wirelessCams[0].stream; }}
-                    className="w-full h-full object-contain"
-                  />
-                  <div className="absolute top-4 left-4 bg-red-600/90 text-white font-mono font-black text-xs px-3 py-1 rounded uppercase tracking-wider">
-                    CÁMARA INALÁMBRICA MÓVIL EN VIVO
-                  </div>
-                </div>
+              ) : (ch.cameraAngle === 'wireless' || Boolean(ch.assignedWirelessPeerId)) && matchedWirelessCam ? (
+                <video
+                  autoPlay
+                  playsInline
+                  muted
+                  ref={(el) => {
+                    if (el && el.srcObject !== matchedWirelessCam.stream) {
+                      el.srcObject = matchedWirelessCam.stream;
+                    }
+                  }}
+                  className="w-full h-full object-contain"
+                />
               ) : (
                 <div className="relative w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-[#0a1124] to-[#04060c] p-6 text-center">
                   <div className="text-4xl mb-2">📹</div>
@@ -989,36 +935,79 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
               )}
             </div>
 
-            {/* Bottom Verdict Banner */}
-            <div className="w-full max-w-4xl flex items-center justify-between bg-slate-950/95 border border-white/20 rounded-2xl p-4 md:p-5 shadow-2xl">
-              <div className="flex items-center gap-3">
-                <span className="text-2xl">
-                  {ch.verdict === 'BALL_IN' ? '🟢' : ch.verdict === 'BALL_OUT' ? '🔴' : ch.verdict === 'CONFIRMED' ? '✅' : ch.verdict === 'TOUCH_NET' ? '🏐' : ch.verdict === 'OVERTURNED' ? '❌' : '⏳'}
-                </span>
-                <div>
-                  <span className="text-[9px] font-mono text-slate-400 uppercase tracking-widest block">
-                    DECISIÓN ARBITRAL
-                  </span>
-                  <h3 className="text-lg md:text-2xl font-black text-white uppercase tracking-wide">
-                    {ch.verdict === 'BALL_IN' ? 'BALÓN DENTRO - PUNTO ASIGNADO' :
-                     ch.verdict === 'BALL_OUT' ? 'BALÓN FUERA - PUNTO ASIGNADO' :
-                     ch.verdict === 'CONFIRMED' ? 'DECISIÓN ORIGINAL CONFIRMADA' :
-                     ch.verdict === 'TOUCH_NET' ? 'INFRACCIÓN: TOQUE DE RED' :
-                     ch.verdict === 'TOUCH_BLOCK' ? 'INFRACCIÓN: TOQUE DE BLOQUEO' :
-                     ch.verdict === 'OVERTURNED' ? 'DECISIÓN ARBITRAL REVOCADA' :
-                     'REVISIÓN EN PROCESO POR LA MESA DE CONTROL...'}
-                  </h3>
+            {/* Compact Floating Top HUD */}
+            <div className="absolute top-3 inset-x-3 md:top-4 md:inset-x-6 z-20 flex items-center justify-between gap-3 pointer-events-none">
+              <div className="flex items-center gap-3 bg-slate-950/75 backdrop-blur-md border border-cyan-500/35 rounded-2xl px-3.5 py-2 shadow-xl max-w-[70%]">
+                {tournament?.logoUrl ? (
+                  <img src={tournament.logoUrl} alt="Torneo" className="h-9 md:h-11 object-contain shrink-0" />
+                ) : (
+                  <div className="w-9 h-9 rounded-xl bg-cyan-600/30 border border-cyan-400/40 flex items-center justify-center text-cyan-300 font-black text-xs shrink-0">
+                    VAR
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="w-2.5 h-2.5 rounded-full bg-red-600 animate-ping shrink-0"></span>
+                    <span className="bg-red-600 text-white font-black text-[9px] md:text-[10px] px-2 py-0.5 rounded uppercase tracking-widest">
+                      DESAFÍO VAR EN VIVO
+                    </span>
+                    <span className="text-cyan-300 font-mono text-[10px] font-bold uppercase truncate">
+                      {ch.cameraLabel || ch.cameraAngle.toUpperCase()} · {Math.round((ch.slowMoSpeed || 0.25) * 100)}%
+                    </span>
+                  </div>
+                  <h1 className="text-sm md:text-xl font-black text-white uppercase italic tracking-wider truncate mt-0.5 drop-shadow">
+                    {ch.challengeLabel || 'REVISIÓN DE JUGADA'}
+                  </h1>
                 </div>
               </div>
 
-              {onUpdateMatch && (
-                <button
-                  onClick={() => onUpdateMatch({ varChallenge: { ...ch, isActive: false } })}
-                  className="bg-red-600 hover:bg-red-500 text-white font-black text-xs px-4 py-2 rounded-xl uppercase tracking-wider transition cursor-pointer"
-                >
-                  ✕ Cerrar
-                </button>
-              )}
+              <div className="flex items-center gap-2.5 bg-slate-950/75 backdrop-blur-md border border-white/15 rounded-2xl px-3 py-2 shadow-xl shrink-0">
+                {requestingTeam.logoUrl && (
+                  <img src={requestingTeam.logoUrl} alt={requestingTeam.name} className="w-8 h-8 object-contain" />
+                )}
+                <div className="text-right">
+                  <span className="text-[8px] font-bold text-slate-400 uppercase tracking-widest block">
+                    SOLICITADO POR
+                  </span>
+                  <span className="text-xs md:text-sm font-black text-white uppercase truncate max-w-[140px] block">
+                    {requestingTeam.name}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Compact Floating Bottom Verdict HUD */}
+            <div className="absolute bottom-3 inset-x-3 md:bottom-4 md:inset-x-6 z-20 flex justify-center pointer-events-none">
+              <div className="w-full max-w-3xl flex items-center justify-between gap-3 bg-slate-950/80 backdrop-blur-md border border-white/20 rounded-2xl px-4 py-2.5 shadow-2xl pointer-events-auto">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="text-xl shrink-0">
+                    {ch.verdict === 'BALL_IN' ? '🟢' : ch.verdict === 'BALL_OUT' ? '🔴' : ch.verdict === 'CONFIRMED' ? '✅' : ch.verdict === 'TOUCH_NET' ? '🏐' : ch.verdict === 'OVERTURNED' ? '❌' : '⏳'}
+                  </span>
+                  <div className="min-w-0">
+                    <span className="text-[8px] font-mono text-slate-400 uppercase tracking-widest block">
+                      DECISIÓN ARBITRAL
+                    </span>
+                    <h3 className="text-sm md:text-lg font-black text-white uppercase tracking-wide truncate">
+                      {ch.verdict === 'BALL_IN' ? 'BALÓN DENTRO - PUNTO ASIGNADO' :
+                       ch.verdict === 'BALL_OUT' ? 'BALÓN FUERA - PUNTO ASIGNADO' :
+                       ch.verdict === 'CONFIRMED' ? 'DECISIÓN ORIGINAL CONFIRMADA' :
+                       ch.verdict === 'TOUCH_NET' ? 'INFRACCIÓN: TOQUE DE RED' :
+                       ch.verdict === 'TOUCH_BLOCK' ? 'INFRACCIÓN: TOQUE DE BLOQUEO' :
+                       ch.verdict === 'OVERTURNED' ? 'DECISIÓN ARBITRAL REVOCADA' :
+                       'REVISIÓN EN PROCESO POR LA MESA DE CONTROL...'}
+                    </h3>
+                  </div>
+                </div>
+
+                {onUpdateMatch && (
+                  <button
+                    onClick={() => onUpdateMatch({ varChallenge: { ...ch, isActive: false } })}
+                    className="bg-red-600 hover:bg-red-500 text-white font-black text-xs px-3.5 py-2 rounded-xl uppercase tracking-wider transition cursor-pointer shrink-0"
+                  >
+                    ✕ Cerrar
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         );

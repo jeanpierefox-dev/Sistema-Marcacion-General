@@ -152,12 +152,15 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       const info = await resolveCodeFromServer(clean);
       if (cancelled) return;
       if (info.found) {
+        const isMasterVarCode = clean.startsWith('VAR-');
         if (info.matchId) setMatchId(info.matchId);
-        if (info.sectionId) setAssignedSection(info.sectionId);
-        if (info.label) setCameraLabel(info.label);
+        if (info.sectionId && !isMasterVarCode) setAssignedSection(info.sectionId);
+        if (info.label && !isMasterVarCode) setCameraLabel(info.label);
         if (info.hostPeerId) resolvedHostPeerIdRef.current = info.hostPeerId;
-        const secName = SECTION_OPTIONS.find((s) => s.id === info.sectionId)?.label || info.sectionId || 'VAR';
-        setResolvedCodeBadge(`✓ Código vinculado: ${secName}${info.label ? ` · ${info.label}` : ''}`);
+        const secName = isMasterVarCode
+          ? 'Consola Multi-Cámara VAR'
+          : SECTION_OPTIONS.find((s) => s.id === info.sectionId)?.label || info.sectionId || 'VAR';
+        setResolvedCodeBadge(`✓ Código vinculado: ${secName}${!isMasterVarCode && info.label ? ` · ${info.label}` : ''}`);
       } else {
         setResolvedCodeBadge(null);
       }
@@ -379,8 +382,6 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
     const relayOrigins = getVarRelayOrigins(false);
 
     const captureCanvas = document.createElement('canvas');
-    captureCanvas.width = 480;
-    captureCanvas.height = 270;
     const captureCtx = captureCanvas.getContext('2d');
     let relayFailures = 0;
     let postInFlight = false;
@@ -389,10 +390,20 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
 
     const captureFrame = (): string => {
       const videoEl = videoRef.current;
-      if (captureCtx && videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+      if (captureCtx && videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
         try {
-          captureCtx.drawImage(videoEl, 0, 0, 480, 270);
-          return captureCanvas.toDataURL('image/jpeg', 0.58);
+          const vw = videoEl.videoWidth;
+          const vh = videoEl.videoHeight;
+          const maxEdge = 960;
+          const scale = Math.min(1, maxEdge / Math.max(vw, vh));
+          const cw = Math.max(2, Math.round(vw * scale));
+          const ch = Math.max(2, Math.round(vh * scale));
+          if (captureCanvas.width !== cw || captureCanvas.height !== ch) {
+            captureCanvas.width = cw;
+            captureCanvas.height = ch;
+          }
+          captureCtx.drawImage(videoEl, 0, 0, cw, ch);
+          return captureCanvas.toDataURL('image/jpeg', 0.78);
         } catch {}
       }
       return '';
@@ -401,6 +412,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
     const applyResolvedInfo = (info: ResolvedCodeInfo) => {
       if (!info.found) return;
       codeConfirmed = true;
+      const isMasterVarCode = cleanCode.startsWith('VAR-');
       if (info.matchId) {
         const nextKey = normalizeVarMatchKey(info.matchId);
         if (nextKey && nextKey !== matchKey) {
@@ -409,11 +421,11 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
           if (activeSessionRef.current) activeSessionRef.current.matchId = info.matchId;
         }
       }
-      if (info.sectionId) {
+      if (info.sectionId && !isMasterVarCode) {
         resolvedSection = info.sectionId;
         setAssignedSection(info.sectionId);
       }
-      if (info.label && (resolvedLabel === 'Cámara Celular VAR' || !resolvedLabel.trim())) {
+      if (info.label && !isMasterVarCode && (resolvedLabel === 'Cámara Celular VAR' || !resolvedLabel.trim())) {
         resolvedLabel = info.label;
         setCameraLabel(info.label);
       }
@@ -789,15 +801,16 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       const info = await resolveCodeFromServer(cleanCode);
       if (info.found) {
         codeConfirmed = true;
+        const isMasterVarCode = cleanCode.startsWith('VAR-');
         if (info.matchId) {
           targetMatch = info.matchId;
           setMatchId(info.matchId);
         }
-        if (info.sectionId) {
+        if (info.sectionId && !isMasterVarCode) {
           targetSection = info.sectionId;
           setAssignedSection(info.sectionId);
         }
-        if (info.label && (cameraLabel === 'Cámara Celular VAR' || !cameraLabel.trim())) {
+        if (info.label && !isMasterVarCode && (cameraLabel === 'Cámara Celular VAR' || !cameraLabel.trim())) {
           targetLabel = info.label;
           setCameraLabel(info.label);
         }
@@ -820,7 +833,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         autoPlay
         playsInline
         muted
-        className="absolute inset-0 w-full h-full object-cover z-0"
+        className="absolute inset-0 w-full h-full object-contain bg-black z-0"
       />
 
       <div className="absolute top-4 inset-x-4 z-30 flex items-center justify-between pointer-events-none">

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Peer } from 'peerjs';
 import { LiveMatchState, Team, Tournament, VarChallengeState } from '../types';
 import {
@@ -113,6 +113,23 @@ const normalizeSectionId = (raw?: string): ChallengeSectionId => {
   return 'attack';
 };
 
+const getDeterministicVarConsoleCode = (matchId: string): string => {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const clean = normalizeVarMatchKey(matchId);
+  let hash = 2166136261;
+  for (let i = 0; i < clean.length; i++) {
+    hash ^= clean.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  let suffix = '';
+  let v = hash >>> 0;
+  for (let i = 0; i < 4; i++) {
+    suffix += chars[v % chars.length];
+    v = Math.floor(v / chars.length) + ((hash >>> (i * 5)) & 31);
+  }
+  return `VAR-${suffix}`;
+};
+
 export const VARConsole: React.FC<VARConsoleProps> = ({
   match,
   teamA,
@@ -164,7 +181,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   const [cameraModalSuccess, setCameraModalSuccess] = useState<string | null>(null);
   const [varHostPeerId, setVarHostPeerId] = useState<string>('');
   const varHostPeerIdRef = useRef<string>('');
-  const [consoleVarCode] = useState<string>(() => generateVarConnectCode('VAR'));
+  const consoleVarCode = useMemo(() => getDeterministicVarConsoleCode(match.matchId), [match.matchId]);
   const [varConnectCode, setVarConnectCode] = useState<string>('');
   const [wirelessConnectTab, setWirelessConnectTab] = useState<'code' | 'qr'>('code');
   const [sharedOriginAvailable, setSharedOriginAvailable] = useState<boolean>(false);
@@ -288,15 +305,24 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       });
     };
 
+    // Registrar inmediatamente el código maestro antes de esperar a PeerJS
+    registeredCodesRef.current.set(consoleVarCode, {
+      code: consoleVarCode,
+      sectionId: activeSectionId,
+      label: 'Cámara Celular VAR',
+    });
+
     const registerHostPeerId = (hostId: string) => {
-      relayOrigins.forEach((origin) => {
-        fetch(`${origin}/api/var/host/${encodeURIComponent(matchKey)}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ hostPeerId: hostId }),
-        }).catch(() => {});
-      });
-      // Re-sincronizar todos los códigos registrados con el hostPeerId activo
+      if (hostId) {
+        relayOrigins.forEach((origin) => {
+          fetch(`${origin}/api/var/host/${encodeURIComponent(matchKey)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hostPeerId: hostId }),
+          }).catch(() => {});
+        });
+      }
+      // Re-sincronizar todos los códigos registrados con el hostPeerId activo (o vacío si aún inicia)
       registeredCodesRef.current.forEach((reg) => {
         const body = {
           code: reg.code,
@@ -316,6 +342,9 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       });
     };
 
+    registerHostPeerId('');
+    hostHeartbeatTimer = setInterval(() => registerHostPeerId(varHostPeerIdRef.current || ''), 15000);
+
     const attachInboundPeerHandlers = (targetPeer: Peer) => {
       // Recibir transmisión de frames por DataChannel PeerJS
       targetPeer.on('connection', (conn) => {
@@ -331,9 +360,12 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         conn.on('data', (raw: any) => {
           if (!mounted || !raw) return;
           if (raw.type === 'VAR_FRAME' && raw.camId) {
-            const reg = raw.camCode ? registeredCodesRef.current.get(normalizeVarConnectCode(raw.camCode)) : undefined;
-            const resolvedSec = raw.sectionId || reg?.sectionId;
-            const resolvedLabel = raw.label && raw.label !== 'Cámara Celular VAR' ? raw.label : reg?.label || raw.label;
+            const normCamCode = raw.camCode ? normalizeVarConnectCode(raw.camCode) : '';
+            const isMasterCode = normCamCode.startsWith('VAR-');
+            const reg = normCamCode ? registeredCodesRef.current.get(normCamCode) : undefined;
+            const resolvedSec = raw.sectionId || (!isMasterCode ? reg?.sectionId : undefined);
+            const resolvedLabel =
+              raw.label && raw.label !== 'Cámara Celular VAR' ? raw.label : (!isMasterCode ? reg?.label : undefined) || raw.label;
             upsertWirelessRelayCam(raw.camId, resolvedSec, resolvedLabel, raw.frameDataUrl);
           }
         });
@@ -354,9 +386,11 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
             ? call.metadata.transmitterId.trim()
             : call.peer;
         const camId = `cam_tx_${txId}`;
+        let attachedStreamId: string | null = null;
 
         call.on('stream', (remoteStream) => {
           if (!mounted) return;
+          attachedStreamId = remoteStream.id;
           const metaSection = normalizeSectionId(
             typeof call.metadata?.section === 'string' ? call.metadata.section : undefined
           );
@@ -401,8 +435,12 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           setAddedCameras((prev) =>
             prev
               .map((c) => {
-                if (c.peerId !== call.peer) return c;
-                const hasRecentRelay = c.relayLastSeen && Date.now() - c.relayLastSeen < 6000;
+                if (c.id !== camId && c.peerId !== call.peer) return c;
+                // Si hay un stream activo de otra llamada paralela, no limpiarlo al cerrarse la llamada de respaldo
+                if (c.stream && (!attachedStreamId || c.stream.id !== attachedStreamId)) {
+                  return c;
+                }
+                const hasRecentRelay = c.relayLastSeen && Date.now() - c.relayLastSeen < 8000;
                 if (hasRecentRelay) {
                   return { ...c, stream: undefined };
                 }
@@ -437,8 +475,6 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           varHostPeerIdRef.current = assignedId;
           setVarHostPeerId(assignedId);
           registerHostPeerId(assignedId);
-          if (hostHeartbeatTimer) clearInterval(hostHeartbeatTimer);
-          hostHeartbeatTimer = setInterval(() => registerHostPeerId(assignedId), 15000);
         });
 
         attachInboundPeerHandlers(peer);
@@ -462,12 +498,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
     initPeer();
 
-    // Asegurar que el Código Maestro de Consola (VAR-XXXX) esté registrado y escuchando siempre
-    registeredCodesRef.current.set(consoleVarCode, {
-      code: consoleVarCode,
-      sectionId: activeSectionId,
-      label: 'Cámara Celular VAR',
-    });
+    // Asegurar que el Código Maestro de Consola (VAR-XXXX) esté escuchando en PeerJS siempre
     const consolePeerId = getVarCodePeerId(consoleVarCode);
     let consolePeerRetryTimer: ReturnType<typeof setTimeout> | null = null;
     const initConsoleCodePeer = () => {
@@ -765,31 +796,44 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       if (ensurePeer && !codePeersRef.current.has(cleanCode)) {
         const peerIdForCode = getVarCodePeerId(cleanCode);
         if (peerIdForCode) {
-          try {
-            // Mantener máximo 3 Peers de código activos (1 consola + 2 códigos recientes) para no saturar PeerJS
-            if (codePeersRef.current.size >= 3) {
-              for (const oldestKey of codePeersRef.current.keys()) {
-                if (oldestKey === consoleVarCode) continue;
-                const oldPeer = codePeersRef.current.get(oldestKey);
-                try {
-                  oldPeer?.destroy();
-                } catch {}
-                codePeersRef.current.delete(oldestKey);
-                break;
+          let retryCount = 0;
+          const createCodePeer = () => {
+            try {
+              // Mantener hasta 8 Peers de código activos (1 consola + 7 códigos recientes)
+              if (codePeersRef.current.size >= 8) {
+                for (const oldestKey of codePeersRef.current.keys()) {
+                  if (oldestKey === consoleVarCode) continue;
+                  const oldPeer = codePeersRef.current.get(oldestKey);
+                  try {
+                    oldPeer?.destroy();
+                  } catch {}
+                  codePeersRef.current.delete(oldestKey);
+                  break;
+                }
               }
-            }
-            const codePeer = new Peer(peerIdForCode, PEER_CONFIG);
-            codePeersRef.current.set(cleanCode, codePeer);
-            attachPeerListenersRef.current?.(codePeer);
-            codePeer.on('disconnected', () => {
-              if (!codePeer.destroyed) {
-                try { codePeer.reconnect(); } catch {}
-              }
-            });
-            codePeer.on('error', () => {
-              // El código maestro + /api/var/code + varHostPeerId respaldan cualquier reconexión
-            });
-          } catch {}
+              const codePeer = new Peer(peerIdForCode, PEER_CONFIG);
+              codePeersRef.current.set(cleanCode, codePeer);
+              attachPeerListenersRef.current?.(codePeer);
+              codePeer.on('disconnected', () => {
+                if (!codePeer.destroyed) {
+                  try { codePeer.reconnect(); } catch {}
+                }
+              });
+              codePeer.on('error', () => {
+                if (retryCount < 5 && codePeersRef.current.get(cleanCode) === codePeer) {
+                  retryCount++;
+                  setTimeout(() => {
+                    if (codePeersRef.current.get(cleanCode) === codePeer) {
+                      try { codePeer.destroy(); } catch {}
+                      codePeersRef.current.delete(cleanCode);
+                      createCodePeer();
+                    }
+                  }, 3200);
+                }
+              });
+            } catch {}
+          };
+          createCodePeer();
         }
       }
     },
@@ -818,8 +862,12 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         const devices = await navigator.mediaDevices.enumerateDevices();
         const videos = devices.filter((d) => d.kind === 'videoinput');
         setUsbDevices(videos);
-        if (videos.length > 0 && !selectedUsbDeviceId) {
-          setSelectedUsbDeviceId(videos[0].deviceId);
+        if (videos.length > 0) {
+          const usedIds = new Set(addedCamerasRef.current.map((c) => c.deviceId).filter(Boolean));
+          const nextUnused = videos.find((v) => v.deviceId && !usedIds.has(v.deviceId)) || videos[0];
+          if (nextUnused?.deviceId) {
+            setSelectedUsbDeviceId(nextUnused.deviceId);
+          }
         }
       }
     } catch {}
@@ -853,18 +901,30 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     ];
 
     let stream: MediaStream | null = null;
+    let lastErrName = '';
     for (const constraints of attempts) {
       try {
         stream = await navigator.mediaDevices.getUserMedia(constraints);
         if (stream) break;
-      } catch {}
+      } catch (err: any) {
+        lastErrName = err?.name || '';
+      }
     }
 
     if (!stream) {
-      setCameraModalError('No se pudo activar la cámara del celular. Autoriza los permisos en el navegador.');
+      if (lastErrName === 'NotReadableError' || lastErrName === 'TrackStartError') {
+        setCameraModalError(
+          'Esta cámara física ya está en uso en este dispositivo. Usa "🔑 Por Código" desde otro celular o "🖥️ Captura Ventana" para sumar más cámaras.'
+        );
+      } else if (lastErrName === 'NotAllowedError' || lastErrName === 'PermissionDeniedError') {
+        setCameraModalError('Permiso de cámara denegado. Autoriza el acceso a la cámara en tu navegador.');
+      } else {
+        setCameraModalError('No se pudo activar la cámara del dispositivo. Autoriza los permisos en el navegador.');
+      }
       return;
     }
 
+    const trackDeviceId = stream.getVideoTracks()[0]?.getSettings()?.deviceId;
     const countInSection = addedCameras.filter((c) => c.sectionId === modalSectionId).length + 1;
     const facingTag = preferredFacing === 'environment' ? 'Trasera' : 'Frontal';
     const cleanLabel = newCameraName.trim() || `Celular ${facingTag} ${countInSection}`;
@@ -879,6 +939,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         label: cleanLabel,
         kind: 'usb',
         stream,
+        deviceId: trackDeviceId,
       },
     ]);
     setSelectedCamId(camId);
@@ -889,7 +950,8 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
-      setUsbDevices(devices.filter((d) => d.kind === 'videoinput'));
+      const videos = devices.filter((d) => d.kind === 'videoinput');
+      setUsbDevices(videos);
     } catch {}
   };
 
@@ -915,18 +977,28 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         ];
 
     let stream: MediaStream | null = null;
+    let lastErrName = '';
     for (const constraints of attempts) {
       try {
         stream = await navigator.mediaDevices.getUserMedia(constraints);
         if (stream) break;
-      } catch {}
+      } catch (err: any) {
+        lastErrName = err?.name || '';
+      }
     }
 
     if (!stream) {
-      setCameraModalError('No se pudo abrir la cámara USB seleccionada. Verifica permisos en el navegador.');
+      if (lastErrName === 'NotReadableError' || lastErrName === 'TrackStartError') {
+        setCameraModalError(
+          'La cámara USB seleccionada ya está en uso. Elige otra cámara en el selector o conecta otro celular con "🔑 Por Código".'
+        );
+      } else {
+        setCameraModalError('No se pudo abrir la cámara USB seleccionada. Verifica permisos en el navegador.');
+      }
       return;
     }
 
+    const trackDeviceId = stream.getVideoTracks()[0]?.getSettings()?.deviceId || selectedUsbDeviceId || undefined;
     const countInSection = addedCameras.filter((c) => c.sectionId === modalSectionId).length + 1;
     const cleanLabel = newCameraName.trim() || `Cámara USB ${countInSection}`;
     const camId = `cam_usb_${modalSectionId}_${Date.now()}`;
@@ -940,7 +1012,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         label: cleanLabel,
         kind: 'usb',
         stream,
-        deviceId: selectedUsbDeviceId || undefined,
+        deviceId: trackDeviceId,
       },
     ]);
     setSelectedCamId(camId);
@@ -951,7 +1023,15 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
-      setUsbDevices(devices.filter((d) => d.kind === 'videoinput'));
+      const videos = devices.filter((d) => d.kind === 'videoinput');
+      setUsbDevices(videos);
+      const usedIds = new Set(
+        addedCamerasRef.current.map((c) => c.deviceId).filter(Boolean).concat(trackDeviceId ? [trackDeviceId] : [])
+      );
+      const nextUnused = videos.find((v) => v.deviceId && !usedIds.has(v.deviceId));
+      if (nextUnused?.deviceId) {
+        setSelectedUsbDeviceId(nextUnused.deviceId);
+      }
     } catch {}
   };
 
@@ -1043,8 +1123,6 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   // 2. Captura continua del Búfer de 5 Minutos para TODAS las cámaras conectadas (o simulación solo si aún no hay cámaras conectadas)
   useEffect(() => {
     const renderCanvas = document.createElement('canvas');
-    renderCanvas.width = 480;
-    renderCanvas.height = 270;
     const rCtx = renderCanvas.getContext('2d');
     if (!rCtx) return;
 
@@ -1056,12 +1134,22 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       connectedCams.forEach((cam) => {
         if (!buffersRef.current[cam.id]) buffersRef.current[cam.id] = [];
         const videoEl = document.getElementById(`var-cam-stream-${cam.id}`) as HTMLVideoElement | null;
-        if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
-          rCtx.clearRect(0, 0, 480, 270);
+        if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+          const vw = videoEl.videoWidth;
+          const vh = videoEl.videoHeight;
+          const maxEdge = 960;
+          const scale = Math.min(1, maxEdge / Math.max(vw, vh));
+          const cw = Math.max(2, Math.round(vw * scale));
+          const ch = Math.max(2, Math.round(vh * scale));
+          if (renderCanvas.width !== cw || renderCanvas.height !== ch) {
+            renderCanvas.width = cw;
+            renderCanvas.height = ch;
+          }
+          rCtx.clearRect(0, 0, cw, ch);
           try {
-            rCtx.drawImage(videoEl, 0, 0, 480, 270);
-            drawHudOverlay(rCtx, 480, 270, cam.label.toUpperCase(), now);
-            const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.6);
+            rCtx.drawImage(videoEl, 0, 0, cw, ch);
+            drawHudOverlay(rCtx, cw, ch, cam.label.toUpperCase(), now);
+            const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.8);
             const list = buffersRef.current[cam.id];
             list.push({ timestamp: now, dataUrl });
             if (list.length > MAX_BUFFER_FRAMES) list.shift();
@@ -1072,11 +1160,15 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
       // Solo generar frames de simulación cuando NO hay ninguna cámara agregada/conectada
       if (connectedCams.length === 0) {
+        if (renderCanvas.width !== 640 || renderCanvas.height !== 360) {
+          renderCanvas.width = 640;
+          renderCanvas.height = 360;
+        }
         CHALLENGE_SECTIONS.forEach((preset) => {
           if (!buffersRef.current[preset.id]) buffersRef.current[preset.id] = [];
-          rCtx.clearRect(0, 0, 480, 270);
-          drawBuiltinFrame(preset.id, rCtx, 480, 270, now);
-          const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.6);
+          rCtx.clearRect(0, 0, 640, 360);
+          drawBuiltinFrame(preset.id, rCtx, 640, 360, now);
+          const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.72);
           const list = buffersRef.current[preset.id];
           list.push({ timestamp: now, dataUrl });
           if (list.length > MAX_BUFFER_FRAMES) list.shift();
@@ -1337,59 +1429,49 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     ctx.restore();
   };
 
-  // Genera una imagen limpia SOLO con la parte seleccionada (o frame inspeccionado) para preview y envío EN VIVO
+  // Genera una imagen HD limpia SOLO con la parte seleccionada (o frame completo real de la cámara) para preview y envío EN VIVO
   const buildSelectedPartDataUrl = useCallback((): string | undefined => {
     const list = buffersRef.current[selectedCamId] || [];
     const targetIdx = Math.min(Math.max(0, playheadIndex), Math.max(0, list.length - 1));
     const targetFrame = list[targetIdx];
 
     const srcCanvas = previewCanvasRef.current;
-    if (!srcCanvas) return targetFrame?.dataUrl;
+    if (!srcCanvas || !srcCanvas.width || !srcCanvas.height) return targetFrame?.dataUrl;
 
-    // Si hay región recortada válida, exportamos únicamente esa parte ampliada en formato 16:9 limpio
     const reg = selectedRegion;
     if (reg && reg.w >= 24 && reg.h >= 16) {
-      const baseCanvas = document.createElement('canvas');
-      baseCanvas.width = 640;
-      baseCanvas.height = 360;
-      const bCtx = baseCanvas.getContext('2d');
+      const inset = reg.w > 30 && reg.h > 22 ? 3 : 0;
+      const sx = Math.max(0, reg.x + inset);
+      const sy = Math.max(0, reg.y + inset);
+      const sw = Math.max(1, Math.min(srcCanvas.width - sx, reg.w - inset * 2));
+      const sh = Math.max(1, Math.min(srcCanvas.height - sy, reg.h - inset * 2));
+
+      const maxOutEdge = 1280;
+      const scale = Math.min(2.5, maxOutEdge / Math.max(sw, sh));
+      const outW = Math.max(2, Math.round(sw * scale));
+      const outH = Math.max(2, Math.round(sh * scale));
+
       const outCanvas = document.createElement('canvas');
-      outCanvas.width = 640;
-      outCanvas.height = 360;
+      outCanvas.width = outW;
+      outCanvas.height = outH;
       const oCtx = outCanvas.getContext('2d');
 
-      if (bCtx && oCtx) {
-        // Re-renderizar la fuente limpia (sin el recuadro punteado de UI) usando srcCanvas solo si no hubiera img, o desde el propio canvas
-        bCtx.drawImage(srcCanvas, 0, 0);
-
-        oCtx.fillStyle = '#040814';
-        oCtx.fillRect(0, 0, 640, 360);
-
-        const inset = reg.w > 30 && reg.h > 22 ? 3 : 0;
-        const sx = reg.x + inset;
-        const sy = reg.y + inset;
-        const sw = Math.max(1, reg.w - inset * 2);
-        const sh = Math.max(1, reg.h - inset * 2);
-
-        const scale = Math.min(640 / sw, 360 / sh);
-        const destW = sw * scale;
-        const destH = sh * scale;
-        const destX = (640 - destW) / 2;
-        const destY = (360 - destH) / 2;
-
-        oCtx.drawImage(baseCanvas, sx, sy, sw, sh, destX, destY, destW, destH);
-        return outCanvas.toDataURL('image/jpeg', 0.9);
+      if (oCtx) {
+        oCtx.imageSmoothingEnabled = true;
+        oCtx.imageSmoothingQuality = 'high';
+        oCtx.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, outW, outH);
+        return outCanvas.toDataURL('image/jpeg', 0.92);
       }
     }
 
     try {
-      return srcCanvas.toDataURL('image/jpeg', 0.88);
+      return srcCanvas.toDataURL('image/jpeg', 0.92);
     } catch {
       return targetFrame?.dataUrl;
     }
   }, [selectedCamId, playheadIndex, selectedRegion]);
 
-  // 3. Renderizar frame en la Pantalla General según cámara, playhead, zoom, pan, círculo y selección de zona
+  // 3. Renderizar frame en la Pantalla General a tamaño/proporción real de cámara, zoom, pan, círculo y selección
   useEffect(() => {
     if (viewStage !== 'general') return;
     const canvas = previewCanvasRef.current;
@@ -1399,10 +1481,14 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
     const list = buffersRef.current[selectedCamId] || [];
     if (list.length === 0) {
+      if (canvas.width < 640 || canvas.height < 360) {
+        canvas.width = 960;
+        canvas.height = 540;
+      }
       ctx.fillStyle = '#090d16';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.fillStyle = '#94a3b8';
-      ctx.font = 'bold 12px sans-serif';
+      ctx.font = 'bold 16px sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText('GRABANDO BÚFER CONTINUO DE 5 MINUTOS...', canvas.width / 2, canvas.height / 2);
       ctx.textAlign = 'left';
@@ -1413,20 +1499,39 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     const targetFrame = list[targetIdx];
     if (!targetFrame) return;
 
+    let cancelled = false;
     const img = new Image();
     img.src = targetFrame.dataUrl;
     img.onload = () => {
+      if (cancelled) return;
+      const natW = img.naturalWidth || 960;
+      const natH = img.naturalHeight || 540;
+      const maxEdge = 1280;
+      const scale = Math.min(1, maxEdge / Math.max(natW, natH));
+      const targetW = Math.max(2, Math.round(natW * scale));
+      const targetH = Math.max(2, Math.round(natH * scale));
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
       ctx.save();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
       ctx.translate(canvas.width / 2 + panOffset.x, canvas.height / 2 + panOffset.y);
       ctx.scale(zoomLevel, zoomLevel);
       ctx.translate(-canvas.width / 2, -canvas.height / 2);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       ctx.restore();
 
+      const uiScale = Math.max(1, Math.min(2, canvas.width / 640));
+
       if (showInspectionCircle) {
-        drawInspectionReticle(ctx, circlePos.x, circlePos.y, circleRadius);
+        const clampedX = Math.max(0, Math.min(canvas.width, circlePos.x));
+        const clampedY = Math.max(0, Math.min(canvas.height, circlePos.y));
+        drawInspectionReticle(ctx, clampedX, clampedY, Math.round(circleRadius * uiScale));
       }
 
       if (selectedRegion && selectedRegion.w > 4 && selectedRegion.h > 4) {
@@ -1447,13 +1552,18 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         ctx.lineWidth = 2.5;
         ctx.strokeRect(selectedRegion.x, selectedRegion.y, selectedRegion.w, selectedRegion.h);
 
-        ctx.fillStyle = '#22d3ee';
-        ctx.fillRect(selectedRegion.x, Math.max(0, selectedRegion.y - 20), 175, 20);
-        ctx.fillStyle = '#082f49';
-        ctx.font = 'bold 10px monospace';
-        ctx.fillText('PARTE SELECCIONADA VAR', selectedRegion.x + 6, Math.max(13, selectedRegion.y - 6));
+        if (selectedRegion.y >= 22) {
+          ctx.fillStyle = '#22d3ee';
+          ctx.fillRect(selectedRegion.x, selectedRegion.y - 22, 175, 20);
+          ctx.fillStyle = '#082f49';
+          ctx.font = 'bold 10px monospace';
+          ctx.fillText('PARTE SELECCIONADA VAR', selectedRegion.x + 6, selectedRegion.y - 8);
+        }
         ctx.restore();
       }
+    };
+    return () => {
+      cancelled = true;
     };
   }, [
     viewStage,
@@ -1594,10 +1704,26 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   };
 
   const getCanvasPoint = (clientX: number, clientY: number) => {
-    const rect = previewCanvasRef.current?.getBoundingClientRect();
-    if (!rect) return null;
-    const x = Math.max(0, Math.min(640, Math.round(((clientX - rect.left) * 640) / rect.width)));
-    const y = Math.max(0, Math.min(360, Math.round(((clientY - rect.top) * 360) / rect.height)));
+    const canvasEl = previewCanvasRef.current;
+    const rect = canvasEl?.getBoundingClientRect();
+    if (!canvasEl || !rect || !rect.width || !rect.height) return null;
+    const cw = canvasEl.width || 960;
+    const ch = canvasEl.height || 540;
+    const canvasRatio = cw / ch;
+    const rectRatio = rect.width / rect.height;
+    let drawW = rect.width;
+    let drawH = rect.height;
+    let offsetX = 0;
+    let offsetY = 0;
+    if (rectRatio > canvasRatio) {
+      drawW = rect.height * canvasRatio;
+      offsetX = (rect.width - drawW) / 2;
+    } else {
+      drawH = rect.width / canvasRatio;
+      offsetY = (rect.height - drawH) / 2;
+    }
+    const x = Math.max(0, Math.min(cw, Math.round(((clientX - rect.left - offsetX) * cw) / drawW)));
+    const y = Math.max(0, Math.min(ch, Math.round(((clientY - rect.top - offsetY) * ch) / drawH)));
     return { x, y, rect };
   };
 
@@ -1633,8 +1759,15 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         h: Math.abs(pt.y - sy),
       });
     } else if (interactionMode === 'pan') {
-      const rect = previewCanvasRef.current?.getBoundingClientRect();
-      const scale = rect ? 640 / rect.width : 1;
+      const canvasEl = previewCanvasRef.current;
+      const rect = canvasEl?.getBoundingClientRect();
+      const cw = canvasEl?.width || 960;
+      const ch = canvasEl?.height || 540;
+      let scale = 1;
+      if (rect && rect.width > 0 && rect.height > 0) {
+        const drawW = rect.width / rect.height > cw / ch ? rect.height * (cw / ch) : rect.width;
+        scale = cw / Math.max(1, drawW);
+      }
       const dx = (clientX - dragStart.x) * scale;
       const dy = (clientY - dragStart.y) * scale;
       setPanOffset((prev) => ({ x: prev.x + dx, y: prev.y + dy }));
@@ -1660,7 +1793,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
   return (
     <div className="bg-[#0b101d] border border-cyan-500/35 rounded-2xl p-4 md:p-6 text-white shadow-2xl flex flex-col gap-4">
-      {/* Videos ocultos para captura de búfer en tiempo real */}
+      {/* Videos fuera de pantalla (sin display:none) para captura fluida de búfer en tiempo real */}
       {addedCameras.map((cam) =>
         cam.stream ? (
           <video
@@ -1675,7 +1808,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
             muted
             playsInline
             autoPlay
-            className="hidden"
+            className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
           />
         ) : null
       )}
@@ -1822,13 +1955,13 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                                 muted
                                 playsInline
                                 autoPlay
-                                className="w-full h-full object-cover"
+                                className="w-full h-full object-contain bg-black"
                               />
                             ) : latestUrl ? (
                               <img
                                 src={latestUrl}
                                 alt={cam.label}
-                                className="w-full h-full object-cover"
+                                className="w-full h-full object-contain bg-black"
                               />
                             ) : (
                               <span className="text-xs text-emerald-400 font-mono animate-pulse">Conectando señal...</span>
@@ -2040,7 +2173,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
           {/* Visor de la Pantalla General */}
           <div
-            className={`relative rounded-2xl overflow-hidden border-2 border-white/15 bg-black aspect-video max-h-[420px] shadow-2xl flex items-center justify-center select-none ${
+            className={`relative w-full rounded-2xl overflow-hidden border-2 border-white/15 bg-black min-h-[360px] max-h-[78vh] shadow-2xl flex items-center justify-center select-none ${
               interactionMode === 'circle' || interactionMode === 'select'
                 ? 'cursor-crosshair'
                 : isDragging
@@ -2063,9 +2196,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           >
             <canvas
               ref={previewCanvasRef}
-              width={640}
-              height={360}
-              className="w-full h-full object-contain pointer-events-none"
+              className="w-full h-full max-h-[76vh] object-contain pointer-events-none block"
             />
 
             {isLiveBroadcast && (
