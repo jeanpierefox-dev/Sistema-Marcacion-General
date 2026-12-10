@@ -156,10 +156,13 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   const [isLiveBroadcast, setIsLiveBroadcast] = useState<boolean>(match.varChallenge?.isActive || false);
   const [liveStreamMode, setLiveStreamMode] = useState<'replay' | 'live'>(match.varChallenge?.liveStreamMode || 'replay');
 
-  // Controles de Reproducción y Búfer (Pantalla General)
+  // Controles de Reproducción, Corte y Búfer (Pantalla General)
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(0.25);
   const [playheadIndex, setPlayheadIndex] = useState<number>(0);
+  const [clipStartIndex, setClipStartIndex] = useState<number | null>(null);
+  const [clipEndIndex, setClipEndIndex] = useState<number | null>(null);
+  const [previewClipOnly, setPreviewClipOnly] = useState<boolean>(false);
   const [zoomLevel, setZoomLevel] = useState<number>(1);
   const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState<boolean>(false);
@@ -1010,8 +1013,8 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     }
 
     const attempts: MediaStreamConstraints[] = [
-      { video: { facingMode: { exact: preferredFacing }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
-      { video: { facingMode: preferredFacing, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+      { video: { facingMode: { exact: preferredFacing }, width: { ideal: 1920 }, height: { ideal: 1080 }, aspectRatio: { ideal: 16 / 9 } }, audio: false },
+      { video: { facingMode: preferredFacing, width: { ideal: 1920 }, height: { ideal: 1080 }, aspectRatio: { ideal: 16 / 9 } }, audio: false },
       { video: { facingMode: preferredFacing }, audio: false },
       { video: true, audio: false },
     ];
@@ -1083,12 +1086,12 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
     const attempts: MediaStreamConstraints[] = selectedUsbDeviceId
       ? [
-          { video: { deviceId: { exact: selectedUsbDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+          { video: { deviceId: { exact: selectedUsbDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 }, aspectRatio: { ideal: 16 / 9 } }, audio: false },
           { video: { deviceId: { ideal: selectedUsbDeviceId } }, audio: false },
           { video: true, audio: false },
         ]
       : [
-          { video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+          { video: { width: { ideal: 1920 }, height: { ideal: 1080 }, aspectRatio: { ideal: 16 / 9 } }, audio: false },
           { video: true, audio: false },
         ];
 
@@ -1217,13 +1220,16 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     setChallengeType(secDef.challengeType);
     setChallengeLabel(camLabel ? `${secDef.challengeLabel}` : secDef.challengeLabel);
 
-    // Reiniciar encuadre y pedir selección limpia de la parte del error en la Pantalla General
+    // Reiniciar encuadre, corte y selección para la cámara abierta en Pantalla General
     setZoomLevel(1);
     setPanOffset({ x: 0, y: 0 });
     setSelectedRegion(null);
     setShowInspectionCircle(false);
     setSelectionConfirmed(false);
     setSelectedPreviewUrl(null);
+    setClipStartIndex(null);
+    setClipEndIndex(null);
+    setPreviewClipOnly(false);
     setInteractionMode('pan');
 
     const buf = buffersRef.current[camId] || [];
@@ -1236,7 +1242,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     setViewStage('general');
   };
 
-  // 2. Captura continua del Búfer de 5 Minutos para TODAS las cámaras conectadas (o simulación solo si aún no hay cámaras conectadas)
+  // 2. Captura continua del Búfer de 5 Minutos para TODAS las cámaras conectadas (siempre en horizontal 16:9)
   useEffect(() => {
     const renderCanvas = document.createElement('canvas');
     const rCtx = renderCanvas.getContext('2d');
@@ -1253,19 +1259,24 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
           const vw = videoEl.videoWidth;
           const vh = videoEl.videoHeight;
-          const maxEdge = 960;
-          const scale = Math.min(1, maxEdge / Math.max(vw, vh));
-          const cw = Math.max(2, Math.round(vw * scale));
-          const ch = Math.max(2, Math.round(vh * scale));
+          // Normalizar siempre a formato horizontal 16:9 (si la señal entra vertical, recortar franja 16:9 centrada)
+          const isPortrait = vh > vw;
+          const sx = 0;
+          const sw = vw;
+          const sh = isPortrait ? Math.max(2, Math.min(vh, Math.round(vw * (9 / 16)))) : vh;
+          const sy = isPortrait ? Math.max(0, Math.round((vh - sh) / 2)) : 0;
+          const cw = sw;
+          const ch = sh;
           if (renderCanvas.width !== cw || renderCanvas.height !== ch) {
             renderCanvas.width = cw;
             renderCanvas.height = ch;
           }
           rCtx.clearRect(0, 0, cw, ch);
+          rCtx.imageSmoothingEnabled = true;
+          rCtx.imageSmoothingQuality = 'high';
           try {
-            rCtx.drawImage(videoEl, 0, 0, cw, ch);
-            drawHudOverlay(rCtx, cw, ch, cam.label.toUpperCase(), now);
-            const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.8);
+            rCtx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, cw, ch);
+            const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.93);
             const list = buffersRef.current[cam.id];
             list.push({ timestamp: now, dataUrl });
             if (list.length > MAX_BUFFER_FRAMES) list.shift();
@@ -1545,11 +1556,39 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     ctx.restore();
   };
 
-  // Genera una imagen HD limpia SOLO con la parte seleccionada (o frame completo real de la cámara) para preview y envío EN VIVO
+  // Calcula dimensiones horizontales garantizando que cualquier recorte o frame se exporte en formato horizontal (>=16:9)
+  const computeHorizontalOutputLayout = (sw: number, sh: number, maxOutEdge: number, maxScale = 2.5) => {
+    const scale = Math.min(maxScale, maxOutEdge / Math.max(sw, sh));
+    const drawW = Math.max(2, Math.round(sw * scale));
+    const drawH = Math.max(2, Math.round(sh * scale));
+    const minHorizW = Math.round(drawH * (16 / 9));
+    if (drawW >= minHorizW - 2) {
+      return { outW: drawW, outH: drawH, dx: 0, dy: 0, dw: drawW, dh: drawH };
+    }
+    const outW = Math.min(maxOutEdge, minHorizW);
+    const outH = Math.max(2, Math.round(outW * (9 / 16)));
+    const fitScale = Math.min(outW / sw, outH / sh);
+    const dw = Math.max(2, Math.round(sw * fitScale));
+    const dh = Math.max(2, Math.round(sh * fitScale));
+    return {
+      outW,
+      outH,
+      dx: Math.round((outW - dw) / 2),
+      dy: Math.round((outH - dh) / 2),
+      dw,
+      dh,
+    };
+  };
+
+  // Genera una imagen HD limpia SIEMPRE HORIZONTAL con la parte seleccionada (o frame completo real de la cámara) para preview y envío EN VIVO
   const buildSelectedPartDataUrl = useCallback((): string | undefined => {
     const list = buffersRef.current[selectedCamId] || [];
     const targetIdx = Math.min(Math.max(0, playheadIndex), Math.max(0, list.length - 1));
     const targetFrame = list[targetIdx];
+
+    if (!selectedRegion && zoomLevel === 1 && !showInspectionCircle && targetFrame?.dataUrl) {
+      return targetFrame.dataUrl;
+    }
 
     const srcCanvas = previewCanvasRef.current;
     if (!srcCanvas || !srcCanvas.width || !srcCanvas.height) return targetFrame?.dataUrl;
@@ -1562,32 +1601,30 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       const sw = Math.max(1, Math.min(srcCanvas.width - sx, reg.w - inset * 2));
       const sh = Math.max(1, Math.min(srcCanvas.height - sy, reg.h - inset * 2));
 
-      const maxOutEdge = 1280;
-      const scale = Math.min(2.5, maxOutEdge / Math.max(sw, sh));
-      const outW = Math.max(2, Math.round(sw * scale));
-      const outH = Math.max(2, Math.round(sh * scale));
-
+      const layout = computeHorizontalOutputLayout(sw, sh, 1920, 2.5);
       const outCanvas = document.createElement('canvas');
-      outCanvas.width = outW;
-      outCanvas.height = outH;
+      outCanvas.width = layout.outW;
+      outCanvas.height = layout.outH;
       const oCtx = outCanvas.getContext('2d');
 
       if (oCtx) {
+        oCtx.fillStyle = '#000000';
+        oCtx.fillRect(0, 0, layout.outW, layout.outH);
         oCtx.imageSmoothingEnabled = true;
         oCtx.imageSmoothingQuality = 'high';
-        oCtx.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, outW, outH);
-        return outCanvas.toDataURL('image/jpeg', 0.92);
+        oCtx.drawImage(srcCanvas, sx, sy, sw, sh, layout.dx, layout.dy, layout.dw, layout.dh);
+        return outCanvas.toDataURL('image/jpeg', 0.95);
       }
     }
 
     try {
-      return srcCanvas.toDataURL('image/jpeg', 0.92);
+      return srcCanvas.toDataURL('image/jpeg', 0.95);
     } catch {
       return targetFrame?.dataUrl;
     }
-  }, [selectedCamId, playheadIndex, selectedRegion]);
+  }, [selectedCamId, playheadIndex, selectedRegion, zoomLevel, showInspectionCircle]);
 
-  // Genera una secuencia de frames de VIDEO (clip continuo alrededor del punto del desafío con zoom/recorte/círculo aplicados)
+  // Genera la secuencia de frames HORIZONTALES de VIDEO respetando el corte (Inicio/Fin) o alrededor del playhead
   const buildChallengeClipFrames = useCallback(async (): Promise<string[]> => {
     const list = buffersRef.current[selectedCamId] || [];
     if (list.length === 0) {
@@ -1597,18 +1634,34 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
     const total = list.length;
     const clampedHead = Math.min(Math.max(0, playheadIndex), total - 1);
-    const nearLive = clampedHead >= total - 4;
-    const startIdx = nearLive ? Math.max(0, total - 20) : Math.max(0, clampedHead - 12);
-    const endIdx = nearLive ? total - 1 : Math.min(total - 1, clampedHead + 6);
-    const rawSlice = list.slice(startIdx, endIdx + 1);
+    let startIdx: number;
+    let endIdx: number;
+
+    if (clipStartIndex !== null || clipEndIndex !== null) {
+      const rawA = clipStartIndex !== null ? clipStartIndex : Math.max(0, (clipEndIndex ?? clampedHead) - 24);
+      const rawB = clipEndIndex !== null ? clipEndIndex : Math.min(total - 1, rawA + 24);
+      startIdx = Math.max(0, Math.min(rawA, rawB, total - 1));
+      endIdx = Math.max(startIdx, Math.min(Math.max(rawA, rawB), total - 1));
+    } else {
+      const nearLive = clampedHead >= total - 4;
+      startIdx = nearLive ? Math.max(0, total - 20) : Math.max(0, clampedHead - 12);
+      endIdx = nearLive ? total - 1 : Math.min(total - 1, clampedHead + 6);
+    }
+
+    let rawSlice = list.slice(startIdx, endIdx + 1);
+    if (rawSlice.length > 36) {
+      // Muestreo uniforme para conservar siempre el inicio y el fin exactos de un corte largo
+      const step = Math.ceil(rawSlice.length / 32);
+      rawSlice = rawSlice.filter((_, idx) => idx % step === 0 || idx === rawSlice.length - 1);
+    }
     if (rawSlice.length === 0) {
       const single = buildSelectedPartDataUrl();
       return single ? [single] : [];
     }
 
     const srcCanvas = previewCanvasRef.current;
-    const baseW = srcCanvas?.width || 960;
-    const baseH = srcCanvas?.height || 540;
+    const baseW = srcCanvas && srcCanvas.width >= srcCanvas.height ? srcCanvas.width : 960;
+    const baseH = srcCanvas && srcCanvas.width >= srcCanvas.height ? srcCanvas.height : 540;
 
     const workCanvas = document.createElement('canvas');
     const wCtx = workCanvas.getContext('2d');
@@ -1658,17 +1711,16 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
             sh = Math.max(2, Math.min(ch - sy, reg.h - inset * 2));
           }
 
-          const scale = Math.min(1.5, maxOutEdge / Math.max(sw, sh));
-          const outW = Math.max(2, Math.round(sw * scale));
-          const outH = Math.max(2, Math.round(sh * scale));
-          if (outCanvas.width !== outW || outCanvas.height !== outH) {
-            outCanvas.width = outW;
-            outCanvas.height = outH;
+          const layout = computeHorizontalOutputLayout(sw, sh, maxOutEdge, 1.5);
+          if (outCanvas.width !== layout.outW || outCanvas.height !== layout.outH) {
+            outCanvas.width = layout.outW;
+            outCanvas.height = layout.outH;
           }
-          oCtx.clearRect(0, 0, outW, outH);
+          oCtx.fillStyle = '#000000';
+          oCtx.fillRect(0, 0, layout.outW, layout.outH);
           oCtx.imageSmoothingEnabled = true;
           oCtx.imageSmoothingQuality = 'high';
-          oCtx.drawImage(workCanvas, sx, sy, sw, sh, 0, 0, outW, outH);
+          oCtx.drawImage(workCanvas, sx, sy, sw, sh, layout.dx, layout.dy, layout.dw, layout.dh);
           try {
             resolve(outCanvas.toDataURL('image/jpeg', jpegQuality));
           } catch {
@@ -1679,19 +1731,32 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         img.src = dataUrl;
       });
 
-    // Mantener tamaño total cómodo (<380 KB) para sincronización instantánea vía Cloud Firestore / WS
-    let frames = await Promise.all(rawSlice.map((f) => renderFrameUrl(f.dataUrl, 0.72, 640)));
+    // Mantener nitidez original de cámara (<780 KB total para sincronización estable en Firestore / WS)
+    let frames = await Promise.all(rawSlice.map((f) => renderFrameUrl(f.dataUrl, 0.88, 1440)));
     let totalBytes = frames.reduce((acc, s) => acc + s.length, 0);
-    if (totalBytes > 380000) {
+    if (totalBytes > 780000) {
       const reducedSlice = rawSlice.filter((_, idx) => idx % 2 === 0 || idx === rawSlice.length - 1);
-      frames = await Promise.all(reducedSlice.map((f) => renderFrameUrl(f.dataUrl, 0.62, 520)));
+      frames = await Promise.all(reducedSlice.map((f) => renderFrameUrl(f.dataUrl, 0.82, 1180)));
       totalBytes = frames.reduce((acc, s) => acc + s.length, 0);
-      if (totalBytes > 420000 && frames.length > 8) {
-        frames = frames.slice(-8);
+      if (totalBytes > 820000 && frames.length > 10) {
+        const step = Math.ceil(frames.length / 10);
+        frames = frames.filter((_, idx) => idx % step === 0 || idx === frames.length - 1);
       }
     }
     return frames.filter(Boolean);
-  }, [selectedCamId, playheadIndex, selectedRegion, zoomLevel, panOffset, showInspectionCircle, circlePos, circleRadius, buildSelectedPartDataUrl]);
+  }, [
+    selectedCamId,
+    playheadIndex,
+    clipStartIndex,
+    clipEndIndex,
+    selectedRegion,
+    zoomLevel,
+    panOffset,
+    showInspectionCircle,
+    circlePos,
+    circleRadius,
+    buildSelectedPartDataUrl,
+  ]);
 
   // 3. Renderizar frame en la Pantalla General a tamaño/proporción real de cámara, zoom, pan, círculo y selección
   useEffect(() => {
@@ -1726,12 +1791,8 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     img.src = targetFrame.dataUrl;
     img.onload = () => {
       if (cancelled) return;
-      const natW = img.naturalWidth || 960;
-      const natH = img.naturalHeight || 540;
-      const maxEdge = 1280;
-      const scale = Math.min(1, maxEdge / Math.max(natW, natH));
-      const targetW = Math.max(2, Math.round(natW * scale));
-      const targetH = Math.max(2, Math.round(natH * scale));
+      const targetW = img.naturalWidth || 1280;
+      const targetH = img.naturalHeight || 720;
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
@@ -1829,29 +1890,40 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     buildSelectedPartDataUrl,
   ]);
 
-  // 4. Reproducción en cámara lenta
+  // 4. Reproducción en cámara lenta (si "Ver Corte" está activo, reproduce en bucle solo el tramo cortado)
   useEffect(() => {
     if (!isPlaying) return;
     const total = (buffersRef.current[selectedCamId] || []).length;
     if (total === 0) return;
 
+    const hasTrim = clipStartIndex !== null || clipEndIndex !== null;
+    const rawA = clipStartIndex !== null ? clipStartIndex : 0;
+    const rawB = clipEndIndex !== null ? clipEndIndex : total - 1;
+    const trimStart = Math.max(0, Math.min(rawA, rawB, total - 1));
+    const trimEnd = Math.max(trimStart, Math.min(Math.max(rawA, rawB), total - 1));
+
     const intervalMs = Math.max(20, Math.round(150 / Math.max(0.1, playbackSpeed)));
     const timer = setInterval(() => {
       setPlayheadIndex((prev) => {
+        if (previewClipOnly && hasTrim) {
+          if (prev < trimStart || prev >= trimEnd) return trimStart;
+          return prev + 1;
+        }
         const next = prev + 1;
         return next >= total ? total - 1 : next;
       });
     }, intervalMs);
 
     return () => clearInterval(timer);
-  }, [isPlaying, playbackSpeed, selectedCamId, bufferLengths]);
+  }, [isPlaying, playbackSpeed, selectedCamId, bufferLengths, previewClipOnly, clipStartIndex, clipEndIndex]);
 
   useEffect(() => {
+    if (previewClipOnly) return;
     const total = (buffersRef.current[selectedCamId] || []).length;
     if (total > 0 && isPlaying && playheadIndex >= total - 2) {
       setPlayheadIndex(total - 1);
     }
-  }, [bufferLengths, selectedCamId, isPlaying, playheadIndex]);
+  }, [bufferLengths, selectedCamId, isPlaying, playheadIndex, previewClipOnly]);
 
   // Transmisión en vivo continua al TVOverlay cuando liveStreamMode === 'live' e isLiveBroadcast está activo
   useEffect(() => {
@@ -2059,7 +2131,18 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   };
 
   const totalFrames = (buffersRef.current[selectedCamId] || []).length;
-  const currentSecondsFromLive = totalFrames > 0 ? Math.round((totalFrames - 1 - playheadIndex) * 0.25) : 0;
+  const currentSecondsFromLive = totalFrames > 0 ? Math.max(0, Math.round((totalFrames - 1 - playheadIndex) * 0.15)) : 0;
+  const hasClipTrim = (clipStartIndex !== null || clipEndIndex !== null) && totalFrames > 0;
+  const trimRange = (() => {
+    if (!hasClipTrim) return null;
+    const rawA = clipStartIndex !== null ? clipStartIndex : Math.max(0, (clipEndIndex ?? playheadIndex) - 24);
+    const rawB = clipEndIndex !== null ? clipEndIndex : Math.min(totalFrames - 1, rawA + 24);
+    const start = Math.max(0, Math.min(rawA, rawB, totalFrames - 1));
+    const end = Math.max(start, Math.min(Math.max(rawA, rawB), totalFrames - 1));
+    const frameCount = end - start + 1;
+    const durationSec = (frameCount * 0.15).toFixed(1);
+    return { start, end, frameCount, durationSec };
+  })();
   const activeSectionDef = CHALLENGE_SECTIONS.find((s) => s.id === activeSectionId) || CHALLENGE_SECTIONS[0];
   const activeSectionCameras = getCamerasForSection(activeSectionId);
 
@@ -2113,12 +2196,58 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
+        <div className="flex items-center gap-2 w-full sm:w-auto justify-end flex-wrap">
+          {onUpdateMatch && (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateMatch({
+                    tvSettings: {
+                      ...(match.tvSettings || { style: 'horizontal' }),
+                      showDigitalScoreboard: !match.tvSettings?.showDigitalScoreboard,
+                      halftimeActive: false,
+                    },
+                  })
+                }
+                className={`px-3.5 py-2 rounded-xl font-bold text-xs border transition min-h-[42px] whitespace-nowrap shrink-0 ${
+                  match.tvSettings?.showDigitalScoreboard
+                    ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 border-amber-300'
+                    : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/35'
+                }`}
+                title="Mostrar u ocultar el Stat Set como Marcador Digital en pantalla pública"
+              >
+                {match.tvSettings?.showDigitalScoreboard
+                  ? '📊 Ocultar Stat Set'
+                  : '📊 Marcador Stat Set'}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateMatch({
+                    tvSettings: {
+                      ...(match.tvSettings || { style: 'horizontal' }),
+                      halftimeActive: !match.tvSettings?.halftimeActive,
+                      showDigitalScoreboard: false,
+                    },
+                  })
+                }
+                className={`px-3.5 py-2 rounded-xl font-bold text-xs border transition min-h-[42px] whitespace-nowrap shrink-0 ${
+                  match.tvSettings?.halftimeActive
+                    ? 'bg-[#1543d1] hover:bg-blue-600 text-white border-cyan-300'
+                    : 'bg-blue-500/15 hover:bg-blue-500/25 text-blue-200 border-blue-400/35'
+                }`}
+                title="Activar o desactivar pantalla dividida de Medio Tiempo"
+              >
+                {match.tvSettings?.halftimeActive ? '⏱️ Quitar Medio Tiempo' : '⏱️ Medio Tiempo'}
+              </button>
+            </>
+          )}
           {viewStage === 'general' && (
             <button
               type="button"
               onClick={() => setViewStage('sections')}
-              className="bg-slate-800 hover:bg-slate-700 text-cyan-300 px-3.5 py-2 rounded-xl font-bold text-xs border border-white/10 transition min-h-[38px] whitespace-nowrap shrink-0"
+              className="bg-slate-800 hover:bg-slate-700 text-cyan-300 px-3.5 py-2 rounded-xl font-bold text-xs border border-white/10 transition min-h-[42px] whitespace-nowrap shrink-0"
             >
               ← Volver a Secciones
             </button>
@@ -2127,7 +2256,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="bg-red-500/20 hover:bg-red-500 text-red-300 hover:text-white px-3.5 py-2 rounded-xl font-bold text-xs border border-red-500/30 transition min-h-[38px] whitespace-nowrap shrink-0"
+              className="bg-red-500/20 hover:bg-red-500 text-red-300 hover:text-white px-3.5 py-2 rounded-xl font-bold text-xs border border-red-500/30 transition min-h-[42px] whitespace-nowrap shrink-0"
             >
               ✕ Cerrar
             </button>
@@ -2198,7 +2327,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                   </div>
 
                   {/* Cuadrícula multi-cámara dentro de ESTA sección */}
-                  <div className="grid grid-cols-2 gap-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {secCameras.map((cam, idx) => {
                       const frames = buffersRef.current[cam.id] || [];
                       const latestUrl = frames.length > 0 ? frames[frames.length - 1]?.dataUrl : undefined;
@@ -2227,7 +2356,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                                 muted
                                 playsInline
                                 autoPlay
-                                className="w-full h-full object-contain bg-black"
+                                className="w-full h-full object-cover bg-black"
                               />
                             ) : latestUrl ? (
                               <img
@@ -2444,38 +2573,75 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           </div>
 
           {/* Visor de la Pantalla General */}
-          <div
-            className={`relative w-full rounded-2xl overflow-hidden border-2 border-white/15 bg-black min-h-[360px] max-h-[78vh] shadow-2xl flex items-center justify-center select-none ${
-              interactionMode === 'circle' || interactionMode === 'select'
-                ? 'cursor-crosshair'
-                : isDragging
-                  ? 'cursor-grabbing'
-                  : 'cursor-grab'
-            }`}
-            onMouseDown={(e) => handleCanvasPointerDown(e.clientX, e.clientY)}
-            onMouseMove={(e) => handleCanvasPointerMove(e.clientX, e.clientY)}
-            onMouseUp={handleCanvasPointerUp}
-            onMouseLeave={handleCanvasPointerUp}
-            onTouchStart={(e) => {
-              const t = e.touches[0];
-              if (t) handleCanvasPointerDown(t.clientX, t.clientY);
-            }}
-            onTouchMove={(e) => {
-              const t = e.touches[0];
-              if (t) handleCanvasPointerMove(t.clientX, t.clientY);
-            }}
-            onTouchEnd={handleCanvasPointerUp}
-          >
-            <canvas
-              ref={previewCanvasRef}
-              className="w-full h-full max-h-[76vh] object-contain pointer-events-none block"
-            />
+          {(() => {
+            const activeCamObj = addedCameras.find((c) => c.id === selectedCamId);
+            const isAtLiveEdge =
+              isPlaying &&
+              playheadIndex >= Math.max(0, totalFrames - 2) &&
+              !selectedRegion &&
+              !showInspectionCircle &&
+              zoomLevel === 1 &&
+              Boolean(activeCamObj?.stream);
 
-            {isLiveBroadcast && (
-              <div className="absolute top-3 left-3 bg-red-600 text-white font-black text-[10px] px-3 py-1 rounded-lg uppercase tracking-widest border border-red-400 flex items-center gap-1.5 z-20 pointer-events-none">
-                TRANSMITIENDO PARTE SELECCIONADA EN VIVO
-              </div>
-            )}
+            return (
+              <div
+                className={`relative w-full aspect-video rounded-2xl overflow-hidden border-2 border-white/15 bg-black max-h-[76vh] mx-auto shadow-2xl flex items-center justify-center select-none ${
+                  interactionMode === 'circle' || interactionMode === 'select'
+                    ? 'cursor-crosshair'
+                    : isDragging
+                      ? 'cursor-grabbing'
+                      : 'cursor-grab'
+                }`}
+                onMouseDown={(e) => handleCanvasPointerDown(e.clientX, e.clientY)}
+                onMouseMove={(e) => handleCanvasPointerMove(e.clientX, e.clientY)}
+                onMouseUp={handleCanvasPointerUp}
+                onMouseLeave={handleCanvasPointerUp}
+                onTouchStart={(e) => {
+                  const t = e.touches[0];
+                  if (t) handleCanvasPointerDown(t.clientX, t.clientY);
+                }}
+                onTouchMove={(e) => {
+                  const t = e.touches[0];
+                  if (t) handleCanvasPointerMove(t.clientX, t.clientY);
+                }}
+                onTouchEnd={handleCanvasPointerUp}
+              >
+                <canvas
+                  ref={previewCanvasRef}
+                  className="w-full h-full object-contain pointer-events-none block"
+                />
+
+                {isAtLiveEdge && activeCamObj?.stream && (
+                  <video
+                    autoPlay
+                    playsInline
+                    muted
+                    ref={(el) => {
+                      if (el && el.srcObject !== activeCamObj.stream) {
+                        el.srcObject = activeCamObj.stream!;
+                        el.play().catch(() => {});
+                      }
+                    }}
+                    className="absolute inset-0 w-full h-full object-cover pointer-events-none z-10 bg-black"
+                  />
+                )}
+
+                <div className="absolute top-3 left-3 z-20 pointer-events-none flex flex-wrap items-center gap-1.5">
+                  <div className="bg-black/75 backdrop-blur-md text-cyan-300 font-mono font-bold text-[10px] px-2.5 py-1 rounded-lg border border-white/15 flex items-center gap-1.5">
+                    <span className={`w-2 h-2 rounded-full ${isAtLiveEdge ? 'bg-red-500 animate-pulse' : 'bg-cyan-400'}`} />
+                    <span className="uppercase">{getSelectedCameraInfo().label}</span>
+                    {previewCanvasRef.current && previewCanvasRef.current.width > 0 && (
+                      <span className="text-slate-400">
+                        {previewCanvasRef.current.width}×{previewCanvasRef.current.height}
+                      </span>
+                    )}
+                  </div>
+                  {isLiveBroadcast && (
+                    <div className="bg-red-600 text-white font-black text-[10px] px-2.5 py-1 rounded-lg uppercase tracking-widest border border-red-400">
+                      EN VIVO TV
+                    </div>
+                  )}
+                </div>
 
             {tournament?.logoUrl && (
               <div className="absolute top-3 right-3 z-20 pointer-events-none">
@@ -2513,45 +2679,165 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
               </div>
             )}
 
-            <div className="absolute bottom-2.5 right-2.5 z-20 pointer-events-none bg-black/75 px-2.5 py-1 rounded-lg border border-white/10 text-[10px] font-mono text-slate-200">
+            <div className="absolute bottom-2.5 right-2.5 z-20 pointer-events-none bg-black/75 px-2.5 py-1 rounded-lg border border-white/10 text-[10px] font-mono text-slate-200 max-w-[90%] truncate">
               {interactionMode === 'select'
-                ? 'Arrastra sobre la pantalla para seleccionar la parte del error'
+                ? 'Arrastra para seleccionar la parte del error'
                 : interactionMode === 'circle'
-                  ? 'Haz clic donde ocurrió el error'
+                  ? 'Toca donde ocurrió el error'
                   : `Zoom ${zoomLevel}x · Arrastra para mover`}
             </div>
           </div>
+            );
+          })()}
 
-          {/* Barra de Tiempo del Búfer de 5 Minutos */}
-          <div className="bg-slate-950/80 p-3.5 rounded-2xl border border-white/10 flex flex-col gap-2">
-            <div className="flex items-center justify-between text-xs">
+          {/* Barra de Tiempo del Búfer y Corte de Clip para TV */}
+          <div className="bg-slate-950/80 p-3 sm:p-3.5 rounded-2xl border border-white/10 flex flex-col gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex items-center gap-2 font-mono">
                 <span className="text-slate-400">Posición:</span>
-                <span className="font-bold text-cyan-300">
+                <span className="font-bold text-cyan-300 tabular-nums">
                   {currentSecondsFromLive === 0 ? 'EN VIVO (0s)' : `-${currentSecondsFromLive}s antes`}
                 </span>
+                {trimRange && (
+                  <span className="bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 font-bold text-[10px] px-2 py-0.5 rounded-full">
+                    ✂️ Corte: {trimRange.durationSec}s ({trimRange.frameCount} fr · 16:9)
+                  </span>
+                )}
               </div>
-              <span className="text-[10px] text-slate-400 font-mono">Búfer 5 Minutos</span>
+              <span className="text-[10px] text-slate-400 font-mono">Búfer Horizontal 16:9</span>
             </div>
 
-            <input
-              type="range"
-              min={0}
-              max={Math.max(1, totalFrames - 1)}
-              value={playheadIndex}
-              onChange={(e) => {
-                setIsPlaying(false);
-                setPlayheadIndex(parseInt(e.target.value));
-              }}
-              className="w-full accent-cyan-400 cursor-pointer h-2 bg-slate-800 rounded-lg"
-            />
+            <div className="relative pt-1">
+              {trimRange && totalFrames > 1 && (
+                <div className="relative w-full h-1.5 bg-slate-800 rounded-full mb-1.5 overflow-hidden">
+                  <div
+                    className="absolute top-0 bottom-0 bg-gradient-to-r from-emerald-400 to-cyan-400 rounded-full"
+                    style={{
+                      left: `${(trimRange.start / (totalFrames - 1)) * 100}%`,
+                      width: `${Math.max(2, ((trimRange.end - trimRange.start) / (totalFrames - 1)) * 100)}%`,
+                    }}
+                  />
+                </div>
+              )}
+              <input
+                type="range"
+                min={0}
+                max={Math.max(1, totalFrames - 1)}
+                value={playheadIndex}
+                onChange={(e) => {
+                  setIsPlaying(false);
+                  setPlayheadIndex(parseInt(e.target.value));
+                }}
+                className="w-full accent-cyan-400 cursor-pointer h-3 sm:h-2 bg-slate-800 rounded-lg"
+              />
+            </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            {/* Controles rápidos para CORTAR el video (Inicio y Fin del clip para TV) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-900/90 border border-cyan-500/25 rounded-xl p-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] font-black uppercase tracking-wider text-cyan-300 mr-1">
+                  ✂️ Cortar Video:
+                </span>
+                <button
+                  type="button"
+                  disabled={totalFrames === 0}
+                  onClick={() => {
+                    setClipStartIndex(playheadIndex);
+                    if (clipEndIndex !== null && playheadIndex > clipEndIndex) {
+                      setClipEndIndex(playheadIndex);
+                    }
+                  }}
+                  className={`px-2.5 py-1.5 min-h-[36px] rounded-lg text-[11px] font-black uppercase transition ${
+                    clipStartIndex !== null
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/30'
+                  }`}
+                  title="Fija el punto donde comienza el video de la jugada"
+                >
+                  ✂️ Inicio Corte
+                </button>
+                <button
+                  type="button"
+                  disabled={totalFrames === 0}
+                  onClick={() => {
+                    setClipEndIndex(playheadIndex);
+                    if (clipStartIndex !== null && playheadIndex < clipStartIndex) {
+                      setClipStartIndex(playheadIndex);
+                    }
+                  }}
+                  className={`px-2.5 py-1.5 min-h-[36px] rounded-lg text-[11px] font-black uppercase transition ${
+                    clipEndIndex !== null
+                      ? 'bg-cyan-500 text-slate-950'
+                      : 'bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-500/30'
+                  }`}
+                  title="Fija el punto donde termina el video de la jugada"
+                >
+                  🏁 Fin Corte
+                </button>
+                <button
+                  type="button"
+                  disabled={totalFrames === 0}
+                  onClick={() => {
+                    const end = Math.max(0, totalFrames - 1);
+                    const start = Math.max(0, end - 26);
+                    setClipStartIndex(start);
+                    setClipEndIndex(end);
+                    setPlayheadIndex(start);
+                    setPreviewClipOnly(true);
+                    setIsPlaying(true);
+                  }}
+                  className="px-2.5 py-1.5 min-h-[36px] rounded-lg text-[11px] font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-white/10"
+                  title="Corta automáticamente los últimos 4 segundos de la cámara"
+                >
+                  ⏱️ Últimos 4s
+                </button>
+                {trimRange && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextPreview = !previewClipOnly;
+                        setPreviewClipOnly(nextPreview);
+                        if (nextPreview) {
+                          setPlayheadIndex(trimRange.start);
+                          setIsPlaying(true);
+                        }
+                      }}
+                      className={`px-2.5 py-1.5 min-h-[36px] rounded-lg text-[11px] font-black uppercase transition ${
+                        previewClipOnly
+                          ? 'bg-amber-400 text-slate-950'
+                          : 'bg-white/10 hover:bg-white/20 text-white'
+                      }`}
+                    >
+                      {previewClipOnly ? '🔁 Viendo Corte' : '▶ Ver Corte'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setClipStartIndex(null);
+                        setClipEndIndex(null);
+                        setPreviewClipOnly(false);
+                      }}
+                      className="px-2.5 py-1.5 min-h-[36px] rounded-lg text-[11px] font-bold bg-red-500/15 hover:bg-red-500/30 text-red-300"
+                    >
+                      🧹 Quitar Corte
+                    </button>
+                  </>
+                )}
+              </div>
+              {!trimRange && (
+                <span className="text-[10px] text-slate-400">
+                  Mueve la barra al inicio → <strong>Inicio Corte</strong> · avanza al final → <strong>Fin Corte</strong>
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
               <div className="flex items-center gap-1.5 flex-wrap">
                 <button
                   type="button"
                   onClick={() => setIsPlaying(!isPlaying)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-black uppercase tracking-wider ${
+                  className={`px-3 py-2 min-h-[42px] rounded-xl text-xs font-black uppercase tracking-wider ${
                     isPlaying ? 'bg-amber-500 text-slate-950' : 'bg-green-500 text-slate-950'
                   }`}
                 >
@@ -2563,7 +2849,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                     setIsPlaying(false);
                     setPlayheadIndex((prev) => Math.max(0, prev - 1));
                   }}
-                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-2.5 py-1.5 rounded-xl text-xs font-mono font-bold"
+                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-2 min-h-[42px] rounded-xl text-xs font-mono font-bold"
                 >
                   ◀ 1 Frame
                 </button>
@@ -2573,23 +2859,24 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                     setIsPlaying(false);
                     setPlayheadIndex((prev) => Math.min(totalFrames - 1, prev + 1));
                   }}
-                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-2.5 py-1.5 rounded-xl text-xs font-mono font-bold"
+                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-2 min-h-[42px] rounded-xl text-xs font-mono font-bold"
                 >
                   ▶ 1 Frame
                 </button>
                 <button
                   type="button"
                   onClick={() => {
+                    setPreviewClipOnly(false);
                     setPlayheadIndex(Math.max(0, totalFrames - 1));
                     setIsPlaying(true);
                   }}
-                  className="bg-slate-800 hover:bg-slate-700 text-cyan-300 px-2.5 py-1.5 rounded-xl text-xs font-bold"
+                  className="bg-slate-800 hover:bg-slate-700 text-cyan-300 px-3 py-2 min-h-[42px] rounded-xl text-xs font-bold"
                 >
                   ⏱️ Ir al En Vivo
                 </button>
               </div>
 
-              <div className="flex items-center gap-1">
+              <div className="flex items-center gap-1 flex-wrap">
                 <span className="text-[10px] font-bold text-slate-400 uppercase mr-1">Velocidad:</span>
                 {[
                   { val: 0.1, label: '0.1x' },
@@ -2602,7 +2889,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                     key={spd.val}
                     type="button"
                     onClick={() => setPlaybackSpeed(spd.val)}
-                    className={`px-2 py-1 rounded-lg text-[10px] font-mono font-black ${
+                    className={`px-2.5 py-2 min-h-[38px] rounded-lg text-[10px] font-mono font-black ${
                       playbackSpeed === spd.val
                         ? 'bg-cyan-500 text-slate-950'
                         : 'bg-slate-800 text-slate-400 hover:text-white'
@@ -2616,7 +2903,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           </div>
 
           {/* Detalles del Desafío + Parte Seleccionada y Envío al En Vivo */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 bg-slate-900/60 p-4 rounded-2xl border border-white/10">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 bg-slate-900/60 p-3 sm:p-4 rounded-2xl border border-white/10">
             <div className="lg:col-span-7 flex flex-col gap-3">
               <span className="text-xs font-black uppercase tracking-wider text-slate-300">
                 ⚖️ Detalles y Veredicto del Desafío
@@ -2629,7 +2916,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                     <button
                       type="button"
                       onClick={() => setRequestingTeamId(teamA.id)}
-                      className={`p-2 rounded-xl text-xs font-black uppercase truncate border transition ${
+                      className={`p-2 min-h-[44px] rounded-xl text-xs font-black uppercase truncate border transition ${
                         requestingTeamId === teamA.id
                           ? 'bg-cyan-600 text-white border-cyan-300'
                           : 'bg-slate-800 text-slate-400 border-white/5'
@@ -2640,7 +2927,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                     <button
                       type="button"
                       onClick={() => setRequestingTeamId(teamB.id)}
-                      className={`p-2 rounded-xl text-xs font-black uppercase truncate border transition ${
+                      className={`p-2 min-h-[44px] rounded-xl text-xs font-black uppercase truncate border transition ${
                         requestingTeamId === teamB.id
                           ? 'bg-rose-600 text-white border-rose-300'
                           : 'bg-slate-800 text-slate-400 border-white/5'
@@ -2664,7 +2951,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                       else if (val === 'serve_foot') setChallengeLabel('FALTA DE PIE EN SAQUE');
                       else setChallengeLabel('REVISIÓN GENERAL');
                     }}
-                    className="bg-black/60 border border-white/15 rounded-xl p-2 text-xs text-white outline-none focus:border-cyan-400"
+                    className="min-h-[44px] bg-black/60 border border-white/15 rounded-xl p-2 text-xs text-white outline-none focus:border-cyan-400"
                   >
                     <option value="net_touch">🏐 Toque de Red</option>
                     <option value="attack_touch">✋ Toque de Bloqueo / Manos</option>
@@ -2690,7 +2977,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                       key={ver.id}
                       type="button"
                       onClick={() => handleSetVerdict(ver.id as VarChallengeState['verdict'])}
-                      className={`p-2 rounded-xl text-xs font-black uppercase border transition ${
+                      className={`p-2 min-h-[44px] rounded-xl text-xs font-black uppercase border transition ${
                         verdict === ver.id ? ver.color : 'bg-slate-800 text-slate-400 border-white/5 hover:text-white'
                       }`}
                     >
@@ -2793,6 +3080,17 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                   </button>
                 </div>
 
+                {trimRange && (
+                  <div className="rounded-xl bg-emerald-500/15 border border-emerald-400/35 px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-bold text-emerald-200">
+                      ✂️ Clip cortado ({trimRange.durationSec}s · 16:9 Horizontal)
+                    </span>
+                    <span className="font-mono text-emerald-300 text-[10px]">
+                      {trimRange.frameCount} frames
+                    </span>
+                  </div>
+                )}
+
                 {!isLiveBroadcast ? (
                   <button
                     type="button"
@@ -2804,7 +3102,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                         : 'bg-slate-800 text-slate-500 cursor-not-allowed border border-white/5'
                     }`}
                   >
-                    📡 Publicar Video del Desafío en Vivo (TV)
+                    📡 {trimRange ? `Enviar Video Cortado (${trimRange.durationSec}s) a TV` : 'Publicar Video del Desafío en Vivo (TV)'}
                   </button>
                 ) : (
                   <button
@@ -2813,6 +3111,29 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                     className="w-full bg-slate-700 hover:bg-slate-600 text-white font-black text-xs py-3 rounded-xl uppercase tracking-wider border border-white/20 transition"
                   >
                     ⏹️ Finalizar Desafío y Volver al Partido
+                  </button>
+                )}
+
+                {onUpdateMatch && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateMatch({
+                        tvSettings: {
+                          ...(match.tvSettings || { style: 'horizontal' }),
+                          showDigitalScoreboard: !match.tvSettings?.showDigitalScoreboard,
+                        },
+                      })
+                    }
+                    className={`w-full text-xs font-black py-2.5 rounded-xl uppercase tracking-wider transition border ${
+                      match.tvSettings?.showDigitalScoreboard
+                        ? 'bg-amber-400/90 hover:bg-amber-300 text-slate-950 border-amber-300'
+                        : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/35'
+                    }`}
+                  >
+                    {match.tvSettings?.showDigitalScoreboard
+                      ? '🖥️ Desactivar Marcador Digital (Pantalla Pública)'
+                      : '🖥️ Activar Marcador Digital para el Público'}
                   </button>
                 )}
 

@@ -1,12 +1,12 @@
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Peer } from 'peerjs';
 import { QRCodeSVG } from 'qrcode.react';
 import { LiveMatchState, Team, Tournament, User, Player, VarChallengeState } from '../types';
 import { ScoreControl } from './ScoreControl';
 import { RotationView } from './RotationView';
 import { calculateSetWinProbability } from '../services/volleyballPrediction';
-import { normalizeVarMatchKey } from '../constants/peerConfig';
+import { getVarRelayOrigins, normalizeVarMatchKey } from '../constants/peerConfig';
 
 interface TVOverlayProps {
   match: LiveMatchState;
@@ -61,18 +61,31 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
   const drawImageToCanvas = React.useCallback((img: HTMLImageElement | null) => {
     const canvas = canvasRef.current;
     if (!canvas || !img || !img.complete || img.naturalWidth <= 0) return false;
-    const w = img.naturalWidth;
-    const h = img.naturalHeight || 540;
+    const iw = img.naturalWidth;
+    const ih = img.naturalHeight || 540;
+    const minHorizW = Math.round(ih * (16 / 9));
+    const isNarrowOrPortrait = iw < minHorizW - 2;
+    const w = isNarrowOrPortrait ? Math.max(iw, minHorizW) : iw;
+    const h = isNarrowOrPortrait ? Math.max(2, Math.round(w * (9 / 16))) : ih;
+
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
     }
     const ctx = canvas.getContext('2d');
     if (!ctx) return false;
-    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, w, h);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(img, 0, 0, w, h);
+    if (isNarrowOrPortrait) {
+      const fitScale = Math.min(w / iw, h / ih);
+      const dw = Math.round(iw * fitScale);
+      const dh = Math.round(ih * fitScale);
+      ctx.drawImage(img, Math.round((w - dw) / 2), Math.round((h - dh) / 2), dw, dh);
+    } else {
+      ctx.drawImage(img, 0, 0, w, h);
+    }
     return true;
   }, []);
 
@@ -163,18 +176,20 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
 
   if (isLiveStreamMode && fallbackStream) {
     return (
-      <div className="relative w-full h-full flex items-center justify-center bg-black">
-        <video
-          autoPlay
-          playsInline
-          muted
-          ref={(el) => {
-            if (el && el.srcObject !== fallbackStream) {
-              el.srcObject = fallbackStream;
-            }
-          }}
-          className="w-full h-full object-contain"
-        />
+      <div className="relative w-full h-full flex items-center justify-center bg-black p-0 sm:p-2">
+        <div className="w-full max-w-full max-h-full aspect-video bg-black overflow-hidden flex items-center justify-center">
+          <video
+            autoPlay
+            playsInline
+            muted
+            ref={(el) => {
+              if (el && el.srcObject !== fallbackStream) {
+                el.srcObject = fallbackStream;
+              }
+            }}
+            className="w-full h-full object-cover"
+          />
+        </div>
         <div className="absolute bottom-20 md:bottom-24 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 bg-slate-950/80 backdrop-blur-md border border-emerald-500/40 rounded-full px-3.5 py-1.5 shadow-xl">
           <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
           <span className="text-[10px] font-black uppercase tracking-widest text-emerald-300 font-mono">
@@ -188,11 +203,13 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
   if (hasReplaySequence || (isLiveStreamMode && liveFrameUrl)) {
     const speedPct = Math.round((challenge.slowMoSpeed || 0.25) * 100);
     return (
-      <div className="relative w-full h-full flex items-center justify-center bg-black">
-        <canvas
-          ref={canvasRef}
-          className="w-full h-full object-contain bg-black select-none"
-        />
+      <div className="relative w-full h-full flex items-center justify-center bg-black p-0 sm:p-2">
+        <div className="w-full max-w-full max-h-full aspect-video bg-black overflow-hidden flex items-center justify-center">
+          <canvas
+            ref={canvasRef}
+            className="w-full h-full object-contain bg-black select-none"
+          />
+        </div>
 
         <div className="absolute bottom-20 md:bottom-24 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 bg-slate-950/85 backdrop-blur-md border border-cyan-500/35 rounded-full px-3 py-1.5 shadow-2xl pointer-events-auto">
           {isLiveStreamMode && liveFrameUrl ? (
@@ -243,11 +260,15 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
 
   if (challenge.replayDataUrl) {
     return (
-      <img
-        src={challenge.replayDataUrl}
-        alt="Revisión VAR"
-        className="w-full h-full object-contain select-none"
-      />
+      <div className="relative w-full h-full flex items-center justify-center bg-black p-0 sm:p-2">
+        <div className="w-full max-w-full max-h-full aspect-video bg-black overflow-hidden flex items-center justify-center">
+          <img
+            src={challenge.replayDataUrl}
+            alt="Revisión VAR"
+            className="w-full h-full object-contain select-none"
+          />
+        </div>
+      </div>
     );
   }
 
@@ -277,17 +298,21 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
 
   if ((challenge.cameraAngle === 'wireless' || Boolean(challenge.assignedWirelessPeerId)) && fallbackStream) {
     return (
-      <video
-        autoPlay
-        playsInline
-        muted
-        ref={(el) => {
-          if (el && el.srcObject !== fallbackStream) {
-            el.srcObject = fallbackStream;
-          }
-        }}
-        className="w-full h-full object-contain"
-      />
+      <div className="relative w-full h-full flex items-center justify-center bg-black p-0 sm:p-2">
+        <div className="w-full max-w-full max-h-full aspect-video bg-black overflow-hidden flex items-center justify-center">
+          <video
+            autoPlay
+            playsInline
+            muted
+            ref={(el) => {
+              if (el && el.srcObject !== fallbackStream) {
+                el.srcObject = fallbackStream;
+              }
+            }}
+            className="w-full h-full object-cover"
+          />
+        </div>
+      </div>
     );
   }
 
@@ -470,6 +495,102 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
       try { ws?.close(); } catch {}
     };
   }, [match.matchId, match.varChallenge?.isActive, match.varChallenge?.liveStreamMode]);
+
+  // --- HALFTIME ("MEDIO TIEMPO") LIVE CAMERA FEEDS ---
+  const [halftimeFeedMap, setHalftimeFeedMap] = useState<
+    Record<string, { id: string; label: string; frameDataUrl?: string; updatedAt: number }>
+  >({});
+
+  useEffect(() => {
+    if (!match.tvSettings?.halftimeActive) return;
+    const matchKey = normalizeVarMatchKey(match.matchId);
+    const relayOrigins = getVarRelayOrigins(true);
+    let closed = false;
+    let bc: BroadcastChannel | null = null;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const upsertFeed = (camId: string, label?: string, frameDataUrl?: string) => {
+      if (!camId) return;
+      setHalftimeFeedMap((prev) => ({
+        ...prev,
+        [camId]: {
+          id: camId,
+          label: label && label !== 'Cámara Celular VAR' ? label : prev[camId]?.label || `Cámara ${camId.slice(-4)}`,
+          frameDataUrl: frameDataUrl || prev[camId]?.frameDataUrl,
+          updatedAt: Date.now(),
+        },
+      }));
+    };
+
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel(`jsport_var_${matchKey}`);
+        bc.onmessage = (ev) => {
+          const d = ev.data;
+          if (d?.type === 'VAR_FRAME' && d?.camId) {
+            upsertFeed(`cam_tx_${d.camId}`, d.label, d.frameDataUrl);
+          }
+        };
+      }
+    } catch {}
+
+    const connectWs = () => {
+      if (closed) return;
+      try {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+        ws.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(event.data);
+            if (
+              msg?.type === 'VAR_FRAME' &&
+              normalizeVarMatchKey(msg.matchId || '') === matchKey &&
+              msg.camId
+            ) {
+              upsertFeed(`cam_tx_${msg.camId}`, msg.label, msg.frameDataUrl);
+            }
+          } catch {}
+        };
+        ws.onclose = () => {
+          if (!closed) {
+            reconnectTimer = setTimeout(connectWs, 2500);
+          }
+        };
+      } catch {}
+    };
+    connectWs();
+
+    const pollCameras = async () => {
+      if (closed) return;
+      for (const origin of relayOrigins) {
+        try {
+          const res = await fetch(`${origin}/api/var/cameras/${encodeURIComponent(matchKey)}`, {
+            cache: 'no-store',
+          });
+          if (!res.ok) continue;
+          const data = await res.json();
+          const list = Array.isArray(data?.cameras) ? data.cameras : [];
+          list.forEach((c: any) => {
+            if (c?.camId) {
+              upsertFeed(`cam_tx_${c.camId}`, c.label, c.frameDataUrl);
+            }
+          });
+          break;
+        } catch {}
+      }
+    };
+    pollCameras();
+    const pollTimer = setInterval(pollCameras, 900);
+
+    return () => {
+      closed = true;
+      clearInterval(pollTimer);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      try { bc?.close(); } catch {}
+      try { ws?.close(); } catch {}
+    };
+  }, [match.matchId, match.tvSettings?.halftimeActive]);
 
   // Combined Camera Sources list
   const cameras = React.useMemo(() => {
@@ -875,7 +996,10 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
               oldSettings?.showRotationMode !== newSettings?.showRotationMode ||
               oldSettings?.showSetStatsExt !== newSettings?.showSetStatsExt ||
               oldSettings?.showMatchStatsExt !== newSettings?.showMatchStatsExt ||
-              oldSettings?.showTopPlayersExt !== newSettings?.showTopPlayersExt;
+              oldSettings?.showTopPlayersExt !== newSettings?.showTopPlayersExt ||
+              oldSettings?.triggerInLogoTransition !== newSettings?.triggerInLogoTransition ||
+              oldSettings?.activeEmphasisLogoIndex !== newSettings?.activeEmphasisLogoIndex ||
+              oldSettings?.halftimeActive !== newSettings?.halftimeActive;
 
           activePropsRef.current = {
              showScoreboard, showStatsOverlay, showRotation: match.showRotation, tvSettings: match.tvSettings
@@ -933,6 +1057,49 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
   const activeShowStatsOverlay = visibleState.showStatsOverlay;
   const activeShowRotation = visibleState.showRotation;
   const activeTvSettings = visibleState.tvSettings;
+
+  // Logos disponibles para Énfasis y Transiciones
+  const emphasisLogos = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          [
+            tournament?.logoUrl,
+            tournament?.secondaryLogoUrl,
+            ...(tournament?.emphasisLogos || []),
+            ...(activeTvSettings?.emphasisLogos || []),
+            ...(match.tvSettings?.emphasisLogos || []),
+          ].filter((u): u is string => Boolean(u))
+        )
+      ),
+    [
+      tournament?.logoUrl,
+      tournament?.secondaryLogoUrl,
+      tournament?.emphasisLogos,
+      activeTvSettings?.emphasisLogos,
+      match.tvSettings?.emphasisLogos,
+    ]
+  );
+
+  const activeEmphasisLogoIndex =
+    emphasisLogos.length > 0
+      ? (activeTvSettings?.activeEmphasisLogoIndex || 0) % emphasisLogos.length
+      : 0;
+  const activeEmphasisLogo = emphasisLogos[activeEmphasisLogoIndex] || tournament?.secondaryLogoUrl || tournament?.logoUrl;
+  const mainLogo = tournament?.logoUrl || activeEmphasisLogo;
+
+  const handleCycleEmphasisLogo = () => {
+    if (!onUpdateMatch || emphasisLogos.length === 0) return;
+    const nextIdx =
+      ((match.tvSettings?.activeEmphasisLogoIndex || 0) + 1) % emphasisLogos.length;
+    onUpdateMatch({
+      tvSettings: {
+        ...(match.tvSettings || { style: 'horizontal' }),
+        activeEmphasisLogoIndex: nextIdx,
+        triggerInLogoTransition: (match.tvSettings?.triggerInLogoTransition || 0) + 1,
+      },
+    });
+  };
 
   // ... (rest of the code)
 
@@ -1227,40 +1394,40 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
             </div>
 
             {/* Compact Floating Top HUD */}
-            <div className="absolute top-3 inset-x-3 md:top-4 md:inset-x-6 z-20 flex items-center justify-between gap-3 pointer-events-none">
-              <div className="flex items-center gap-3 bg-slate-950/75 backdrop-blur-md border border-cyan-500/35 rounded-2xl px-3.5 py-2 shadow-xl max-w-[70%]">
-                {tournament?.logoUrl ? (
-                  <img src={tournament.logoUrl} alt="Torneo" className="h-9 md:h-11 object-contain shrink-0" />
+            <div className="absolute top-2.5 inset-x-2.5 md:top-4 md:inset-x-6 z-20 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3 pointer-events-none">
+              <div className="flex items-center gap-2.5 sm:gap-3 bg-slate-950/80 backdrop-blur-md border border-cyan-500/35 rounded-2xl px-3 py-1.5 sm:px-3.5 sm:py-2 shadow-xl max-w-full sm:max-w-[70%] min-w-0">
+                {mainLogo ? (
+                  <img src={mainLogo} alt="Torneo" className="h-8 sm:h-9 md:h-11 object-contain shrink-0" />
                 ) : (
-                  <div className="w-9 h-9 rounded-xl bg-cyan-600/30 border border-cyan-400/40 flex items-center justify-center text-cyan-300 font-black text-xs shrink-0">
+                  <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-cyan-600/30 border border-cyan-400/40 flex items-center justify-center text-cyan-300 font-black text-xs shrink-0">
                     VAR
                   </div>
                 )}
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="w-2.5 h-2.5 rounded-full bg-red-600 animate-ping shrink-0"></span>
+                  <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                    <span className="w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full bg-red-600 animate-ping shrink-0"></span>
                     <span className="bg-red-600 text-white font-black text-[9px] md:text-[10px] px-2 py-0.5 rounded uppercase tracking-widest">
                       DESAFÍO VAR EN VIVO
                     </span>
-                    <span className="text-cyan-300 font-mono text-[10px] font-bold uppercase truncate">
+                    <span className="text-cyan-300 font-mono text-[9px] sm:text-[10px] font-bold uppercase truncate">
                       {ch.cameraLabel || ch.cameraAngle.toUpperCase()} · {Math.round((ch.slowMoSpeed || 0.25) * 100)}%
                     </span>
                   </div>
-                  <h1 className="text-sm md:text-xl font-black text-white uppercase italic tracking-wider truncate mt-0.5 drop-shadow">
+                  <h1 className="text-xs sm:text-sm md:text-xl font-black text-white uppercase italic tracking-wider truncate mt-0.5 drop-shadow">
                     {ch.challengeLabel || 'REVISIÓN DE JUGADA'}
                   </h1>
                 </div>
               </div>
 
-              <div className="flex items-center gap-2.5 bg-slate-950/75 backdrop-blur-md border border-white/15 rounded-2xl px-3 py-2 shadow-xl shrink-0">
+              <div className="flex items-center gap-2 bg-slate-950/80 backdrop-blur-md border border-white/15 rounded-2xl px-2.5 py-1.5 sm:px-3 sm:py-2 shadow-xl shrink-0 ml-auto">
                 {requestingTeam.logoUrl && (
-                  <img src={requestingTeam.logoUrl} alt={requestingTeam.name} className="w-8 h-8 object-contain" />
+                  <img src={requestingTeam.logoUrl} alt={requestingTeam.name} className="w-6 h-6 sm:w-8 sm:h-8 object-contain" />
                 )}
                 <div className="text-right">
-                  <span className="text-[8px] font-bold text-slate-400 uppercase tracking-widest block">
+                  <span className="text-[7px] sm:text-[8px] font-bold text-slate-400 uppercase tracking-widest block">
                     SOLICITADO POR
                   </span>
-                  <span className="text-xs md:text-sm font-black text-white uppercase truncate max-w-[140px] block">
+                  <span className="text-[11px] sm:text-xs md:text-sm font-black text-white uppercase truncate max-w-[100px] sm:max-w-[140px] block">
                     {requestingTeam.name}
                   </span>
                 </div>
@@ -1308,10 +1475,12 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
       {replayActive && (
         <div className="absolute inset-0 w-full h-full z-[30] flex flex-col items-center justify-center bg-black animate-in fade-in duration-300">
             {/* Replay Canvas */}
-            <canvas 
-              ref={replayCanvasRef} 
-              className="w-full h-full object-contain select-none"
-            />
+            <div className="w-full max-w-full max-h-full aspect-video bg-black overflow-hidden flex items-center justify-center">
+              <canvas 
+                ref={replayCanvasRef} 
+                className="w-full h-full object-contain select-none"
+              />
+            </div>
             
             {/* Sleek TV Broadcast HUD Overlays */}
             <div className="absolute inset-x-0 top-0 p-5 md:p-8 bg-gradient-to-b from-black/90 to-transparent flex justify-between items-start pointer-events-none z-10">
@@ -1427,7 +1596,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
 
       {/* --- STINGER TRANSITION OVERLAY --- */}
       {stingerAnim !== 'idle' && (
-      <div key={stingerAnim} className={`absolute inset-0 z-50 flex items-center justify-center pointer-events-none rounded-[100%] md:rounded-none ${isVertical ? 'rotate-90' : ''}`}>
+      <div key={stingerAnim} className={`absolute inset-0 z-50 flex items-center justify-center pointer-events-none bg-transparent ${isVertical ? 'rotate-90' : ''}`}>
           <div 
             style={{ 
                 animation: stingerAnim === 'in' 
@@ -1435,8 +1604,8 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                     : 'emphasisOut 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) forwards' 
             }}
           >
-              <div className="flex flex-col items-center">
-                  {tournament?.logoUrl ? <img src={tournament.logoUrl} className="w-48 h-48 sm:w-64 sm:h-64 object-contain drop-shadow-[0_0_30px_rgba(255,255,255,0.5)]" /> : <div className="text-[10rem] sm:text-[14rem] drop-shadow-[0_0_30px_rgba(255,255,255,0.5)]">🏐</div>}
+              <div className="flex flex-col items-center bg-transparent">
+                  {activeEmphasisLogo ? <img src={activeEmphasisLogo} className="w-44 h-44 sm:w-64 sm:h-64 object-contain" alt="Énfasis" /> : <div className="text-[9rem] sm:text-[14rem]">🏐</div>}
               </div>
           </div>
       </div>
@@ -1445,10 +1614,10 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
 
       {/* UI Toggle Button (Always visible but subtle) */}
       {!isViewer && (
-        <div className="absolute top-4 right-4 z-[60]">
+        <div className="absolute top-3 right-3 sm:top-4 sm:right-4 z-[90]">
             <button 
                 onClick={() => setShowUI(!showUI)}
-                className={`w-8 h-8 rounded-full flex items-center justify-center transition-all ${showUI ? 'bg-white/10 text-white/50 hover:bg-white/20 hover:text-white' : 'bg-red-600 text-white animate-pulse shadow-lg'}`}
+                className={`w-10 h-10 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-all ${showUI ? 'bg-white/10 text-white/60 hover:bg-white/20 hover:text-white' : 'bg-red-600 text-white animate-pulse shadow-lg'}`}
                 title={showUI ? "Ocultar Interfaz (Modo Limpio)" : "Mostrar Interfaz"}
             >
                 {showUI ? '👁️' : '👁️‍🗨️'}
@@ -1458,16 +1627,15 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
 
       {/* --- HEADER ELEMENTS (TOP LEFT) - NAV BAR --- */}
       {showUI && (
-      <div className="absolute top-4 left-4 md:top-6 md:left-6 landscape:top-3 landscape:left-4 landscape:scale-90 flex flex-col gap-3 z-50 items-start transition-all">
+      <div className="absolute top-3 left-3 right-14 md:right-auto md:top-6 md:left-6 landscape:top-3 landscape:left-4 landscape:scale-90 flex flex-col gap-2.5 z-[85] items-start transition-all">
           
           {/* NAVIGATION BUTTONS */}
-          <div className="flex flex-col gap-2">
+          <div className="flex flex-col gap-2 w-full md:w-auto">
               {!isViewer && (
-                  // Admin: Back to Controls
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
                     <button 
                         onClick={onExit}
-                        className="bg-corp-accent hover:bg-corp-accent-hover text-white px-5 py-3 rounded-lg text-xs font-black transition backdrop-blur-md border border-white/20 uppercase tracking-widest shadow-[0_0_15px_rgba(59,130,246,0.5)] flex items-center gap-2 transform hover:scale-105 active:scale-95"
+                        className="bg-corp-accent hover:bg-corp-accent-hover text-white px-3 sm:px-4 py-2 rounded-lg text-[11px] sm:text-xs font-black transition backdrop-blur-md border border-white/20 uppercase tracking-wider shadow-[0_0_15px_rgba(59,130,246,0.5)] flex items-center gap-1.5 whitespace-nowrap shrink-0 min-h-[42px]"
                     >
                         <span>🎛️</span> Volver
                     </button>
@@ -1505,9 +1673,9 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
 
 
       {/* --- TOURNAMENT LOGO (TOP RIGHT) --- */}
-      {tournament?.logoUrl && activeShowRotation === false && !isPreMatch && renderScoreboard && (
-          <div className="absolute top-6 md:top-8 right-6 md:right-8 z-[60] animate-in fade-in zoom-in duration-500 pointer-events-none drop-shadow-[0_0_20px_rgba(255,255,255,0.3)]">
-              <img src={tournament.logoUrl} className="h-16 w-16 md:h-20 md:w-20 object-contain" alt="Torneo" />
+      {mainLogo && activeShowRotation === false && !isPreMatch && renderScoreboard && (
+          <div className="hidden sm:block absolute top-14 md:top-16 right-4 md:right-8 z-[60] animate-in fade-in zoom-in duration-500 pointer-events-none">
+              <img src={mainLogo} className="h-14 w-14 md:h-20 md:w-20 object-contain" alt="Torneo" />
           </div>
       )}
 
@@ -1576,30 +1744,30 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
         `}>
             <div className="relative w-full max-w-3xl mx-auto">
                 
-                {/* Floating Logo Box - Positioned absolutely to the left of the stats table */}
-                <div className="absolute -left-24 top-14 z-30 shadow-2xl hidden md:block">
-                    <div className="bg-[#1e3a8a] w-28 h-28 flex items-center justify-center border-4 border-white">
-                         {tournament?.logoUrl ? (
-                             <img src={tournament.logoUrl} className="w-24 h-24 object-contain" />
-                         ) : (
-                             <div className="text-white font-black text-center leading-none">
-                                 <div className="text-4xl italic">VNL</div>
-                                 <div className="text-[9px] tracking-widest uppercase mt-1">Torneo Oficial<br/>Voleibol</div>
-                             </div>
-                         )}
-                    </div>
+                {/* Floating Logo - Sin fondo cuando existe logo, solo el logo */}
+                <div className="absolute -left-24 top-14 z-30 hidden md:block pointer-events-none">
+                    {mainLogo ? (
+                        <img src={mainLogo} className="w-28 h-28 object-contain" alt="" />
+                    ) : (
+                        <div className="bg-[#1e3a8a] w-28 h-28 flex items-center justify-center border-4 border-white shadow-2xl">
+                            <div className="text-white font-black text-center leading-none">
+                                <div className="text-4xl italic">VNL</div>
+                                <div className="text-[9px] tracking-widest uppercase mt-1">Torneo Oficial<br/>Voleibol</div>
+                            </div>
+                        </div>
+                    )}
                 </div>
-                {/* Mobile Logo - Visible only on small screens, positioned differently or hidden to save space */}
-                <div className="absolute -left-4 top-14 z-30 shadow-2xl md:hidden scale-75 origin-right">
-                     <div className="bg-[#1e3a8a] w-20 h-20 flex items-center justify-center border-2 border-white">
-                         {tournament?.logoUrl ? (
-                             <img src={tournament.logoUrl} className="w-16 h-16 object-contain" />
-                         ) : (
-                             <div className="text-white font-black text-center leading-none">
-                                 <div className="text-2xl italic">VNL</div>
-                             </div>
-                         )}
-                    </div>
+                {/* Mobile Logo - Visible only on small screens */}
+                <div className="absolute -left-2 top-12 z-30 md:hidden scale-75 origin-left pointer-events-none">
+                    {mainLogo ? (
+                        <img src={mainLogo} className="w-16 h-16 object-contain" alt="" />
+                    ) : (
+                        <div className="bg-[#1e3a8a] w-16 h-16 flex items-center justify-center border-2 border-white shadow-2xl">
+                            <div className="text-white font-black text-center leading-none">
+                                <div className="text-xl italic">VNL</div>
+                            </div>
+                        </div>
+                    )}
                 </div>
 
                 {/* Main Content Column */}
@@ -2227,7 +2395,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                           .reverse();
 
                       return (
-                          <div className={`fixed bottom-6 ${isTeamA ? 'left-6' : 'right-6'} w-[360px] md:w-[420px] animate-in slide-in-from-bottom duration-500`}>
+                          <div className={`fixed bottom-3 sm:bottom-6 ${isTeamA ? 'left-3 sm:left-6' : 'right-3 sm:right-6'} w-[calc(100vw-1.5rem)] max-w-[420px] animate-in slide-in-from-bottom duration-500`}>
                               <div className={`p-4 rounded-2xl border-2 backdrop-blur-xl shadow-[0_20px_50px_rgba(0,0,0,0.9)] flex flex-col gap-3 ${
                                   isTeamA 
                                       ? 'bg-gradient-to-br from-[#0c1c38]/95 via-[#081326]/95 to-[#040814]/95 border-cyan-400/80 shadow-[0_0_25px_rgba(34,211,238,0.35)]'
@@ -2349,25 +2517,25 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                   const historyDisplay = reversedDisplay.slice(0, maxColumns);
 
                   return (
-                      <div className="fixed bottom-4 md:bottom-8 left-1/2 -translate-x-1/2 w-full max-w-5xl flex flex-col pointer-events-none items-center justify-center p-4 bg-transparent animate-in slide-in-from-bottom duration-500">
+                      <div className="fixed bottom-3 md:bottom-8 left-1/2 -translate-x-1/2 w-full max-w-5xl flex flex-col pointer-events-none items-center justify-center p-2 sm:p-4 bg-transparent animate-in slide-in-from-bottom duration-500">
                          <div className="relative w-full flex flex-col items-center drop-shadow-[0_0_30px_rgba(0,0,0,0.8)]">
-                              <div className="bg-gradient-to-r from-slate-950/95 via-[#0c162c]/95 to-slate-950/95 px-5 py-1 rounded-t-xl border-t border-x border-white/20 text-[9px] md:text-[10px] font-black uppercase tracking-[0.2em] text-cyan-300 flex items-center gap-2">
+                              <div className="bg-gradient-to-r from-slate-950/95 via-[#0c162c]/95 to-slate-950/95 px-3 sm:px-5 py-1 rounded-t-xl border-t border-x border-white/20 text-[9px] md:text-[10px] font-black uppercase tracking-[0.15em] sm:tracking-[0.2em] text-cyan-300 flex items-center gap-2">
                                   <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse"></span>
-                                  EVOLUCIÓN GENERAL DE PUNTOS • SET {match.currentSet}
+                                  EVOLUCIÓN DE PUNTOS • SET {match.currentSet}
                               </div>
                               <div className="flex flex-col rounded-b-xl overflow-hidden shadow-2xl relative w-full border-2 border-white/10">
-                                  <div className="flex h-12 md:h-14 text-white bg-gradient-to-r from-[#82193b] to-[#400e23] border-b border-white/20">
-                                      <div className="w-48 flex items-center justify-between px-4 shrink-0">
-                                          <div className="w-10 h-6 bg-white flex items-center justify-center overflow-hidden rounded">
-                                              {teamA.logoUrl ? <img src={teamA.logoUrl} className="object-cover w-full h-full" alt="" /> : <div className="text-black font-black text-[10px]">{teamA.name.substring(0,3)}</div>}
+                                  <div className="flex h-11 md:h-14 text-white bg-gradient-to-r from-[#82193b] to-[#400e23] border-b border-white/20">
+                                      <div className="w-28 sm:w-48 flex items-center justify-between px-2 sm:px-4 shrink-0 gap-1.5">
+                                          <div className="w-7 h-5 sm:w-10 sm:h-6 bg-white flex items-center justify-center overflow-hidden rounded shrink-0">
+                                              {teamA.logoUrl ? <img src={teamA.logoUrl} className="object-cover w-full h-full" alt="" /> : <div className="text-black font-black text-[9px] sm:text-[10px]">{teamA.name.substring(0,3)}</div>}
                                           </div>
-                                          <span className="font-black text-2xl md:text-3xl italic tracking-tighter drop-shadow-md truncate max-w-[110px]">{teamA.name}</span>
+                                          <span className="font-black text-sm sm:text-2xl md:text-3xl italic tracking-tighter drop-shadow-md truncate">{teamA.name}</span>
                                       </div>
-                                      <div className="w-16 md:w-20 bg-[#1c38fa] flex items-center justify-center text-2xl md:text-4xl font-black tabular-nums border-x border-white/20 shrink-0 shadow-2xl z-20">
+                                      <div className="w-11 sm:w-16 md:w-20 bg-[#1c38fa] flex items-center justify-center text-lg sm:text-2xl md:text-4xl font-black tabular-nums border-x border-white/20 shrink-0 shadow-2xl z-20">
                                           {match.scoreA}
                                       </div>
                                       {historyDisplay.map((pointState, i) => (
-                                          <div key={i} className={`flex-1 flex items-center justify-center border-r border-[#ffffff15] text-lg md:text-2xl font-black ${pointState.whoScored === teamA.id ? 'text-white bg-[#ffffff15]' : 'text-white/40'}`}>
+                                          <div key={i} className={`flex-1 flex items-center justify-center border-r border-[#ffffff15] text-xs sm:text-lg md:text-2xl font-black tabular-nums ${pointState.whoScored === teamA.id ? 'text-white bg-[#ffffff15]' : 'text-white/40'}`}>
                                               {pointState.a}
                                           </div>
                                       ))}
@@ -2376,18 +2544,18 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                                       ))}
                                   </div>
 
-                                  <div className="flex h-12 md:h-14 text-white bg-gradient-to-r from-[#100742] to-[#0a0521]">
-                                      <div className="w-48 flex items-center justify-between px-4 shrink-0">
-                                          <div className="w-10 h-6 bg-white flex items-center justify-center overflow-hidden rounded">
-                                              {teamB.logoUrl ? <img src={teamB.logoUrl} className="object-cover w-full h-full" alt="" /> : <div className="text-black font-black text-[10px]">{teamB.name.substring(0,3)}</div>}
+                                  <div className="flex h-11 md:h-14 text-white bg-gradient-to-r from-[#100742] to-[#0a0521]">
+                                      <div className="w-28 sm:w-48 flex items-center justify-between px-2 sm:px-4 shrink-0 gap-1.5">
+                                          <div className="w-7 h-5 sm:w-10 sm:h-6 bg-white flex items-center justify-center overflow-hidden rounded shrink-0">
+                                              {teamB.logoUrl ? <img src={teamB.logoUrl} className="object-cover w-full h-full" alt="" /> : <div className="text-black font-black text-[9px] sm:text-[10px]">{teamB.name.substring(0,3)}</div>}
                                           </div>
-                                          <span className="font-black text-2xl md:text-3xl italic tracking-tighter drop-shadow-md truncate max-w-[110px]">{teamB.name}</span>
+                                          <span className="font-black text-sm sm:text-2xl md:text-3xl italic tracking-tighter drop-shadow-md truncate">{teamB.name}</span>
                                       </div>
-                                      <div className="w-16 md:w-20 bg-[#1c38fa] flex items-center justify-center text-2xl md:text-4xl font-black tabular-nums border-x border-white/20 shrink-0 shadow-2xl z-20">
+                                      <div className="w-11 sm:w-16 md:w-20 bg-[#1c38fa] flex items-center justify-center text-lg sm:text-2xl md:text-4xl font-black tabular-nums border-x border-white/20 shrink-0 shadow-2xl z-20">
                                           {match.scoreB}
                                       </div>
                                       {historyDisplay.map((pointState, i) => (
-                                          <div key={i} className={`flex-1 flex items-center justify-center border-r border-[#ffffff15] text-lg md:text-2xl font-black ${pointState.whoScored === teamB.id ? 'text-white bg-[#ffffff15]' : 'text-white/40'}`}>
+                                          <div key={i} className={`flex-1 flex items-center justify-center border-r border-[#ffffff15] text-xs sm:text-lg md:text-2xl font-black tabular-nums ${pointState.whoScored === teamB.id ? 'text-white bg-[#ffffff15]' : 'text-white/40'}`}>
                                               {pointState.b}
                                           </div>
                                       ))}
@@ -2405,7 +2573,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
 
       {/* --- RADAR DE SAQUE (SEGÚN JUGADOR EN ROTACIÓN ZONA 1 Y CÁLCULO DE TRAYECTORIA DEL BALÓN) --- */}
       {activeTvSettings?.showServeSpeed && (
-          <div className="fixed bottom-28 right-8 z-40 animate-in slide-in-from-right fade-in pointer-events-none">
+          <div className="fixed bottom-16 sm:bottom-28 right-3 sm:right-8 z-40 animate-in slide-in-from-right fade-in pointer-events-none max-w-[calc(100vw-1.5rem)]">
               {(() => {
                   const isServingTeamA = match.servingTeamId === teamA.id;
                   const sTeam = isServingTeamA ? teamA : teamB;
@@ -2524,43 +2692,43 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
       )}
 
       {activeTvSettings?.showSetStatsExt && (
-          <div className="fixed inset-0 z-40 flex flex-col pointer-events-none items-center justify-center p-4 bg-transparent animate-in zoom-in duration-500">
-             <div className="relative w-full max-w-4xl bg-gradient-to-b from-[#141236]/95 via-[#0d0926]/95 to-[#060417]/95 border-y-4 border-[#38bdf8] rounded-xl overflow-hidden shadow-[0_0_60px_rgba(0,0,0,0.9)] backdrop-blur-xl">
-                 <div className="flex flex-col pt-5 pb-4 relative">
-                     <div className="absolute top-3 left-6 text-cyan-400 font-black italic text-lg opacity-70 tracking-wider">VOLLEY TV</div>
-                     <div className="text-center w-full text-white/80 font-black tracking-[0.3em] text-xs uppercase mb-3">
+          <div className="fixed inset-0 z-40 flex flex-col pointer-events-none items-center justify-center p-2 sm:p-4 bg-transparent animate-in zoom-in duration-500 overflow-y-auto">
+             <div className="relative w-full max-w-4xl bg-gradient-to-b from-[#141236]/95 via-[#0d0926]/95 to-[#060417]/95 border-y-4 border-[#38bdf8] rounded-xl overflow-hidden shadow-[0_0_60px_rgba(0,0,0,0.9)] backdrop-blur-xl my-auto">
+                 <div className="flex flex-col pt-3 sm:pt-5 pb-3 sm:pb-4 relative">
+                     <div className="hidden sm:block absolute top-3 left-6 text-cyan-400 font-black italic text-lg opacity-70 tracking-wider">VOLLEY TV</div>
+                     <div className="text-center w-full text-white/80 font-black tracking-[0.2em] sm:tracking-[0.3em] text-[10px] sm:text-xs uppercase mb-2 sm:mb-3 px-2">
                          ESTADÍSTICAS DEL SET {match.currentSet} & PREDICCIÓN
                      </div>
 
                      {/* Teams and Score Header */}
-                     <div className="flex items-center justify-between px-8 md:px-14 mb-4">
-                         <div className="flex items-center gap-4">
-                            <div className="w-14 h-14 bg-black/40 border-2 border-cyan-400/50 rounded-xl shadow-lg overflow-hidden flex items-center justify-center p-1">
-                                {teamA.logoUrl ? <img src={teamA.logoUrl} className="w-full h-full object-contain"/> : <div className="text-cyan-300 font-black text-xl">{teamA.name.substring(0,3).toUpperCase()}</div>}
+                     <div className="flex items-center justify-between px-3 sm:px-8 md:px-14 mb-3 sm:mb-4 gap-2">
+                         <div className="flex items-center gap-2 sm:gap-4 min-w-0 flex-1">
+                            <div className="w-9 h-9 sm:w-14 sm:h-14 bg-black/40 border-2 border-cyan-400/50 rounded-xl shadow-lg overflow-hidden flex items-center justify-center p-1 shrink-0">
+                                {teamA.logoUrl ? <img src={teamA.logoUrl} className="w-full h-full object-contain"/> : <div className="text-cyan-300 font-black text-sm sm:text-xl">{teamA.name.substring(0,3).toUpperCase()}</div>}
                             </div>
-                            <div>
-                                <span className="text-4xl md:text-5xl font-black text-white italic tracking-tighter drop-shadow-lg">{teamA.name.substring(0,3).toUpperCase()}</span>
-                                <div className="text-[10px] text-cyan-300 font-bold uppercase tracking-widest">{teamA.name}</div>
+                            <div className="min-w-0">
+                                <span className="text-xl sm:text-4xl md:text-5xl font-black text-white italic tracking-tighter drop-shadow-lg block leading-none">{teamA.name.substring(0,3).toUpperCase()}</span>
+                                <div className="text-[9px] sm:text-[10px] text-cyan-300 font-bold uppercase tracking-widest truncate">{teamA.name}</div>
                             </div>
                          </div>
                          
                          {/* Live Set Score */}
-                         <div className="flex flex-col items-center">
-                             <div className="text-4xl md:text-6xl font-mono font-black text-white tracking-widest drop-shadow-[0_0_20px_rgba(255,255,255,0.4)]">
+                         <div className="flex flex-col items-center shrink-0">
+                             <div className="text-2xl sm:text-4xl md:text-6xl font-mono font-black text-white tracking-widest drop-shadow-[0_0_20px_rgba(255,255,255,0.4)] tabular-nums">
                                  {match.scoreA} - {match.scoreB}
                              </div>
-                             <div className="text-[10px] font-black uppercase text-slate-400 tracking-widest bg-white/10 px-3 py-0.5 rounded-full mt-1">
+                             <div className="text-[9px] sm:text-[10px] font-black uppercase text-slate-400 tracking-widest bg-white/10 px-2.5 sm:px-3 py-0.5 rounded-full mt-1">
                                  SETS: {match.sets.filter(s=>s.scoreA > s.scoreB).length} - {match.sets.filter(s=>s.scoreB > s.scoreA).length}
                              </div>
                          </div>
 
-                         <div className="flex items-center gap-4 text-right flex-row-reverse">
-                            <div className="w-14 h-14 bg-black/40 border-2 border-rose-500/50 rounded-xl shadow-lg overflow-hidden flex items-center justify-center p-1">
-                                {teamB.logoUrl ? <img src={teamB.logoUrl} className="w-full h-full object-contain"/> : <div className="text-rose-300 font-black text-xl">{teamB.name.substring(0,3).toUpperCase()}</div>}
+                         <div className="flex items-center gap-2 sm:gap-4 text-right flex-row-reverse min-w-0 flex-1">
+                            <div className="w-9 h-9 sm:w-14 sm:h-14 bg-black/40 border-2 border-rose-500/50 rounded-xl shadow-lg overflow-hidden flex items-center justify-center p-1 shrink-0">
+                                {teamB.logoUrl ? <img src={teamB.logoUrl} className="w-full h-full object-contain"/> : <div className="text-rose-300 font-black text-sm sm:text-xl">{teamB.name.substring(0,3).toUpperCase()}</div>}
                             </div>
-                            <div>
-                                <span className="text-4xl md:text-5xl font-black text-white italic tracking-tighter drop-shadow-lg">{teamB.name.substring(0,3).toUpperCase()}</span>
-                                <div className="text-[10px] text-rose-300 font-bold uppercase tracking-widest">{teamB.name}</div>
+                            <div className="min-w-0">
+                                <span className="text-xl sm:text-4xl md:text-5xl font-black text-white italic tracking-tighter drop-shadow-lg block leading-none">{teamB.name.substring(0,3).toUpperCase()}</span>
+                                <div className="text-[9px] sm:text-[10px] text-rose-300 font-bold uppercase tracking-widest truncate">{teamB.name}</div>
                             </div>
                          </div>
                      </div>
@@ -2610,35 +2778,35 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                          return (
                              <>
                              {/* REAL WIN PROBABILITY DISPLAY */}
-                             <div className="mx-8 md:mx-14 mb-4 bg-black/50 border border-white/10 rounded-xl p-3 shadow-inner">
-                                 <div className="flex justify-between items-center text-xs font-black uppercase tracking-wider mb-1.5">
-                                     <div className="flex items-center gap-2 text-cyan-400">
-                                         <span className="text-xl font-mono">{setProb.probA}%</span>
-                                         <span className="text-[10px] text-white/70">PROB. SET</span>
+                             <div className="mx-3 sm:mx-8 md:mx-14 mb-3 sm:mb-4 bg-black/50 border border-white/10 rounded-xl p-2.5 sm:p-3 shadow-inner">
+                                 <div className="flex justify-between items-center text-[10px] sm:text-xs font-black uppercase tracking-wider mb-1.5 gap-2">
+                                     <div className="flex items-center gap-1.5 text-cyan-400">
+                                         <span className="text-base sm:text-xl font-mono tabular-nums">{setProb.probA}%</span>
+                                         <span className="hidden sm:inline text-[10px] text-white/70">PROB. SET</span>
                                          {setProb.momentum === 'A' && (
                                              <span className="bg-cyan-500/20 text-cyan-300 text-[9px] px-1.5 py-0.5 rounded font-black border border-cyan-500/30">
-                                                 🔥 RACHA {setProb.streakA > 0 ? `+${setProb.streakA}` : ''}
+                                                 🔥 {setProb.streakA > 0 ? `+${setProb.streakA}` : ''}
                                              </span>
                                          )}
                                      </div>
 
-                                     <div className="text-center text-[10px] font-bold text-slate-400 uppercase tracking-widest">
-                                         META: {setProb.targetScore} PTS • FALTAN {setProb.pointsNeededA} vs {setProb.pointsNeededB}
+                                     <div className="text-center text-[9px] sm:text-[10px] font-bold text-slate-400 uppercase tracking-widest truncate">
+                                         META {setProb.targetScore} PTS
                                      </div>
 
-                                     <div className="flex items-center gap-2 text-rose-400 flex-row-reverse">
-                                         <span className="text-xl font-mono">{setProb.probB}%</span>
-                                         <span className="text-[10px] text-white/70">PROB. SET</span>
+                                     <div className="flex items-center gap-1.5 text-rose-400 flex-row-reverse">
+                                         <span className="text-base sm:text-xl font-mono tabular-nums">{setProb.probB}%</span>
+                                         <span className="hidden sm:inline text-[10px] text-white/70">PROB. SET</span>
                                          {setProb.momentum === 'B' && (
                                              <span className="bg-rose-500/20 text-rose-300 text-[9px] px-1.5 py-0.5 rounded font-black border border-rose-500/30">
-                                                 🔥 RACHA {setProb.streakB > 0 ? `+${setProb.streakB}` : ''}
+                                                 🔥 {setProb.streakB > 0 ? `+${setProb.streakB}` : ''}
                                              </span>
                                          )}
                                      </div>
                                  </div>
 
                                  {/* Probability Bar */}
-                                 <div className="w-full h-3 bg-black/80 rounded-full overflow-hidden flex border border-white/10 shadow-inner">
+                                 <div className="w-full h-2.5 sm:h-3 bg-black/80 rounded-full overflow-hidden flex border border-white/10 shadow-inner">
                                      <div 
                                          className="h-full bg-gradient-to-r from-cyan-500 to-blue-500 transition-all duration-700 shadow-[0_0_12px_rgba(6,182,212,0.6)]" 
                                          style={{ width: `${setProb.probA}%` }}
@@ -2651,44 +2819,43 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                              </div>
 
                              {/* Stats Rows */}
-                             <div className="flex flex-col gap-2 px-8 md:px-14 pb-4">
+                             <div className="flex flex-col gap-1.5 sm:gap-2 px-3 sm:px-8 md:px-14 pb-3 sm:pb-4">
                                  {rows.map((r, idx) => {
                                      const totalShare = r.l + r.r;
                                      const shareL = totalShare > 0 ? Math.round((r.l / totalShare) * 100) : 50;
                                      const shareR = 100 - shareL;
 
-                                     // % of team's total points scored from this category
                                      const pctOfTeamA = ptsA > 0 ? Math.round((r.l / ptsA) * 100) : 0;
                                      const pctOfTeamB = ptsB > 0 ? Math.round((r.r / ptsB) * 100) : 0;
 
                                      return (
-                                         <div key={idx} className="flex justify-center items-center w-full bg-white/[0.03] border border-white/5 rounded-lg py-1.5 px-3">
+                                         <div key={idx} className="flex justify-center items-center w-full bg-white/[0.03] border border-white/5 rounded-lg py-1.5 px-2 sm:px-3">
                                              {/* Team A Side */}
-                                             <div className="flex-1 flex justify-end items-center gap-3">
+                                             <div className="flex-1 flex justify-end items-center gap-1.5 sm:gap-3">
                                                  {!r.isTotal && (
-                                                     <span className="text-[10px] text-cyan-300/80 font-mono font-bold bg-cyan-950/60 px-2 py-0.5 rounded border border-cyan-800/40">
+                                                     <span className="hidden sm:inline text-[10px] text-cyan-300/80 font-mono font-bold bg-cyan-950/60 px-2 py-0.5 rounded border border-cyan-800/40">
                                                          {pctOfTeamA}% pts
                                                      </span>
                                                  )}
-                                                 <span className="text-xl font-mono font-black text-white">{r.l}</span>
-                                                 <div className="w-24 h-2 bg-black/60 rounded-full overflow-hidden flex justify-end">
+                                                 <span className="text-base sm:text-xl font-mono font-black text-white tabular-nums">{r.l}</span>
+                                                 <div className="w-10 sm:w-24 h-2 bg-black/60 rounded-full overflow-hidden flex justify-end">
                                                      <div className="h-full bg-gradient-to-l from-cyan-400 to-blue-600 rounded-full" style={{ width: `${shareL}%` }}></div>
                                                  </div>
                                              </div>
 
                                              {/* Label */}
-                                             <div className="w-48 text-center text-white/90 font-black tracking-wider text-xs uppercase px-2">
+                                             <div className="w-28 sm:w-48 text-center text-white/90 font-black tracking-wider text-[9px] sm:text-xs uppercase px-1.5 shrink-0">
                                                  {r.label}
                                              </div>
 
                                              {/* Team B Side */}
-                                             <div className="flex-1 flex justify-start items-center gap-3">
-                                                 <div className="w-24 h-2 bg-black/60 rounded-full overflow-hidden flex justify-start">
+                                             <div className="flex-1 flex justify-start items-center gap-1.5 sm:gap-3">
+                                                 <div className="w-10 sm:w-24 h-2 bg-black/60 rounded-full overflow-hidden flex justify-start">
                                                      <div className="h-full bg-gradient-to-r from-rose-500 to-red-600 rounded-full" style={{ width: `${shareR}%` }}></div>
                                                  </div>
-                                                 <span className="text-xl font-mono font-black text-white">{r.r}</span>
+                                                 <span className="text-base sm:text-xl font-mono font-black text-white tabular-nums">{r.r}</span>
                                                  {!r.isTotal && (
-                                                     <span className="text-[10px] text-rose-300/80 font-mono font-bold bg-rose-950/60 px-2 py-0.5 rounded border border-rose-800/40">
+                                                     <span className="hidden sm:inline text-[10px] text-rose-300/80 font-mono font-bold bg-rose-950/60 px-2 py-0.5 rounded border border-rose-800/40">
                                                          {pctOfTeamB}% pts
                                                      </span>
                                                  )}
@@ -2707,12 +2874,10 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
 
       {/* WIN PREDICTION */}
       {activeTvSettings?.showWinPrediction && (
-          <div className={`absolute bottom-8 z-40 flex flex-col pointer-events-none items-center justify-center bg-transparent animate-in duration-500 ${
+          <div className={`absolute bottom-4 sm:bottom-8 z-40 flex flex-col pointer-events-none items-center justify-center bg-transparent animate-in duration-500 w-[calc(100vw-1.5rem)] max-w-[360px] ${
               activeTvSettings?.winPredictionTeam === 'teamA' 
-                  ? 'left-8 slide-in-from-left w-[360px]' 
-                  : activeTvSettings?.winPredictionTeam === 'teamB'
-                  ? 'right-8 slide-in-from-right w-[360px]'
-                  : 'right-8 slide-in-from-right w-[360px]'
+                  ? 'left-3 sm:left-8 slide-in-from-left' 
+                  : 'right-3 sm:right-8 slide-in-from-right'
           }`}>
               {(() => {
                   const currSet = match.sets[match.currentSet - 1] || { history: [], scoreA: match.scoreA, scoreB: match.scoreB };
@@ -3303,11 +3468,6 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                                               </div>
                                           )}
                                           <div className="min-w-0">
-                                              <span className={`px-1 py-0.5 rounded text-[7px] font-black uppercase tracking-wider block leading-none w-fit mb-0.5 ${
-                                                  leftTeam.id === teamA.id ? 'bg-cyan-500/30 text-cyan-300 border border-cyan-400/40' : 'bg-rose-500/30 text-rose-300 border border-rose-400/40'
-                                              }`}>
-                                                  {leftTeam.id === teamA.id ? 'EQ. A' : 'EQ. B'}
-                                              </span>
                                               <h3 className="text-white font-black text-[11px] md:text-xs uppercase tracking-wider truncate">
                                                   {leftTeam.name}
                                               </h3>
@@ -3427,11 +3587,6 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                                               </div>
                                           )}
                                           <div className="min-w-0">
-                                              <span className={`px-1 py-0.5 rounded text-[7px] font-black uppercase tracking-wider block leading-none w-fit mb-0.5 ${
-                                                  rightTeam.id === teamB.id ? 'bg-rose-500/30 text-rose-300 border border-rose-400/40' : 'bg-cyan-500/30 text-cyan-300 border border-cyan-400/40'
-                                              }`}>
-                                                  {rightTeam.id === teamB.id ? 'EQ. B' : 'EQ. A'}
-                                              </span>
                                               <h3 className="text-white font-black text-[11px] md:text-xs uppercase tracking-wider truncate">
                                                   {rightTeam.name}
                                               </h3>
@@ -3554,13 +3709,6 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                                   {/* Nombre, Etiqueta y Sets */}
                                   <div className="flex-1 min-w-0 pr-1">
                                       <div className="flex items-center gap-1.5">
-                                          <span className={`px-1 py-0.2 rounded text-[7px] md:text-[8px] font-black tracking-wider uppercase shrink-0 border ${
-                                              swapSides 
-                                                  ? 'bg-rose-500/25 text-rose-300 border-rose-400/40' 
-                                                  : 'bg-cyan-500/25 text-cyan-300 border-cyan-400/40'
-                                          }`}>
-                                              {swapSides ? 'EQ. B' : 'EQ. A'}
-                                          </span>
                                           <h2 className="text-white font-black uppercase tracking-wider truncate drop-shadow-md text-[11px] sm:text-xs md:text-sm">
                                               {leftTeam.name}
                                           </h2>
@@ -3606,8 +3754,8 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                               <div className="text-[8px] md:text-[9px] font-black italic uppercase tracking-wider text-amber-300 bg-amber-400/15 px-1.5 py-0.2 rounded border border-amber-400/30 shadow-[0_0_6px_rgba(251,191,36,0.25)] text-center leading-none mb-0.5">
                                   SET {match.currentSet}
                               </div>
-                              {tournament?.logoUrl ? (
-                                  <img src={tournament.logoUrl} className="h-5 md:h-6 w-full object-contain drop-shadow-[0_0_10px_rgba(255,255,255,0.2)]" alt="" />
+                              {mainLogo ? (
+                                  <img src={mainLogo} className="h-5 md:h-6 w-full object-contain" alt="" />
                               ) : (
                                   <div className="text-[7px] md:text-[8px] text-white/50 font-black uppercase tracking-widest text-center leading-none">
                                       VS
@@ -3642,13 +3790,6 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                                           <h2 className="text-white font-black uppercase tracking-wider truncate drop-shadow-md text-[11px] sm:text-xs md:text-sm">
                                               {rightTeam.name}
                                           </h2>
-                                          <span className={`px-1 py-0.2 rounded text-[7px] md:text-[8px] font-black tracking-wider uppercase shrink-0 border ${
-                                              swapSides 
-                                                  ? 'bg-cyan-500/25 text-cyan-300 border-cyan-400/40' 
-                                                  : 'bg-rose-500/25 text-rose-300 border-rose-400/40'
-                                          }`}>
-                                              {swapSides ? 'EQ. A' : 'EQ. B'}
-                                          </span>
                                       </div>
                                       
                                       {/* Dots de Sets y Tiempos */}
@@ -3740,6 +3881,639 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
       )}
 
       {/* Consola VAR y enrutamiento de cámaras se gestionan exclusivamente desde el Panel de Control (VARConsole) */}
+
+      {/* --- MEDIO TIEMPO (PANTALLA DIVIDIDA CON PROGRESIÓN DE PUNTOS ESTILO BROADCAST) --- */}
+      {Boolean(activeTvSettings?.halftimeActive) &&
+        !match.varChallenge?.isActive &&
+        !activeTvSettings?.roulette?.isVisibleOnTV &&
+        !replayActive && (() => {
+          const leftTeam = swapSides ? teamB : teamA;
+          const rightTeam = swapSides ? teamA : teamB;
+          const leftScore = swapSides ? match.scoreB : match.scoreA;
+          const rightScore = swapSides ? match.scoreA : match.scoreB;
+          const isServingLeft = match.servingTeamId === leftTeam.id;
+          const isServingRight = match.servingTeamId === rightTeam.id;
+
+          const currSet = match.sets[match.currentSet - 1] || {
+            history: [],
+            scoreA: match.scoreA,
+            scoreB: match.scoreB,
+          };
+          const setHistory = currSet.history || [];
+
+          // Construir progresión punto a punto del set actual (Izquierda vs Derecha)
+          const rallyRows: { leftVal: number | null; rightVal: number | null; isLeftScoring: boolean }[] = [];
+          let runningA = 0;
+          let runningB = 0;
+
+          setHistory.forEach((h) => {
+            if (
+              h.type !== 'attack' &&
+              h.type !== 'block' &&
+              h.type !== 'ace' &&
+              h.type !== 'opponent_error' &&
+              h.type !== 'red_card'
+            ) {
+              return;
+            }
+            const [snapAStr, snapBStr] = (h.scoreSnapshot || '').split('-');
+            const parsedA = parseInt(snapAStr, 10);
+            const parsedB = parseInt(snapBStr, 10);
+
+            let scoredBy: 'A' | 'B';
+            if (!Number.isNaN(parsedA) && !Number.isNaN(parsedB)) {
+              if (parsedA > runningA && parsedB === runningB) {
+                scoredBy = 'A';
+              } else if (parsedB > runningB && parsedA === runningA) {
+                scoredBy = 'B';
+              } else {
+                scoredBy =
+                  h.type === 'opponent_error' || h.type === 'red_card'
+                    ? h.teamId === teamA.id
+                      ? 'B'
+                      : 'A'
+                    : h.teamId === teamA.id
+                    ? 'A'
+                    : 'B';
+              }
+              runningA = parsedA;
+              runningB = parsedB;
+            } else {
+              scoredBy =
+                h.type === 'opponent_error' || h.type === 'red_card'
+                  ? h.teamId === teamA.id
+                    ? 'B'
+                    : 'A'
+                  : h.teamId === teamA.id
+                  ? 'A'
+                  : 'B';
+              if (scoredBy === 'A') runningA++;
+              else runningB++;
+            }
+
+            const scoredLeft = swapSides ? scoredBy === 'B' : scoredBy === 'A';
+            rallyRows.push({
+              leftVal: scoredLeft ? (swapSides ? runningB : runningA) : null,
+              rightVal: !scoredLeft ? (swapSides ? runningA : runningB) : null,
+              isLeftScoring: scoredLeft,
+            });
+          });
+
+          // Si no hay historial detallado, mostrar fila resumen del marcador actual
+          if (rallyRows.length === 0 && (leftScore > 0 || rightScore > 0)) {
+            rallyRows.push({
+              leftVal: leftScore,
+              rightVal: rightScore,
+              isLeftScoring: leftScore >= rightScore,
+            });
+          }
+
+          const visibleRows = rallyRows.slice(-8);
+
+          // Reunir fuentes de cámara para los 2 paneles divididos (Izquierda / Derecha)
+          type SplitCamFeed = {
+            id: string;
+            label: string;
+            stream?: MediaStream | null;
+            frameDataUrl?: string;
+          };
+
+          const availableFeeds: SplitCamFeed[] = [];
+          wirelessCams.forEach((wc) => {
+            availableFeeds.push({ id: wc.id, label: wc.label, stream: wc.stream });
+          });
+          Object.values(halftimeFeedMap)
+            .sort((a, b) => a.id.localeCompare(b.id))
+            .forEach((hf) => {
+              if (!availableFeeds.some((f) => f.id === hf.id) && hf.frameDataUrl) {
+                availableFeeds.push({ id: hf.id, label: hf.label, frameDataUrl: hf.frameDataUrl });
+              }
+            });
+          if (!isViewer && videoRef.current?.srcObject) {
+            availableFeeds.push({
+              id: 'local_pc_cam',
+              label: 'Cámara Principal',
+              stream: videoRef.current.srcObject as MediaStream,
+            });
+          }
+
+          const leftFeed =
+            availableFeeds.find((f) => f.id === activeTvSettings?.halftimeLeftCamId) ||
+            availableFeeds[0] ||
+            null;
+          const rightFeed =
+            availableFeeds.find((f) => f.id === activeTvSettings?.halftimeRightCamId) ||
+            availableFeeds[1] ||
+            availableFeeds[0] ||
+            null;
+
+          const renderSplitCameraHalf = (
+            feed: SplitCamFeed | null,
+            sideTeam: Team,
+            sideLabel: string,
+            accentHex: string
+          ) => {
+            if (feed?.stream) {
+              return (
+                <div className="relative w-full h-full bg-black overflow-hidden flex items-center justify-center">
+                  <video
+                    autoPlay
+                    playsInline
+                    muted
+                    ref={(el) => {
+                      if (el && feed.stream && el.srcObject !== feed.stream) {
+                        el.srcObject = feed.stream;
+                        el.play().catch(() => {});
+                      }
+                    }}
+                    className="w-full h-full object-cover"
+                  />
+                  <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-black/70 border border-white/20 text-[9px] sm:text-[10px] font-black uppercase text-white tracking-wider">
+                    {feed.label}
+                  </div>
+                </div>
+              );
+            }
+            if (feed?.frameDataUrl) {
+              return (
+                <div className="relative w-full h-full bg-black overflow-hidden flex items-center justify-center">
+                  <img
+                    src={feed.frameDataUrl}
+                    alt={feed.label}
+                    className="w-full h-full object-cover"
+                  />
+                  <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-black/70 border border-white/20 text-[9px] sm:text-[10px] font-black uppercase text-white tracking-wider">
+                    {feed.label}
+                  </div>
+                </div>
+              );
+            }
+
+            return (
+              <div
+                className="relative w-full h-full overflow-hidden flex flex-col items-center justify-center p-4 text-center"
+                style={{
+                  background: `radial-gradient(circle at center, ${accentHex}33 0%, #091329 65%, #050a18 100%)`,
+                }}
+              >
+                <div className="w-16 h-16 sm:w-24 sm:h-24 rounded-2xl bg-black/45 border-2 border-white/20 p-2 flex items-center justify-center shadow-2xl mb-3">
+                  {sideTeam.logoUrl ? (
+                    <img src={sideTeam.logoUrl} alt={sideTeam.name} className="w-full h-full object-contain" />
+                  ) : (
+                    <span className="text-2xl sm:text-4xl font-black text-white">
+                      {sideTeam.name.substring(0, 2).toUpperCase()}
+                    </span>
+                  )}
+                </div>
+                <span className="text-xs sm:text-lg font-black uppercase tracking-wider text-white drop-shadow">
+                  {sideTeam.name}
+                </span>
+                <span className="mt-1 px-2.5 py-0.5 rounded bg-black/55 border border-white/15 text-[9px] sm:text-[10px] font-mono uppercase tracking-widest text-slate-300">
+                  {sideLabel} · MEDIO TIEMPO
+                </span>
+              </div>
+            );
+          };
+
+          return (
+            <div className="fixed inset-0 z-[78] bg-[#040917] text-white flex flex-col select-none overflow-hidden animate-in fade-in duration-300 pointer-events-auto">
+              {/* BLOQUE SUPERIOR: PANTALLA DIVIDIDA (CÁMARA IZQ | COLUMNA CENTRAL ROYAL BLUE | CÁMARA DER) */}
+              <div className="flex-1 min-h-0 flex items-stretch relative overflow-hidden">
+                {/* Mitad Izquierda */}
+                <div className="flex-1 min-w-0 h-full relative">
+                  {renderSplitCameraHalf(leftFeed, leftTeam, 'BANCA IZQUIERDA', swapSides ? '#f43f5e' : '#38bdf8')}
+                </div>
+
+                {/* Columna Central Vertical Azul Rey (#1543d1) igual a IMG_6747 */}
+                <div className="w-[104px] sm:w-[175px] md:w-[220px] shrink-0 bg-[#1543d1] border-x-2 border-white flex flex-col z-20 shadow-[0_0_45px_rgba(0,0,0,0.9)]">
+                  {/* Bloque Superior: Logo de Énfasis + Nombre Torneo + Badge Medio Tiempo */}
+                  <div className="bg-gradient-to-b from-[#1b4ee8] to-[#1239b5] border-b-2 border-white px-2 py-2.5 sm:py-3.5 flex flex-col items-center justify-center text-center gap-1.5 shrink-0">
+                    {mainLogo ? (
+                      <img
+                        src={mainLogo}
+                        alt={tournament?.name || 'Torneo'}
+                        referrerPolicy="no-referrer"
+                        className="h-11 w-11 sm:h-16 sm:w-16 md:h-20 md:w-20 object-contain"
+                      />
+                    ) : (
+                      <div className="w-11 h-11 sm:w-14 sm:h-14 rounded-xl bg-white/15 border border-white/40 flex items-center justify-center font-black text-lg sm:text-2xl text-white">
+                        🏐
+                      </div>
+                    )}
+                    <div className="text-[8px] sm:text-[10px] font-black uppercase tracking-wider text-white leading-tight line-clamp-2 px-0.5">
+                      {tournament?.name || 'VOLEIBOL EN VIVO'}
+                    </div>
+                    <div className="bg-[#08153d] border border-white/60 px-2 sm:px-3 py-0.5 text-[8px] sm:text-[10px] font-black uppercase tracking-widest text-white shadow">
+                      MEDIO TIEMPO · S{match.currentSet}
+                    </div>
+                  </div>
+
+                  {/* Encabezado de Columnas de Equipos */}
+                  <div className="grid grid-cols-2 border-b-2 border-white bg-[#0f34a8] text-[8px] sm:text-[10px] font-black uppercase tracking-wider text-white/95 shrink-0">
+                    <div className="py-1 px-1 text-center border-r border-white/60 truncate">
+                      {leftTeam.name.substring(0, 4)}
+                    </div>
+                    <div className="py-1 px-1 text-center truncate">
+                      {rightTeam.name.substring(0, 4)}
+                    </div>
+                  </div>
+
+                  {/* Matriz Cronológica de Puntos 2 Columnas */}
+                  <div className="flex-1 min-h-0 flex flex-col bg-[#1543d1] overflow-hidden">
+                    {visibleRows.length > 0 ? (
+                      visibleRows.map((row, idx) => (
+                        <div
+                          key={idx}
+                          className="grid grid-cols-2 flex-1 min-h-[26px] border-b-2 border-white last:border-b-0"
+                        >
+                          <div
+                            className={`flex items-center justify-center border-r-2 border-white font-black tabular-nums text-sm sm:text-xl md:text-2xl ${
+                              row.leftVal !== null ? 'text-white bg-[#1a4ce0]' : 'text-transparent bg-[#1543d1]'
+                            }`}
+                          >
+                            {row.leftVal !== null ? row.leftVal : ''}
+                          </div>
+                          <div
+                            className={`flex items-center justify-center font-black tabular-nums text-sm sm:text-xl md:text-2xl ${
+                              row.rightVal !== null ? 'text-white bg-[#1a4ce0]' : 'text-transparent bg-[#1543d1]'
+                            }`}
+                          >
+                            {row.rightVal !== null ? row.rightVal : ''}
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      <div className="flex-1 flex flex-col items-center justify-center p-2 text-center text-white/80 text-[10px] font-bold uppercase">
+                        <span>Set {match.currentSet}</span>
+                        <span className="font-mono text-base sm:text-xl text-white mt-1 tabular-nums">
+                          {leftScore} - {rightScore}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Mitad Derecha */}
+                <div className="flex-1 min-w-0 h-full relative">
+                  {renderSplitCameraHalf(rightFeed, rightTeam, 'BANCA DERECHA', swapSides ? '#38bdf8' : '#f43f5e')}
+                </div>
+              </div>
+
+              {/* BARRA INFERIOR BROADCAST (LIVE AUDIO + MARCADOR ROJO/AZUL CON FRANJAS DORADAS) */}
+              <div className="h-14 sm:h-16 md:h-20 bg-[#1543d1] border-t-2 border-white px-2 sm:px-5 flex items-center justify-between gap-2 relative z-30 shrink-0 shadow-[0_-8px_30px_rgba(0,0,0,0.6)]">
+                {/* LIVE AUDIO + Ecualizador Coral */}
+                <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
+                  <div className="flex flex-col leading-none font-black italic uppercase text-white tracking-wider text-[9px] sm:text-xs md:text-sm">
+                    <span>LIVE</span>
+                    <span>AUDIO</span>
+                  </div>
+                  <div className="hidden xs:flex sm:flex items-end gap-[2px] sm:gap-[3px] h-5 sm:h-7 px-1" aria-hidden="true">
+                    {[45, 85, 60, 100, 70, 95, 50, 80, 65].map((hPct, i) => (
+                      <span
+                        key={i}
+                        className="w-[2.5px] sm:w-[3.5px] bg-[#ef4444] rounded-full animate-pulse"
+                        style={{
+                          height: `${hPct}%`,
+                          animationDelay: `${i * 110}ms`,
+                          animationDuration: '850ms',
+                        }}
+                      />
+                    ))}
+                  </div>
+                </div>
+
+                {/* Marcador Central Estilo Transmisión */}
+                <div className="flex items-stretch h-10 sm:h-12 md:h-14 border-2 border-white shadow-2xl bg-[#1543d1] min-w-0 flex-1 max-w-2xl mx-auto overflow-hidden">
+                  <div className="w-1.5 sm:w-2.5 bg-[#facc15] shrink-0" />
+                  <div className="flex-1 min-w-0 px-2 sm:px-4 flex items-center justify-center gap-1 bg-[#1543d1]">
+                    {isServingLeft && <span className="text-[10px] sm:text-sm shrink-0">🏐</span>}
+                    <span className="font-black italic uppercase text-white text-[11px] sm:text-base md:text-2xl tracking-tight truncate">
+                      {leftTeam.name}
+                    </span>
+                  </div>
+
+                  <div className="w-9 sm:w-14 md:w-16 bg-[#ef4444] border-x-2 border-white flex items-center justify-center font-black tabular-nums text-lg sm:text-2xl md:text-4xl text-white shrink-0">
+                    {leftScore}
+                  </div>
+                  <div className="w-9 sm:w-14 md:w-16 bg-[#ef4444] border-r-2 border-white flex items-center justify-center font-black tabular-nums text-lg sm:text-2xl md:text-4xl text-white shrink-0">
+                    {rightScore}
+                  </div>
+
+                  <div className="flex-1 min-w-0 px-2 sm:px-4 flex items-center justify-center gap-1 bg-[#1543d1]">
+                    {isServingRight && <span className="text-[10px] sm:text-sm shrink-0">🏐</span>}
+                    <span className="font-black italic uppercase text-white text-[11px] sm:text-base md:text-2xl tracking-tight truncate">
+                      {rightTeam.name}
+                    </span>
+                  </div>
+                  <div className="w-1.5 sm:w-2.5 bg-[#facc15] shrink-0" />
+                </div>
+
+                <div className="w-8 sm:w-16 shrink-0" />
+              </div>
+            </div>
+          );
+        })()}
+
+      {/* --- MARCADOR DIGITAL GENERAL = STAT SET (PANTALLA PÚBLICA COMPLETA) --- */}
+      {Boolean(match.tvSettings?.showDigitalScoreboard) &&
+        !activeTvSettings?.halftimeActive &&
+        !match.varChallenge?.isActive &&
+        !activeTvSettings?.roulette?.isVisibleOnTV &&
+        !replayActive && (() => {
+          const leftTeam = swapSides ? teamB : teamA;
+          const rightTeam = swapSides ? teamA : teamB;
+          const leftScore = swapSides ? match.scoreB : match.scoreA;
+          const rightScore = swapSides ? match.scoreA : match.scoreB;
+          const leftWins = swapSides ? winsB : winsA;
+          const rightWins = swapSides ? winsA : winsB;
+          const isServingLeft = match.servingTeamId === leftTeam.id;
+          const isServingRight = match.servingTeamId === rightTeam.id;
+
+          const currSet = match.sets[match.currentSet - 1] || {
+            history: [],
+            scoreA: match.scoreA,
+            scoreB: match.scoreB,
+          };
+          const setHistory = currSet.history || [];
+          const actsLeft = setHistory.filter((h) => h.teamId === leftTeam.id);
+          const actsRight = setHistory.filter((h) => h.teamId === rightTeam.id);
+
+          const attLeft = actsLeft.filter((h) => h.type === 'attack').length;
+          const attRight = actsRight.filter((h) => h.type === 'attack').length;
+          const blkLeft = actsLeft.filter((h) => h.type === 'block').length;
+          const blkRight = actsRight.filter((h) => h.type === 'block').length;
+          const aceLeft = actsLeft.filter((h) => h.type === 'ace').length;
+          const aceRight = actsRight.filter((h) => h.type === 'ace').length;
+          const errOppLeft = actsRight.filter((h) => h.type === 'opponent_error').length;
+          const errOppRight = actsLeft.filter((h) => h.type === 'opponent_error').length;
+
+          const setProb = calculateSetWinProbability({
+            scoreA: match.scoreA,
+            scoreB: match.scoreB,
+            currentSet: match.currentSet,
+            maxSets: match.config.maxSets,
+            pointsPerSet: match.config.pointsPerSet,
+            tieBreakPoints: match.config.tieBreakPoints,
+            servingTeamId: match.servingTeamId,
+            teamAId: teamA.id,
+            teamBId: teamB.id,
+            history: setHistory,
+          });
+          const probLeft = swapSides ? setProb.probB : setProb.probA;
+          const probRight = swapSides ? setProb.probA : setProb.probB;
+          const neededLeft = swapSides ? setProb.pointsNeededB : setProb.pointsNeededA;
+          const neededRight = swapSides ? setProb.pointsNeededA : setProb.pointsNeededB;
+
+          const statRows = [
+            { label: 'PUNTOS TOTALES', l: leftScore, r: rightScore, isTotal: true },
+            { label: 'ATAQUES EFECTIVOS', l: attLeft, r: attRight },
+            { label: 'BLOQUEOS DE PUNTO', l: blkLeft, r: blkRight },
+            { label: 'ACES (SAQUE)', l: aceLeft, r: aceRight },
+            { label: 'ERRORES DEL RIVAL', l: errOppLeft, r: errOppRight },
+          ];
+
+          const statusLabel =
+            match.status === 'playing'
+              ? 'En Vivo'
+              : match.status === 'warmup'
+              ? 'Calentamiento'
+              : match.status === 'finished_set'
+              ? 'Descanso entre sets'
+              : match.status === 'finished'
+              ? 'Partido Finalizado'
+              : 'Pausado';
+
+          return (
+            <div className={`fixed inset-0 z-[75] bg-[#060913] text-white flex flex-col justify-between p-3 sm:p-6 md:p-8 ${!isViewer && showUI ? 'pt-16 sm:pt-20' : ''} select-none overflow-y-auto animate-in fade-in duration-200 pointer-events-auto`}>
+              {/* Encabezado del torneo */}
+              <div className="w-full max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3 shrink-0">
+                <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
+                  {mainLogo ? (
+                    <img
+                      src={mainLogo}
+                      alt={tournament?.name || 'Torneo'}
+                      referrerPolicy="no-referrer"
+                      className="w-10 h-10 sm:w-12 sm:h-12 md:w-14 md:h-14 object-contain shrink-0"
+                    />
+                  ) : (
+                    <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-xl bg-slate-900 border border-white/15 flex items-center justify-center text-sm sm:text-lg font-black text-cyan-300 shrink-0">
+                      VBL
+                    </div>
+                  )}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="px-2 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/40 text-cyan-300 text-[9px] sm:text-[10px] font-black uppercase tracking-widest">
+                        STAT SET {match.currentSet}
+                      </span>
+                      <span className="text-[11px] sm:text-xs text-slate-400 font-mono">
+                        Set {match.currentSet}/{match.config?.maxSets || 3} · {statusLabel}
+                      </span>
+                    </div>
+                    <h1 className="text-sm sm:text-xl md:text-2xl font-black uppercase tracking-tight text-white truncate mt-0.5">
+                      {tournament?.name || 'Marcador Digital Stat Set'}
+                    </h1>
+                  </div>
+                </div>
+              </div>
+
+              {/* Cuerpo Principal: Stat Set Digital Scoreboard */}
+              <div className="w-full max-w-5xl mx-auto my-auto py-3 sm:py-5">
+                <div className="bg-gradient-to-b from-[#12173a] via-[#0b1026] to-[#060916] border-2 border-cyan-400/50 rounded-2xl sm:rounded-3xl overflow-hidden shadow-[0_0_70px_rgba(6,182,212,0.2)] p-3.5 sm:p-6 md:p-8 flex flex-col gap-4 sm:gap-5">
+                  {/* Cabecera Equipos + Marcador Gigante */}
+                  <div className="grid grid-cols-11 items-center gap-2 sm:gap-4">
+                    {/* Equipo Izquierdo */}
+                    <div className="col-span-4 flex flex-col sm:flex-row items-center sm:items-center gap-2 sm:gap-3.5 text-center sm:text-left min-w-0">
+                      <div className="w-12 h-12 sm:w-16 sm:h-16 md:w-20 md:h-20 bg-black/50 border-2 border-cyan-400/60 rounded-2xl p-1.5 flex items-center justify-center shrink-0 shadow-lg">
+                        {leftTeam.logoUrl ? (
+                          <img src={leftTeam.logoUrl} alt={leftTeam.name} className="w-full h-full object-contain" />
+                        ) : (
+                          <span className="text-lg sm:text-2xl font-black text-cyan-300">
+                            {leftTeam.name.substring(0, 3).toUpperCase()}
+                          </span>
+                        )}
+                      </div>
+                      <div className="min-w-0 w-full">
+                        <div className="text-xl sm:text-3xl md:text-4xl font-black italic text-white leading-none tracking-tight">
+                          {leftTeam.name.substring(0, 3).toUpperCase()}
+                        </div>
+                        <div className="text-[10px] sm:text-xs font-bold uppercase text-cyan-300 truncate mt-1">
+                          {leftTeam.name}
+                        </div>
+                        {isServingLeft && (
+                          <span className="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded bg-amber-400 text-slate-950 font-black text-[9px] uppercase">
+                            🏐 Saque
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Marcador Central + Sets */}
+                    <div className="col-span-3 flex flex-col items-center justify-center text-center">
+                      <div className="text-4xl sm:text-6xl md:text-7xl font-mono font-black tabular-nums tracking-tight text-white drop-shadow-[0_0_24px_rgba(255,255,255,0.35)] leading-none whitespace-nowrap">
+                        {leftScore} <span className="text-slate-500 text-2xl sm:text-4xl">-</span> {rightScore}
+                      </div>
+                      <div className="mt-2 px-3 py-1 rounded-full bg-white/10 border border-white/15 font-mono text-[10px] sm:text-xs font-black uppercase tracking-widest text-slate-200">
+                        SETS {leftWins} - {rightWins}
+                      </div>
+                    </div>
+
+                    {/* Equipo Derecho */}
+                    <div className="col-span-4 flex flex-col sm:flex-row-reverse items-center gap-2 sm:gap-3.5 text-center sm:text-right min-w-0">
+                      <div className="w-12 h-12 sm:w-16 sm:h-16 md:w-20 md:h-20 bg-black/50 border-2 border-rose-500/60 rounded-2xl p-1.5 flex items-center justify-center shrink-0 shadow-lg">
+                        {rightTeam.logoUrl ? (
+                          <img src={rightTeam.logoUrl} alt={rightTeam.name} className="w-full h-full object-contain" />
+                        ) : (
+                          <span className="text-lg sm:text-2xl font-black text-rose-300">
+                            {rightTeam.name.substring(0, 3).toUpperCase()}
+                          </span>
+                        )}
+                      </div>
+                      <div className="min-w-0 w-full">
+                        <div className="text-xl sm:text-3xl md:text-4xl font-black italic text-white leading-none tracking-tight">
+                          {rightTeam.name.substring(0, 3).toUpperCase()}
+                        </div>
+                        <div className="text-[10px] sm:text-xs font-bold uppercase text-rose-300 truncate mt-1">
+                          {rightTeam.name}
+                        </div>
+                        {isServingRight && (
+                          <span className="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded bg-amber-400 text-slate-950 font-black text-[9px] uppercase">
+                            🏐 Saque
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Parciales de Sets */}
+                  {sets.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      {sets.map((st, idx) => {
+                        const sL = swapSides ? st.scoreB : st.scoreA;
+                        const sR = swapSides ? st.scoreA : st.scoreB;
+                        const isCur = idx + 1 === match.currentSet && !matchEnded;
+                        return (
+                          <div
+                            key={idx}
+                            className={`px-3 py-1 rounded-lg font-mono text-xs sm:text-sm tabular-nums border ${
+                              isCur
+                                ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200 font-black'
+                                : 'bg-black/40 border-white/10 text-slate-300 font-bold'
+                            }`}
+                          >
+                            S{idx + 1}: {sL}-{sR}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Barra de Probabilidad en Vivo del Stat Set */}
+                  <div className="bg-black/50 border border-white/10 rounded-xl p-3 sm:p-4 shadow-inner">
+                    <div className="flex justify-between items-center text-[10px] sm:text-xs font-black uppercase tracking-wider mb-2 gap-2">
+                      <div className="flex items-center gap-1.5 text-cyan-300">
+                        <span className="text-lg sm:text-2xl font-mono tabular-nums">{probLeft}%</span>
+                        <span className="hidden sm:inline text-white/70">PROB. SET</span>
+                      </div>
+                      <div className="text-center text-[9px] sm:text-[11px] font-bold text-slate-400 uppercase tracking-widest">
+                        META {setProb.targetScore} PTS · FALTAN {neededLeft} vs {neededRight}
+                      </div>
+                      <div className="flex items-center gap-1.5 text-rose-400 flex-row-reverse">
+                        <span className="text-lg sm:text-2xl font-mono tabular-nums">{probRight}%</span>
+                        <span className="hidden sm:inline text-white/70">PROB. SET</span>
+                      </div>
+                    </div>
+                    <div className="w-full h-3 bg-black/80 rounded-full overflow-hidden flex border border-white/10">
+                      <div
+                        className="h-full bg-gradient-to-r from-cyan-500 to-blue-500 transition-all duration-700"
+                        style={{ width: `${probLeft}%` }}
+                      />
+                      <div
+                        className="h-full bg-gradient-to-r from-red-500 to-rose-500 transition-all duration-700"
+                        style={{ width: `${probRight}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Filas Comparativas Stat Set */}
+                  <div className="flex flex-col gap-2">
+                    {statRows.map((r, idx) => {
+                      const totalShare = r.l + r.r;
+                      const shareL = totalShare > 0 ? Math.round((r.l / totalShare) * 100) : 50;
+                      const shareR = 100 - shareL;
+                      const pctLeft = leftScore > 0 ? Math.round((r.l / leftScore) * 100) : 0;
+                      const pctRight = rightScore > 0 ? Math.round((r.r / rightScore) * 100) : 0;
+
+                      return (
+                        <div
+                          key={idx}
+                          className="flex items-center justify-between w-full bg-white/[0.04] border border-white/10 rounded-xl py-2 px-2.5 sm:px-4"
+                        >
+                          <div className="flex-1 flex justify-end items-center gap-2 sm:gap-3">
+                            {!r.isTotal && (
+                              <span className="hidden sm:inline text-[10px] text-cyan-300/90 font-mono font-bold bg-cyan-950/60 px-2 py-0.5 rounded border border-cyan-800/40">
+                                {pctLeft}% pts
+                              </span>
+                            )}
+                            <span className="text-lg sm:text-2xl font-mono font-black text-white tabular-nums">
+                              {r.l}
+                            </span>
+                            <div className="w-10 sm:w-28 h-2 bg-black/60 rounded-full overflow-hidden flex justify-end">
+                              <div
+                                className="h-full bg-gradient-to-l from-cyan-400 to-blue-600 rounded-full"
+                                style={{ width: `${shareL}%` }}
+                              />
+                            </div>
+                          </div>
+
+                          <div className="w-28 sm:w-48 text-center text-white/95 font-black tracking-wider text-[9px] sm:text-xs uppercase px-2 shrink-0">
+                            {r.label}
+                          </div>
+
+                          <div className="flex-1 flex justify-start items-center gap-2 sm:gap-3">
+                            <div className="w-10 sm:w-28 h-2 bg-black/60 rounded-full overflow-hidden flex justify-start">
+                              <div
+                                className="h-full bg-gradient-to-r from-rose-500 to-red-600 rounded-full"
+                                style={{ width: `${shareR}%` }}
+                              />
+                            </div>
+                            <span className="text-lg sm:text-2xl font-mono font-black text-white tabular-nums">
+                              {r.r}
+                            </span>
+                            {!r.isTotal && (
+                              <span className="hidden sm:inline text-[10px] text-rose-300/90 font-mono font-bold bg-rose-950/60 px-2 py-0.5 rounded border border-rose-800/40">
+                                {pctRight}% pts
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {(pointBanner || (matchEnded && winner)) && (
+                    <div
+                      className={`w-full py-2.5 px-4 rounded-xl text-center font-black text-xs sm:text-base uppercase tracking-widest ${
+                        matchEnded && winner
+                          ? 'bg-emerald-500 text-slate-950'
+                          : 'bg-amber-400 text-slate-950'
+                      }`}
+                    >
+                      {matchEnded && winner ? `Ganador Oficial: ${winner.name}` : pointBanner?.text}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Pie limpio */}
+              <div className="w-full max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2 text-[11px] sm:text-xs text-slate-500 border-t border-white/10 pt-2.5 shrink-0">
+                <span>Marcador Digital · Stat Set en Vivo</span>
+                <span className="font-mono tabular-nums">
+                  {leftTeam.name} vs {rightTeam.name}
+                </span>
+              </div>
+            </div>
+          );
+        })()}
 
       {/* --- RULETA EN VIVO EN PANTALLA TV (SINCRONIZADA POR CÓDIGO O LOCAL) --- */}
       {activeTvSettings?.roulette?.isVisibleOnTV && (

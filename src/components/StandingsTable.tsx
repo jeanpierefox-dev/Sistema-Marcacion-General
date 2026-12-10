@@ -93,17 +93,17 @@ export const StandingsTable: React.FC<StandingsTableProps> = ({ tournament }) =>
         <div key={groupName} className="mb-8">
             <h3 className="text-xl font-bold text-white uppercase italic tracking-tighter mb-4 border-l-4 border-vnl-accent pl-3">{groupName}</h3>
             <div className="overflow-x-auto rounded-xl border border-white/10 shadow-xl bg-corp-panel">
-              <table className="w-full text-sm text-left">
+              <table className="w-full text-xs sm:text-sm text-left">
                 <thead className="bg-black/40 text-slate-400 uppercase font-bold text-[10px] tracking-widest border-b border-white/10">
                   <tr>
-                    <th className="px-4 py-3 text-center">#</th>
-                    <th className="px-4 py-3">Equipo</th>
-                    <th className="px-4 py-3 text-center text-white">PTS</th>
-                    <th className="px-4 py-3 text-center">PJ</th>
-                    <th className="px-4 py-3 text-center text-green-400">PG</th>
-                    <th className="px-4 py-3 text-center text-red-400">PP</th>
-                    <th className="px-4 py-3 text-center">Sets</th>
-                    <th className="px-4 py-3 text-center">Ratio</th>
+                    <th className="px-2.5 sm:px-4 py-2.5 sm:py-3 text-center">#</th>
+                    <th className="px-2.5 sm:px-4 py-2.5 sm:py-3">Equipo</th>
+                    <th className="px-2.5 sm:px-4 py-2.5 sm:py-3 text-center text-white">PTS</th>
+                    <th className="px-2 sm:px-4 py-2.5 sm:py-3 text-center">PJ</th>
+                    <th className="px-2 sm:px-4 py-2.5 sm:py-3 text-center text-green-400">PG</th>
+                    <th className="px-2 sm:px-4 py-2.5 sm:py-3 text-center text-red-400">PP</th>
+                    <th className="px-2 sm:px-4 py-2.5 sm:py-3 text-center">Sets</th>
+                    <th className="px-2.5 sm:px-4 py-2.5 sm:py-3 text-center">Ratio</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/5">
@@ -114,17 +114,17 @@ export const StandingsTable: React.FC<StandingsTableProps> = ({ tournament }) =>
 
                     return (
                       <tr key={row.teamId} className="hover:bg-white/5 transition">
-                        <td className="px-4 py-3 text-center font-bold text-slate-500">{index + 1}</td>
-                        <td className="px-4 py-3 font-bold text-white flex items-center gap-3">
-                          {team.logoUrl ? <img src={team.logoUrl} className="w-6 h-6 object-contain" /> : <div className="w-6 h-6 bg-white/10 rounded-full flex items-center justify-center text-[10px]">{team.name[0]}</div>}
-                          {team.name}
+                        <td className="px-2.5 sm:px-4 py-2.5 sm:py-3 text-center font-bold text-slate-500 tabular-nums">{index + 1}</td>
+                        <td className="px-2.5 sm:px-4 py-2.5 sm:py-3 font-bold text-white flex items-center gap-2 sm:gap-3 min-w-[120px]">
+                          {team.logoUrl ? <img src={team.logoUrl} className="w-6 h-6 object-contain shrink-0" /> : <div className="w-6 h-6 bg-white/10 rounded-full flex items-center justify-center text-[10px] shrink-0">{team.name[0]}</div>}
+                          <span className="truncate">{team.name}</span>
                         </td>
-                        <td className="px-4 py-3 text-center font-black text-corp-accent text-lg">{row.points}</td>
-                        <td className="px-4 py-3 text-center font-mono">{row.played}</td>
-                        <td className="px-4 py-3 text-center font-mono text-green-500">{row.won}</td>
-                        <td className="px-4 py-3 text-center font-mono text-red-500">{row.lost}</td>
-                        <td className="px-4 py-3 text-center font-mono text-xs">{row.setsWon}-{row.setsLost}</td>
-                        <td className="px-4 py-3 text-center font-mono text-xs text-slate-400">{setRatio}</td>
+                        <td className="px-2.5 sm:px-4 py-2.5 sm:py-3 text-center font-black text-corp-accent text-base sm:text-lg tabular-nums">{row.points}</td>
+                        <td className="px-2 sm:px-4 py-2.5 sm:py-3 text-center font-mono tabular-nums">{row.played}</td>
+                        <td className="px-2 sm:px-4 py-2.5 sm:py-3 text-center font-mono text-green-500 tabular-nums">{row.won}</td>
+                        <td className="px-2 sm:px-4 py-2.5 sm:py-3 text-center font-mono text-red-500 tabular-nums">{row.lost}</td>
+                        <td className="px-2 sm:px-4 py-2.5 sm:py-3 text-center font-mono text-xs tabular-nums whitespace-nowrap">{row.setsWon}-{row.setsLost}</td>
+                        <td className="px-2.5 sm:px-4 py-2.5 sm:py-3 text-center font-mono text-xs text-slate-400 tabular-nums">{setRatio}</td>
                       </tr>
                     );
                   })}

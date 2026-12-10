@@ -19,14 +19,13 @@ import { ImageSelectorModal } from './components/ImageSelectorModal';
 import { 
   Tournament, Team, LiveMatchState, 
   Player, PlayerRole, MatchSet, RequestItem, User, MatchConfig,
-  RouletteState, SyncedScoreboardPayload
+  RouletteState
 } from './types';
 import { generateSmartFixture, generateBasicFixture } from './services/geminiService';
 import { 
   initCloud, syncData, pushData, loadConfig, checkForSyncLink, resetCloudData,
   sanitizeSyncCode, extractSyncCodeFromUrl, isHttpUrl, getShareableOrigins,
-  generateShortSyncCode, publishScoreSync, subscribeScoreSync,
-  onScoreHostPeerId, getActiveScoreHostPeerId,
+  generateShortSyncCode,
   publishRouletteSync, subscribeRouletteSync, fetchExternalRouletteData
 } from './services/cloud';
 
@@ -66,7 +65,7 @@ export const App: React.FC = () => {
   // --- STATE ---
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   
-  // Check for 'view', 'var', 'syncScore', or 'ruleta' params in URL on mount
+  // Check for 'view', 'var', or 'ruleta' params in URL on mount
   useEffect(() => {
       const params = new URLSearchParams(window.location.search);
       const hashStr = window.location.hash || '';
@@ -81,17 +80,10 @@ export const App: React.FC = () => {
           setIsTransmitterMode(true);
       }
       const hashRuleta = hashStr.match(/(?:ruleta|roulette)=([^&]+)/i)?.[1] || '';
-      const hashScore = hashStr.match(/(?:syncScore|scoreCode|marcador)=([^&]+)/i)?.[1] || '';
       const hashGeneric = hashStr.match(/(?:^#|&)(?:sync|code)=([^&]+)/i)?.[1] || '';
 
       const rawRuleta = params.get('ruleta') || params.get('roulette') || hashRuleta;
-      const rawScore = params.get('syncScore') || params.get('scoreCode') || params.get('marcador') || hashScore;
       const rawGeneric = params.get('sync') || params.get('code') || hashGeneric;
-      const rawHost = params.get('host') || params.get('p') || params.get('hostPeer') || hashStr.match(/(?:^#|&)(?:host|p|hostPeer)=([^&]+)/i)?.[1] || '';
-
-      if (rawHost) {
-          try { setSyncedScoreHostHint(decodeURIComponent(rawHost)); } catch { setSyncedScoreHostHint(rawHost); }
-      }
 
       if (rawRuleta) {
           const clean = extractSyncCodeFromUrl(rawRuleta) || sanitizeSyncCode(rawRuleta);
@@ -99,19 +91,11 @@ export const App: React.FC = () => {
               setSyncedRouletteViewCode(clean);
               setRouletteCodeInput(clean);
           }
-      }
-      if (rawScore) {
-          const clean = extractSyncCodeFromUrl(rawScore) || sanitizeSyncCode(rawScore);
-          if (clean) setSyncedScoreViewCode(clean);
-      } else if (!rawRuleta && rawGeneric) {
+      } else if (rawGeneric) {
           const clean = extractSyncCodeFromUrl(rawGeneric) || sanitizeSyncCode(rawGeneric);
-          if (clean) {
-              if (clean.startsWith('RUL-')) {
-                  setSyncedRouletteViewCode(clean);
-                  setRouletteCodeInput(clean);
-              } else {
-                  setSyncedScoreViewCode(clean);
-              }
+          if (clean && clean.startsWith('RUL-')) {
+              setSyncedRouletteViewCode(clean);
+              setRouletteCodeInput(clean);
           }
       }
   }, []);
@@ -179,6 +163,7 @@ export const App: React.FC = () => {
       startDate: new Date().toISOString().split('T')[0],
       endDate: new Date(Date.now() + 30*24*60*60*1000).toISOString().split('T')[0],
       logoUrl: '',
+      secondaryLogoUrl: '',
       matchDays: [] as string[],
       format: 'LEAGUE' as 'LEAGUE' | 'GROUPS' | 'KNOCKOUT_4',
       knockout: 'SEMIS' as 'SEMIS' | 'FINAL' | 'NONE'
@@ -192,15 +177,6 @@ export const App: React.FC = () => {
   const [refereeRotationTab, setRefereeRotationTab] = useState<'both' | 'teamA' | 'teamB'>('both');
   const [refereePreviewMatch, setRefereePreviewMatch] = useState<{ teamA: Team; teamB: Team; rotationA: Player[]; rotationB: Player[]; servingTeamId?: string } | null>(null);
   const [mobileMatchTab, setMobileMatchTab] = useState<'scoring' | 'tv' | 'courts'>('scoring');
-  const [showScoreSyncModal, setShowScoreSyncModal] = useState(false);
-  const [syncedScoreViewCode, setSyncedScoreViewCode] = useState<string | null>(null);
-  const [syncedScoreHostHint, setSyncedScoreHostHint] = useState<string>('');
-  const [scoreHostPeerId, setScoreHostPeerId] = useState<string>('');
-  const [syncedScorePayload, setSyncedScorePayload] = useState<SyncedScoreboardPayload | null>(null);
-  const [scoreSyncStatus, setScoreSyncStatus] = useState<{ ok: boolean; at: string; error?: string } | null>(null);
-  const [customScoreCodeInput, setCustomScoreCodeInput] = useState('');
-  const [scoreWebhookInput, setScoreWebhookInput] = useState('');
-  const [copiedSyncToast, setCopiedSyncToast] = useState<string | null>(null);
   const [showRouletteModal, setShowRouletteModal] = useState(false);
   const [showRouletteCrop, setShowRouletteCrop] = useState(false);
   const [syncedRouletteViewCode, setSyncedRouletteViewCode] = useState<string | null>(null);
@@ -235,7 +211,9 @@ export const App: React.FC = () => {
   const [newTeamColor, setNewTeamColor] = useState('#1e3a8a');
   const [editingTeamId, setEditingTeamId] = useState<string | null>(null);
   const [showTeamLogoModal, setShowTeamLogoModal] = useState(false);
-  const [showTourneyLogoModal, setShowTourneyLogoModal] = useState(false);
+  const [tourneyLogoPickerTarget, setTourneyLogoPickerTarget] = useState<
+    null | 'create_primary' | 'create_secondary' | 'edit_primary' | 'edit_secondary' | 'live_secondary'
+  >(null);
 
   // Auto-Start Countdown State
   const [nextSetCountdown, setNextSetCountdown] = useState<number | null>(null);
@@ -350,39 +328,6 @@ export const App: React.FC = () => {
       return () => { unsubUsers(); unsubTeams(); unsubTourneys(); unsubLive(); };
   }, [isCloudConnected]);
 
-  // --- TRACK ACTIVE SCOREBOARD P2P HOST ID ---
-  useEffect(() => {
-      const activeCode = liveMatch?.tvSettings?.scoreSyncCode || '';
-      if (!activeCode || !liveMatch?.tvSettings?.scoreSyncActive) {
-          setScoreHostPeerId('');
-          return;
-      }
-      const existing = getActiveScoreHostPeerId(activeCode);
-      if (existing) setScoreHostPeerId(existing);
-      return onScoreHostPeerId(activeCode, (hostId) => {
-          if (hostId) setScoreHostPeerId(hostId);
-      });
-  }, [liveMatch?.tvSettings?.scoreSyncCode, liveMatch?.tvSettings?.scoreSyncActive]);
-
-  // --- STANDALONE SYNCED SCOREBOARD SUBSCRIBER ---
-  useEffect(() => {
-      if (!syncedScoreViewCode) {
-          setSyncedScorePayload(null);
-          return;
-      }
-      const unsub = subscribeScoreSync<SyncedScoreboardPayload>(syncedScoreViewCode, (data) => {
-          if (data) {
-              setSyncedScorePayload(data);
-              try {
-                  if (window.parent && window.parent !== window) {
-                      window.parent.postMessage({ type: 'JSPORT_SCOREBOARD_UPDATE', ...data }, '*');
-                  }
-              } catch {}
-          }
-      }, syncedScoreHostHint || undefined);
-      return () => unsub();
-  }, [syncedScoreViewCode, syncedScoreHostHint]);
-
   // --- STANDALONE SYNCED ROULETTE SUBSCRIBER ---
   useEffect(() => {
       if (!syncedRouletteViewCode) {
@@ -394,99 +339,6 @@ export const App: React.FC = () => {
       });
       return () => unsub();
   }, [syncedRouletteViewCode]);
-
-  // Helper to build scoreboard sync payload reliably with fallback teams
-  const buildScoreSyncPayload = (match: LiveMatchState, code: string): SyncedScoreboardPayload => {
-      const fixture = activeTournament?.fixtures?.find(f => f.id === match.matchId);
-      const allKnownTeams = [...(activeTournament?.teams || []), ...registeredTeams];
-      const tA = allKnownTeams.find(t => t.id === fixture?.teamAId) || {
-          id: fixture?.teamAId || 'A',
-          name: 'Equipo A',
-          logoUrl: '',
-          color: '#06b6d4',
-      };
-      const tB = allKnownTeams.find(t => t.id === fixture?.teamBId) || {
-          id: fixture?.teamBId || 'B',
-          name: 'Equipo B',
-          logoUrl: '',
-          color: '#f43f5e',
-      };
-
-      let setsWonA = 0;
-      let setsWonB = 0;
-      (match.sets || []).forEach((s, idx) => {
-          if (idx + 1 < match.currentSet || match.status === 'finished') {
-              if (s.scoreA > s.scoreB) setsWonA++;
-              else if (s.scoreB > s.scoreA) setsWonB++;
-          }
-      });
-
-      return {
-          code,
-          matchId: match.matchId,
-          tournamentName: activeTournament?.name || 'Marcador Oficial en Vivo',
-          tournamentLogo: activeTournament?.logoUrl,
-          currentSet: match.currentSet,
-          status: match.status,
-          scoreA: match.scoreA,
-          scoreB: match.scoreB,
-          setsWonA,
-          setsWonB,
-          sets: (match.sets || []).map(s => ({ scoreA: s.scoreA, scoreB: s.scoreB })),
-          servingTeamId: match.servingTeamId,
-          timeoutsA: match.timeoutsA,
-          timeoutsB: match.timeoutsB,
-          substitutionsA: match.substitutionsA,
-          substitutionsB: match.substitutionsB,
-          teamA: { id: tA.id, name: tA.name, logoUrl: tA.logoUrl, color: tA.color },
-          teamB: { id: tB.id, name: tB.name, logoUrl: tB.logoUrl, color: tB.color },
-          swapSides,
-          updatedAt: Date.now(),
-      };
-  };
-
-  // --- AUTO-PUBLISH SCOREBOARD DATA TO SYNC CODE (ONLY SCORING DATA) ---
-  useEffect(() => {
-      const code = liveMatch?.tvSettings?.scoreSyncCode;
-      const isActive = liveMatch?.tvSettings?.scoreSyncActive;
-      if (!liveMatch || !isActive || !code) return;
-
-      const payload = buildScoreSyncPayload(liveMatch, code);
-      let cancelled = false;
-      publishScoreSync(code, payload, liveMatch.tvSettings?.scoreWebhookUrl)
-          .then((res) => {
-              if (!cancelled) {
-                  setScoreSyncStatus({ ok: res.ok, at: new Date().toLocaleTimeString(), error: res.error });
-              }
-          })
-          .catch((err: any) => {
-              if (!cancelled) {
-                  setScoreSyncStatus({ ok: false, at: new Date().toLocaleTimeString(), error: err?.message || 'Error de conexión' });
-              }
-          });
-      return () => { cancelled = true; };
-  }, [
-      liveMatch?.matchId,
-      liveMatch?.currentSet,
-      liveMatch?.status,
-      liveMatch?.scoreA,
-      liveMatch?.scoreB,
-      liveMatch?.servingTeamId,
-      liveMatch?.timeoutsA,
-      liveMatch?.timeoutsB,
-      liveMatch?.substitutionsA,
-      liveMatch?.substitutionsB,
-      liveMatch?.sets,
-      liveMatch?.tvSettings?.scoreSyncActive,
-      liveMatch?.tvSettings?.scoreSyncCode,
-      liveMatch?.tvSettings?.scoreWebhookUrl,
-      activeTournament?.id,
-      activeTournament?.name,
-      activeTournament?.logoUrl,
-      activeTournament?.teams,
-      registeredTeams,
-      swapSides,
-  ]);
 
   // --- EXTERNAL ROULETTE SYNC SUBSCRIBER ---
   const activeRouletteSyncCode = liveMatch?.tvSettings?.roulette?.syncCode || '';
@@ -948,6 +800,8 @@ export const App: React.FC = () => {
               ownerId: currentUser.id, 
               name: newTourneyData.name,
               logoUrl: newTourneyData.logoUrl,
+              secondaryLogoUrl: newTourneyData.secondaryLogoUrl || undefined,
+              emphasisLogos: [newTourneyData.logoUrl, newTourneyData.secondaryLogoUrl].filter(Boolean),
               startDate: newTourneyData.startDate,
               endDate: newTourneyData.endDate,
               teams: tournamentTeams,
@@ -965,6 +819,7 @@ export const App: React.FC = () => {
                 startDate: new Date().toISOString().split('T')[0],
                 endDate: new Date(Date.now() + 30*24*60*60*1000).toISOString().split('T')[0],
                 logoUrl: '',
+                secondaryLogoUrl: '',
                 matchDays: [],
                 format: 'LEAGUE',
                 knockout: 'SEMIS'
@@ -1634,10 +1489,37 @@ export const App: React.FC = () => {
       startDate: '',
       endDate: '',
       logoUrl: '',
+      secondaryLogoUrl: '',
       matchDays: [] as string[],
       format: 'LEAGUE' as 'LEAGUE' | 'GROUPS',
       knockout: 'SEMIS' as 'SEMIS' | 'FINAL' | 'NONE'
   });
+
+  const getEmphasisLogosList = (tourney?: Tournament | null, matchObj?: LiveMatchState | null): string[] => {
+      const candidates = [
+          tourney?.logoUrl,
+          tourney?.secondaryLogoUrl,
+          ...(tourney?.emphasisLogos || []),
+          ...(matchObj?.tvSettings?.emphasisLogos || []),
+      ].filter((u): u is string => Boolean(u && typeof u === 'string'));
+      return Array.from(new Set(candidates));
+  };
+
+  const handleCycleEmphasisLogo = () => {
+      if (!liveMatch) return;
+      const logos = getEmphasisLogosList(activeTournament, liveMatch);
+      const count = logos.length;
+      const nextIdx = count > 1 ? ((liveMatch.tvSettings?.activeEmphasisLogoIndex || 0) + 1) % count : 0;
+      updateLiveMatch(prev => prev ? {
+          ...prev,
+          tvSettings: {
+              ...(prev.tvSettings || { style: 'horizontal' }),
+              activeEmphasisLogoIndex: nextIdx,
+              emphasisLogos: logos,
+              triggerInLogoTransition: Date.now(),
+          },
+      } : null);
+  };
 
   const handleOpenEditTournament = () => {
       if (!activeTournament) return;
@@ -1647,7 +1529,8 @@ export const App: React.FC = () => {
           startDate: activeTournament.startDate,
           endDate: activeTournament.endDate,
           logoUrl: activeTournament.logoUrl || '',
-          matchDays: [], // We don't store matchDays in Tournament yet, so we reset or need to persist it if we want to edit. For now, reset.
+          secondaryLogoUrl: activeTournament.secondaryLogoUrl || activeTournament.emphasisLogos?.[1] || '',
+          matchDays: [],
           format: activeTournament.format || 'LEAGUE',
           knockout: activeTournament.knockout || 'SEMIS'
       });
@@ -1699,6 +1582,8 @@ export const App: React.FC = () => {
           startDate: editTourneyData.startDate,
           endDate: editTourneyData.endDate,
           logoUrl: editTourneyData.logoUrl,
+          secondaryLogoUrl: editTourneyData.secondaryLogoUrl || undefined,
+          emphasisLogos: [editTourneyData.logoUrl, editTourneyData.secondaryLogoUrl].filter(Boolean),
           format: editTourneyData.format,
           knockout: editTourneyData.knockout,
           // Only update groups/fixtures if structure changed, otherwise keep existing
@@ -1726,182 +1611,6 @@ export const App: React.FC = () => {
           <VARTransmitter 
             onExit={() => setIsTransmitterMode(false)}
           />
-      );
-  }
-
-  // --- STANDALONE SYNCHRONIZED SCOREBOARD VIEW (SOLO EL MARCADOR NADA MÁS) ---
-  if (syncedScoreViewCode) {
-      const s = syncedScorePayload;
-      const exitSyncedView = () => {
-          setSyncedScoreViewCode(null);
-          if (
-              window.location.search.includes('syncScore') ||
-              window.location.search.includes('scoreCode') ||
-              window.location.search.includes('marcador') ||
-              window.location.search.includes('sync') ||
-              window.location.search.includes('code')
-          ) {
-              window.history.replaceState({}, '', window.location.pathname);
-          }
-      };
-
-      const openedViaUrl =
-          typeof window !== 'undefined' &&
-          (window.location.search.includes('syncScore') ||
-              window.location.search.includes('scoreCode') ||
-              window.location.search.includes('marcador'));
-
-      if (!s) {
-          return (
-              <div className="min-h-screen w-full bg-[#060913] text-white flex items-center justify-center p-4 relative select-none">
-                  {!openedViaUrl && (
-                      <button
-                          type="button"
-                          onClick={exitSyncedView}
-                          className="fixed top-3 right-3 z-20 w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white text-xs font-bold flex items-center justify-center"
-                          title="Cerrar"
-                      >
-                          ✕
-                      </button>
-                  )}
-                  <div className="bg-slate-900/80 border border-cyan-500/30 rounded-2xl px-8 py-6 text-center space-y-2 max-w-md w-full">
-                      <div className="text-2xl font-mono font-black text-cyan-400 tracking-widest">{syncedScoreViewCode}</div>
-                      <p className="text-xs text-slate-400 font-bold uppercase tracking-wider">Conectando marcador...</p>
-                  </div>
-              </div>
-          );
-      }
-
-      const leftTeam = s.swapSides ? s.teamB : s.teamA;
-      const rightTeam = s.swapSides ? s.teamA : s.teamB;
-      const leftScore = s.swapSides ? s.scoreB : s.scoreA;
-      const rightScore = s.swapSides ? s.scoreA : s.scoreB;
-      const leftSets = s.swapSides ? s.setsWonB : s.setsWonA;
-      const rightSets = s.swapSides ? s.setsWonA : s.setsWonB;
-      const leftTimeouts = s.swapSides ? s.timeoutsB : s.timeoutsA;
-      const rightTimeouts = s.swapSides ? s.timeoutsA : s.timeoutsB;
-      const leftSubs = s.swapSides ? s.substitutionsB : s.substitutionsA;
-      const rightSubs = s.swapSides ? s.substitutionsA : s.substitutionsB;
-      const isServingLeft = s.servingTeamId === leftTeam.id;
-      const isServingRight = s.servingTeamId === rightTeam.id;
-
-      return (
-          <div className="min-h-screen w-full bg-[#060913] text-white flex items-center justify-center p-3 sm:p-6 relative select-none overflow-hidden">
-              {!openedViaUrl && (
-                  <button
-                      type="button"
-                      onClick={exitSyncedView}
-                      className="fixed top-3 right-3 z-20 w-9 h-9 rounded-full bg-white/10 hover:bg-white/25 text-white text-xs font-bold flex items-center justify-center"
-                      title="Cerrar"
-                  >
-                      ✕
-                  </button>
-              )}
-
-              <div className="w-full max-w-5xl bg-[#0b1222] border border-white/15 rounded-3xl shadow-2xl overflow-hidden">
-                  <div className="grid grid-cols-1 md:grid-cols-11 items-stretch">
-                      {/* Equipo Izquierdo */}
-                      <div className="md:col-span-4 p-5 sm:p-7 flex flex-col justify-between relative bg-slate-900/60">
-                          <div className="h-1.5 w-full absolute top-0 left-0 right-0" style={{ backgroundColor: leftTeam.color || '#06b6d4' }} />
-                          <div className="flex items-center gap-3 pt-1">
-                              {leftTeam.logoUrl ? (
-                                  <img
-                                      src={leftTeam.logoUrl}
-                                      alt={leftTeam.name}
-                                      referrerPolicy="no-referrer"
-                                      className="w-12 h-12 sm:w-16 sm:h-16 object-contain shrink-0"
-                                  />
-                              ) : (
-                                  <div
-                                      className="w-12 h-12 sm:w-16 sm:h-16 rounded-xl flex items-center justify-center text-xl font-black shrink-0 border border-white/15"
-                                      style={{ backgroundColor: leftTeam.color || '#06b6d4' }}
-                                  >
-                                      {(leftTeam.name || 'A').slice(0, 2).toUpperCase()}
-                                  </div>
-                              )}
-                              <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-2">
-                                      <h2 className="text-lg sm:text-2xl font-black uppercase tracking-tight truncate">{leftTeam.name}</h2>
-                                      {isServingLeft && <span className="w-3 h-3 rounded-full bg-amber-400 shrink-0 shadow-[0_0_10px_rgba(251,191,36,0.9)]" />}
-                                  </div>
-                                  <div className="text-[11px] text-slate-400 font-bold uppercase tracking-wider mt-0.5">
-                                      Sets: <span className="text-white">{leftSets}</span> · T: {leftTimeouts}/2 · C: {leftSubs}/6
-                                  </div>
-                              </div>
-                          </div>
-                          <div className="text-center my-4">
-                              <span className="text-7xl sm:text-8xl md:text-9xl font-black tabular-nums leading-none tracking-tight">
-                                  {leftScore}
-                              </span>
-                          </div>
-                      </div>
-
-                      {/* Centro: Set & Marcador de Sets */}
-                      <div className="md:col-span-3 px-4 py-5 bg-black/50 border-y md:border-y-0 md:border-x border-white/10 flex flex-col items-center justify-center gap-3 text-center">
-                          <div className="text-xs font-black uppercase tracking-widest text-cyan-300">
-                              SET {s.currentSet}
-                          </div>
-                          <div className="flex items-center gap-4">
-                              <span className="text-4xl sm:text-5xl font-black tabular-nums text-white">{leftSets}</span>
-                              <span className="text-xl font-black text-slate-500">-</span>
-                              <span className="text-4xl sm:text-5xl font-black tabular-nums text-white">{rightSets}</span>
-                          </div>
-                          {Array.isArray(s.sets) && s.sets.length > 0 && (
-                              <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
-                                  {s.sets.map((st, idx) => (
-                                      <span
-                                          key={idx}
-                                          className={`px-2 py-0.5 rounded text-[11px] font-mono font-bold border ${
-                                              idx + 1 === s.currentSet
-                                                  ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
-                                                  : 'bg-white/5 border-white/10 text-slate-300'
-                                          }`}
-                                      >
-                                          {s.swapSides ? `${st.scoreB}-${st.scoreA}` : `${st.scoreA}-${st.scoreB}`}
-                                      </span>
-                                  ))}
-                              </div>
-                          )}
-                      </div>
-
-                      {/* Equipo Derecho */}
-                      <div className="md:col-span-4 p-5 sm:p-7 flex flex-col justify-between relative bg-slate-900/60">
-                          <div className="h-1.5 w-full absolute top-0 left-0 right-0" style={{ backgroundColor: rightTeam.color || '#f43f5e' }} />
-                          <div className="flex items-center justify-end gap-3 pt-1 text-right">
-                              <div className="min-w-0 flex-1">
-                                  <div className="flex items-center justify-end gap-2">
-                                      {isServingRight && <span className="w-3 h-3 rounded-full bg-amber-400 shrink-0 shadow-[0_0_10px_rgba(251,191,36,0.9)]" />}
-                                      <h2 className="text-lg sm:text-2xl font-black uppercase tracking-tight truncate">{rightTeam.name}</h2>
-                                  </div>
-                                  <div className="text-[11px] text-slate-400 font-bold uppercase tracking-wider mt-0.5">
-                                      Sets: <span className="text-white">{rightSets}</span> · T: {rightTimeouts}/2 · C: {rightSubs}/6
-                                  </div>
-                              </div>
-                              {rightTeam.logoUrl ? (
-                                  <img
-                                      src={rightTeam.logoUrl}
-                                      alt={rightTeam.name}
-                                      referrerPolicy="no-referrer"
-                                      className="w-12 h-12 sm:w-16 sm:h-16 object-contain shrink-0"
-                                  />
-                              ) : (
-                                  <div
-                                      className="w-12 h-12 sm:w-16 sm:h-16 rounded-xl flex items-center justify-center text-xl font-black shrink-0 border border-white/15"
-                                      style={{ backgroundColor: rightTeam.color || '#f43f5e' }}
-                                  >
-                                      {(rightTeam.name || 'B').slice(0, 2).toUpperCase()}
-                                  </div>
-                              )}
-                          </div>
-                          <div className="text-center my-4">
-                              <span className="text-7xl sm:text-8xl md:text-9xl font-black tabular-nums leading-none tracking-tight">
-                                  {rightScore}
-                              </span>
-                          </div>
-                      </div>
-                  </div>
-              </div>
-          </div>
       );
   }
 
@@ -2066,10 +1775,7 @@ export const App: React.FC = () => {
             showScoreboard={liveMatch.showScoreboard}
             isCloudConnected={isCloudConnected}
             onUpdateMatch={(updates: Partial<LiveMatchState>) => {
-              if (!liveMatch) return;
-              const updatedMatch = { ...liveMatch, ...updates };
-              setLiveMatch(updatedMatch);
-              pushData('liveMatch', updatedMatch);
+              updateLiveMatch(prev => prev ? { ...prev, ...updates } : null);
             }}
             onPoint={handlePoint}
             onSubtractPoint={handleSubtractPoint}
@@ -2139,30 +1845,30 @@ export const App: React.FC = () => {
       
       {/* 1. HOME VIEW */}
       {currentView === 'home' && (
-         <div className="flex flex-col items-center justify-center min-h-[60vh] text-center space-y-8 animate-in fade-in zoom-in-95 duration-500">
+         <div className="flex flex-col items-center justify-center min-h-[60vh] text-center space-y-6 sm:space-y-8 animate-in fade-in zoom-in-95 duration-500 px-1">
              <div className="relative">
                  <div className="absolute -inset-4 bg-gradient-to-r from-blue-600 to-vnl-accent opacity-20 blur-xl rounded-full"></div>
-                 <h1 className="relative text-5xl md:text-7xl font-black text-white italic tracking-tighter">
+                 <h1 className="relative text-4xl sm:text-5xl md:text-7xl font-black text-white italic tracking-tighter">
                      JSPORT <span className="text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-cyan-300">MANAGER</span>
                  </h1>
              </div>
              
-             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 w-full max-w-2xl">
-                 <button onClick={() => setCurrentView('lobby')} className="bg-corp-panel hover:bg-white/5 border border-white/10 p-6 rounded-xl group transition duration-300">
-                     <span className="text-4xl mb-2 block group-hover:scale-110 transition">🏆</span>
-                     <h3 className="text-xl font-bold text-white uppercase italic">Torneos</h3>
-                     <p className="text-sm text-slate-500 mt-1">Gestionar campeonatos y fixtures</p>
+             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4 w-full max-w-2xl">
+                 <button onClick={() => setCurrentView('lobby')} className="bg-corp-panel hover:bg-white/5 border border-white/10 p-5 sm:p-6 rounded-xl group transition duration-300 min-h-[110px]">
+                     <span className="text-3xl sm:text-4xl mb-2 block group-hover:scale-110 transition">🏆</span>
+                     <h3 className="text-lg sm:text-xl font-bold text-white uppercase italic">Torneos</h3>
+                     <p className="text-xs sm:text-sm text-slate-500 mt-1">Gestionar campeonatos y fixtures</p>
                  </button>
-                 <button onClick={() => setCurrentView('teams')} className="bg-corp-panel hover:bg-white/5 border border-white/10 p-6 rounded-xl group transition duration-300">
-                     <span className="text-4xl mb-2 block group-hover:scale-110 transition">👥</span>
-                     <h3 className="text-xl font-bold text-white uppercase italic">Equipos</h3>
-                     <p className="text-sm text-slate-500 mt-1">Administrar plantillas y jugadores</p>
+                 <button onClick={() => setCurrentView('teams')} className="bg-corp-panel hover:bg-white/5 border border-white/10 p-5 sm:p-6 rounded-xl group transition duration-300 min-h-[110px]">
+                     <span className="text-3xl sm:text-4xl mb-2 block group-hover:scale-110 transition">👥</span>
+                     <h3 className="text-lg sm:text-xl font-bold text-white uppercase italic">Equipos</h3>
+                     <p className="text-xs sm:text-sm text-slate-500 mt-1">Administrar plantillas y jugadores</p>
                  </button>
                  {isAdmin && (
-                    <button onClick={() => setCurrentView('users')} className="bg-corp-panel hover:bg-white/5 border border-white/10 p-6 rounded-xl group transition duration-300 md:col-span-2">
-                        <span className="text-4xl mb-2 block group-hover:scale-110 transition">⚙️</span>
-                        <h3 className="text-xl font-bold text-white uppercase italic">Administración</h3>
-                        <p className="text-sm text-slate-500 mt-1">Usuarios y Configuración del Sistema</p>
+                    <button onClick={() => setCurrentView('users')} className="bg-corp-panel hover:bg-white/5 border border-white/10 p-5 sm:p-6 rounded-xl group transition duration-300 md:col-span-2 min-h-[100px]">
+                        <span className="text-3xl sm:text-4xl mb-2 block group-hover:scale-110 transition">⚙️</span>
+                        <h3 className="text-lg sm:text-xl font-bold text-white uppercase italic">Administración</h3>
+                        <p className="text-xs sm:text-sm text-slate-500 mt-1">Usuarios y Configuración del Sistema</p>
                     </button>
                  )}
              </div>
@@ -2171,25 +1877,28 @@ export const App: React.FC = () => {
 
       {/* 2. LOBBY VIEW (Tournaments List) */}
       {currentView === 'lobby' && (
-          <div className="space-y-6 animate-in slide-in-from-right-4">
-              <div className="flex justify-between items-center">
-                  <h2 className="text-3xl font-black text-white uppercase italic tracking-tighter">Torneos <span className="text-vnl-accent">Activos</span></h2>
+          <div className="space-y-5 sm:space-y-6 animate-in slide-in-from-right-4">
+              <div className="flex flex-wrap justify-between items-center gap-3">
+                  <h2 className="text-2xl sm:text-3xl font-black text-white uppercase italic tracking-tighter">Torneos <span className="text-vnl-accent">Activos</span></h2>
                   {isAdmin && (
-                      <button onClick={() => setShowCreateTourneyModal(true)} className="bg-vnl-accent hover:bg-cyan-400 text-black font-black px-6 py-3 rounded shadow-[0_0_15px_rgba(6,182,212,0.3)] transition uppercase text-xs tracking-widest">
+                      <button onClick={() => setShowCreateTourneyModal(true)} className="bg-vnl-accent hover:bg-cyan-400 text-black font-black px-4 sm:px-6 py-3 rounded-xl shadow-[0_0_15px_rgba(6,182,212,0.3)] transition uppercase text-xs tracking-widest min-h-[44px]">
                           + Nuevo Torneo
                       </button>
                   )}
               </div>
               
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
                   {tournaments.map(t => (
                       <div key={t.id} className="relative group">
                           <div onClick={() => { setActiveTournamentId(t.id); setCurrentView('dashboard'); }} className="bg-corp-panel border border-white/10 rounded-xl overflow-hidden hover:border-vnl-accent/50 transition cursor-pointer h-full">
-                              <div className="h-32 bg-gradient-to-br from-blue-900/40 to-black relative flex items-center justify-center p-4">
-                                  {t.logoUrl ? <img src={t.logoUrl} className="h-full w-full object-contain drop-shadow-lg group-hover:scale-110 transition duration-500" /> : <span className="text-6xl group-hover:scale-110 transition duration-500">🏆</span>}
+                              <div className="h-28 sm:h-32 bg-gradient-to-br from-blue-900/40 to-black relative flex items-center justify-center p-4 gap-3">
+                                  {t.logoUrl ? <img src={t.logoUrl} className="h-full max-w-[60%] object-contain drop-shadow-lg group-hover:scale-105 transition duration-500" /> : <span className="text-5xl group-hover:scale-110 transition duration-500">🏆</span>}
+                                  {t.secondaryLogoUrl && (
+                                    <img src={t.secondaryLogoUrl} className="h-12 w-12 object-contain" alt="Logo Énfasis" />
+                                  )}
                               </div>
                               <div className="p-4">
-                                  <h3 className="text-xl font-black text-white uppercase italic tracking-tight">{t.name}</h3>
+                                  <h3 className="text-lg sm:text-xl font-black text-white uppercase italic tracking-tight truncate">{t.name}</h3>
                                   <p className="text-xs text-slate-400 font-bold uppercase mt-1">{t.teams.length} Equipos • {t.fixtures?.length || 0} Partidos</p>
                                   <div className="mt-4 flex justify-between items-center">
                                       <span className="text-[10px] bg-white/10 px-2 py-1 rounded text-slate-300">{new Date(t.startDate).toLocaleDateString()}</span>
@@ -2198,7 +1907,7 @@ export const App: React.FC = () => {
                               </div>
                           </div>
                           {isAdmin && (
-                              <button onClick={(e) => { e.stopPropagation(); handleDeleteTournament(t.id); }} className="absolute top-2 right-2 bg-red-600/80 hover:bg-red-500 text-white w-8 h-8 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 transition z-10 shadow-lg" title="Eliminar torneo">
+                              <button onClick={(e) => { e.stopPropagation(); handleDeleteTournament(t.id); }} className="absolute top-2 right-2 bg-red-600/85 hover:bg-red-500 text-white w-9 h-9 rounded-full flex items-center justify-center sm:opacity-0 sm:group-hover:opacity-100 transition z-10 shadow-lg" title="Eliminar torneo">
                                   🗑️
                               </button>
                           )}
@@ -2213,36 +1922,36 @@ export const App: React.FC = () => {
 
       {/* 3. DASHBOARD VIEW (Single Tournament) */}
       {currentView === 'dashboard' && activeTournament && (
-          <div className="space-y-8 animate-in slide-in-from-right-4">
+          <div className="space-y-6 sm:space-y-8 animate-in slide-in-from-right-4">
                {/* Tournament Header */}
                <div className="flex flex-col md:flex-row justify-between items-start md:items-end border-b border-white/10 pb-4 gap-4">
-                   <div className="flex items-center gap-4">
-                       <button onClick={() => setCurrentView('lobby')} className="text-slate-500 hover:text-white transition">← Volver</button>
-                       {activeTournament.logoUrl && <img src={activeTournament.logoUrl} className="w-16 h-16 object-contain" />}
-                       <div>
-                           <h1 className="text-4xl font-black text-white uppercase italic tracking-tighter leading-none">{activeTournament.name}</h1>
-                           <div className="flex gap-4 mt-2 text-xs font-bold text-slate-400 uppercase tracking-widest">
+                   <div className="flex items-center gap-3 sm:gap-4 min-w-0 w-full md:w-auto">
+                       <button onClick={() => setCurrentView('lobby')} className="text-slate-400 hover:text-white transition bg-white/5 px-2.5 py-2 rounded-lg text-xs font-bold shrink-0 min-h-[40px]">← Volver</button>
+                       {activeTournament.logoUrl && <img src={activeTournament.logoUrl} className="w-12 h-12 sm:w-16 sm:h-16 object-contain shrink-0" />}
+                       <div className="min-w-0 flex-1">
+                           <h1 className="text-2xl sm:text-4xl font-black text-white uppercase italic tracking-tighter leading-tight truncate">{activeTournament.name}</h1>
+                           <div className="flex flex-wrap gap-3 mt-1.5 text-[11px] sm:text-xs font-bold text-slate-400 uppercase tracking-widest">
                                <span>📅 {new Date(activeTournament.startDate).toLocaleDateString()}</span>
-                               <span>👥 {activeTournament.teams.length} Teams</span>
+                               <span>👥 {activeTournament.teams.length} Equipos</span>
                            </div>
                        </div>
                    </div>
                    
                    <div className="flex flex-wrap gap-2 w-full md:w-auto">
-                       <button onClick={() => setCurrentView('fixture')} className="bg-white/10 hover:bg-white/20 text-white px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[40px]">Fixture</button>
-                       <button onClick={() => setCurrentView('standings')} className="bg-white/10 hover:bg-white/20 text-white px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[40px]">Tabla</button>
-                       <button onClick={() => setCurrentView('stats')} className="bg-white/10 hover:bg-white/20 text-white px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[40px]">Estadísticas</button>
+                       <button onClick={() => setCurrentView('fixture')} className="flex-1 sm:flex-none bg-white/10 hover:bg-white/20 text-white px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px]">Fixture</button>
+                       <button onClick={() => setCurrentView('standings')} className="flex-1 sm:flex-none bg-white/10 hover:bg-white/20 text-white px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px]">Tabla</button>
+                       <button onClick={() => setCurrentView('stats')} className="flex-1 sm:flex-none bg-white/10 hover:bg-white/20 text-white px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px]">Estadísticas</button>
                        {isAdmin && (
                            <>
-                               <button onClick={handleOpenEditTournament} className="bg-blue-900/30 hover:bg-blue-900/50 text-blue-400 border border-blue-500/30 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[40px]">Editar</button>
-                               <button onClick={() => handleDeleteTournament()} className="bg-red-900/30 hover:bg-red-900/50 text-red-400 border border-red-500/30 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[40px]">Eliminar</button>
+                               <button onClick={handleOpenEditTournament} className="bg-blue-900/30 hover:bg-blue-900/50 text-blue-400 border border-blue-500/30 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px]">Editar</button>
+                               <button onClick={() => handleDeleteTournament()} className="bg-red-900/30 hover:bg-red-900/50 text-red-400 border border-red-500/30 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px]">Eliminar</button>
                            </>
                        )}
                    </div>
                </div>
 
                {/* Fixture / Matches List */}
-               <div className="grid gap-4">
+               <div className="grid gap-3 sm:gap-4">
                    {activeTournament.fixtures?.map((fix) => {
                        const teamA = resolveTeam(fix.teamAId, activeTournament.teams);
                        const teamB = resolveTeam(fix.teamBId, activeTournament.teams);
@@ -2253,51 +1962,51 @@ export const App: React.FC = () => {
                        const isPlaceholder = fix.teamAId.startsWith('PLACEHOLDER') || fix.teamBId.startsWith('PLACEHOLDER');
 
                        return (
-                           <div key={fix.id} className={`bg-corp-panel border ${isLive ? 'border-red-500/50 shadow-[0_0_20px_rgba(239,68,68,0.2)]' : 'border-white/10'} rounded-lg p-4 flex flex-col md:flex-row items-center justify-between gap-4 group transition hover:bg-white/5`}>
-                               <div className="flex items-center gap-4 w-full md:w-1/3">
-                                   <div className="text-center w-12 shrink-0">
-                                       <div className="text-xs font-bold text-slate-500 uppercase">{new Date(fix.date).getDate()}</div>
-                                       <div className="text-[10px] font-black text-slate-600 uppercase">{new Date(fix.date).toLocaleString('es-ES', { month: 'short' })}</div>
-                                   </div>
-                                   <div className="flex flex-col">
-                                       <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">{fix.group}</span>
-                                       <div className="flex items-center gap-2">
-                                           {isLive && <span className="bg-red-600 text-white text-[9px] px-1.5 py-0.5 rounded font-black uppercase animate-pulse">EN VIVO</span>}
-                                           {isFinished && <span className="bg-slate-700 text-white text-[9px] px-1.5 py-0.5 rounded font-black uppercase">FINAL</span>}
+                           <div key={fix.id} className={`bg-corp-panel border ${isLive ? 'border-red-500/50 shadow-[0_0_20px_rgba(239,68,68,0.2)]' : 'border-white/10'} rounded-xl p-3.5 sm:p-4 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 sm:gap-4 group transition hover:bg-white/5`}>
+                               <div className="flex items-center justify-between md:justify-start gap-3 w-full md:w-1/4">
+                                   <div className="flex items-center gap-3">
+                                       <div className="text-center w-10 shrink-0 bg-black/30 py-1 rounded">
+                                           <div className="text-xs font-bold text-slate-400 uppercase">{new Date(fix.date).getDate()}</div>
+                                           <div className="text-[9px] font-black text-slate-500 uppercase">{new Date(fix.date).toLocaleString('es-ES', { month: 'short' })}</div>
                                        </div>
+                                       <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{fix.group}</span>
+                                   </div>
+                                   <div className="flex items-center gap-2">
+                                       {isLive && <span className="bg-red-600 text-white text-[9px] px-2 py-0.5 rounded font-black uppercase animate-pulse">EN VIVO</span>}
+                                       {isFinished && <span className="bg-slate-700 text-white text-[9px] px-2 py-0.5 rounded font-black uppercase">FINAL</span>}
                                    </div>
                                </div>
 
-                               <div className="flex items-center justify-center gap-4 w-full md:w-1/3">
-                                   <div className={`flex items-center gap-2 ${fix.winnerId === teamA.id ? 'text-yellow-400' : 'text-white'}`}>
-                                       <span className="font-bold uppercase text-sm md:text-base text-right">{teamA.name}</span>
-                                       {teamA.logoUrl && <img src={teamA.logoUrl} className="w-8 h-8 object-contain" />}
+                               <div className="flex items-center justify-center gap-2 sm:gap-4 w-full md:w-1/2">
+                                   <div className={`flex-1 flex items-center justify-end gap-1.5 sm:gap-2 min-w-0 ${fix.winnerId === teamA.id ? 'text-yellow-400' : 'text-white'}`}>
+                                       <span className="font-bold uppercase text-xs sm:text-base text-right truncate">{teamA.name}</span>
+                                       {teamA.logoUrl && <img src={teamA.logoUrl} className="w-7 h-7 sm:w-8 sm:h-8 object-contain shrink-0" />}
                                    </div>
-                                   <div className="bg-black/40 px-3 py-1 rounded text-xl font-black text-white font-mono tracking-widest">
+                                   <div className="bg-black/40 px-2.5 sm:px-3 py-1 rounded text-base sm:text-xl font-black text-white font-mono tracking-widest shrink-0">
                                        {isFinished ? fix.resultString : isLive ? 'VS' : '-'}
                                    </div>
-                                   <div className={`flex items-center gap-2 ${fix.winnerId === teamB.id ? 'text-yellow-400' : 'text-white'}`}>
-                                       {teamB.logoUrl && <img src={teamB.logoUrl} className="w-8 h-8 object-contain" />}
-                                       <span className="font-bold uppercase text-sm md:text-base">{teamB.name}</span>
+                                   <div className={`flex-1 flex items-center justify-start gap-1.5 sm:gap-2 min-w-0 ${fix.winnerId === teamB.id ? 'text-yellow-400' : 'text-white'}`}>
+                                       {teamB.logoUrl && <img src={teamB.logoUrl} className="w-7 h-7 sm:w-8 sm:h-8 object-contain shrink-0" />}
+                                       <span className="font-bold uppercase text-xs sm:text-base truncate">{teamB.name}</span>
                                    </div>
                                </div>
 
-                                <div className="w-full md:w-1/3 flex justify-end gap-2">
+                               <div className="w-full md:w-1/4 flex justify-end gap-2">
                                    {canControlMatch && (
                                        <>
                                          {isLive ? (
-                                             <button onClick={() => handleInitiateMatch(fix.id, 'control')} className="bg-green-600 hover:bg-green-500 text-white px-4 py-2 rounded text-xs font-black uppercase tracking-widest shadow-lg transition animate-pulse">
+                                             <button onClick={() => handleInitiateMatch(fix.id, 'control')} className="w-full md:w-auto bg-green-600 hover:bg-green-500 text-white px-4 py-2.5 rounded-lg text-xs font-black uppercase tracking-widest shadow-lg transition animate-pulse min-h-[42px]">
                                                  Continuar
                                              </button>
                                          ) : isFinished ? (
-                                              <button onClick={() => handleResetMatch(fix.id)} className="text-xs font-bold text-slate-500 hover:text-red-400 uppercase tracking-wider px-3 py-2 border border-transparent hover:border-red-500/30 rounded transition">
-                                                 Reiniciar
+                                              <button onClick={() => handleResetMatch(fix.id)} className="w-full md:w-auto text-xs font-bold text-slate-400 hover:text-red-400 uppercase tracking-wider px-3 py-2 border border-white/10 hover:border-red-500/30 rounded-lg transition min-h-[40px]">
+                                                  Reiniciar
                                               </button>
                                          ) : (
                                               <button 
                                                 onClick={() => handleInitiateMatch(fix.id, 'control')} 
                                                 disabled={isPlaceholder}
-                                                className={`px-4 py-2 rounded text-xs font-black uppercase tracking-widest shadow transition ${isPlaceholder ? 'bg-slate-700 text-slate-500 cursor-not-allowed' : 'bg-vnl-accent hover:bg-cyan-400 text-black'}`}
+                                                className={`w-full md:w-auto px-4 py-2.5 rounded-lg text-xs font-black uppercase tracking-widest shadow transition min-h-[42px] ${isPlaceholder ? 'bg-slate-700 text-slate-500 cursor-not-allowed' : 'bg-vnl-accent hover:bg-cyan-400 text-black'}`}
                                                 title={isPlaceholder ? "Esperando clasificación de equipos" : "Iniciar Partido"}
                                               >
                                                   {isPlaceholder ? 'Por Definir' : 'Iniciar'}
@@ -2406,7 +2115,7 @@ export const App: React.FC = () => {
                                     <div className="inline-flex items-center shrink-0">
                                         <button
                                             onClick={() => setShowRouletteModal(true)}
-                                            className={`px-3 py-2 text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow transition min-h-[38px] ${
+                                            className={`px-3 py-2 text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow transition min-h-[40px] whitespace-nowrap ${
                                                 liveMatch.tvSettings?.roulette?.isVisibleOnTV
                                                     ? 'rounded-l-lg bg-amber-400 text-slate-950 shadow-[0_0_15px_rgba(251,191,36,0.45)]'
                                                     : 'rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-white/10'
@@ -2419,7 +2128,7 @@ export const App: React.FC = () => {
                                         {liveMatch.tvSettings?.roulette?.isVisibleOnTV && (
                                             <button
                                                 onClick={() => setRouletteVisibilityOnTV(false)}
-                                                className="px-2 py-2 rounded-r-lg bg-red-600 hover:bg-red-500 text-white text-[11px] font-black min-h-[38px] border-l border-black/20"
+                                                className="px-2 py-2 rounded-r-lg bg-red-600 hover:bg-red-500 text-white text-[11px] font-black min-h-[40px] border-l border-black/20"
                                                 title="Desactivar Ruleta en Vivo"
                                             >
                                                 ✕
@@ -2427,22 +2136,78 @@ export const App: React.FC = () => {
                                         )}
                                     </div>
                                     <button
-                                        onClick={() => setShowScoreSyncModal(true)}
-                                        className={`px-3 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow transition shrink-0 min-h-[38px] ${
-                                            liveMatch.tvSettings?.scoreSyncActive
-                                                ? 'bg-emerald-500 text-slate-950 shadow-[0_0_14px_rgba(16,185,129,0.45)]'
-                                                : 'bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-400/30'
+                                        type="button"
+                                        onClick={() => updateLiveMatch(prev => prev ? {
+                                            ...prev,
+                                            tvSettings: {
+                                                ...(prev.tvSettings || { style: 'horizontal' }),
+                                                halftimeActive: !prev.tvSettings?.halftimeActive,
+                                            },
+                                        } : null)}
+                                        className={`px-3 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow transition shrink-0 min-h-[40px] whitespace-nowrap ${
+                                            liveMatch.tvSettings?.halftimeActive
+                                                ? 'bg-blue-600 hover:bg-blue-500 text-white border border-blue-300 shadow-[0_0_15px_rgba(37,99,235,0.55)] animate-pulse'
+                                                : 'bg-slate-800 hover:bg-slate-700 text-blue-300 border border-blue-500/30'
                                         }`}
-                                        title="Generar código para compartir marcación en vivo"
+                                        title="Mostrar / ocultar pantalla dividida de Medio Tiempo en TV"
                                     >
-                                        <span>🔗</span>
-                                        <span className="hidden sm:inline">Sincronizar</span>
-                                        <span className="sm:hidden">Sync</span>
+                                        <span>⏱️</span>
+                                        <span className="hidden sm:inline">{liveMatch.tvSettings?.halftimeActive ? 'Medio Tiempo ON' : 'Medio Tiempo'}</span>
+                                        <span className="sm:hidden">{liveMatch.tvSettings?.halftimeActive ? 'M.T. ON' : 'M. Tiempo'}</span>
                                     </button>
-                                    <button onClick={() => setTvMode(true)} className="bg-blue-600 hover:bg-blue-500 text-white px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shadow focus:ring-2 focus:ring-blue-400 outline-none shrink-0 min-h-[38px]">TV 📺</button>
-                                    <button onClick={openEditRules} className="bg-white/5 hover:bg-white/10 text-slate-300 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider border border-white/10 focus:ring-2 focus:ring-vnl-accent/50 outline-none shrink-0 min-h-[38px]">Reglas</button>
-                                    {liveMatch.status === 'playing' && <button onClick={() => {if(confirm('¿Terminar Set actual manualmente?')) handleSetOperation('FINISH', liveMatch.currentSet - 1)}} className="bg-orange-900/30 hover:bg-orange-900/50 text-orange-300 border border-orange-500/30 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shrink-0 min-h-[38px]">Fin Set</button>}
-                                    <button onClick={handleOpenMvpSelection} className="bg-red-900/30 hover:bg-red-900/50 text-red-300 border border-red-500/30 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shrink-0 min-h-[38px]">Fin Partido</button>
+                                    {getEmphasisLogosList(activeTournament, liveMatch).length > 1 && (
+                                      <button
+                                          type="button"
+                                          onClick={handleCycleEmphasisLogo}
+                                          className="px-3 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow transition shrink-0 min-h-[40px] whitespace-nowrap bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-200 border border-indigo-400/35"
+                                          title="Cambiar al siguiente logo de énfasis y reproducir transición"
+                                      >
+                                          <span>🔄</span>
+                                          <span>
+                                            Logo {((liveMatch.tvSettings?.activeEmphasisLogoIndex || 0) % getEmphasisLogosList(activeTournament, liveMatch).length) + 1}/{getEmphasisLogosList(activeTournament, liveMatch).length}
+                                          </span>
+                                      </button>
+                                    )}
+                                    <div className="inline-flex items-center shrink-0">
+                                        <button
+                                            type="button"
+                                            onClick={() => updateLiveMatch(prev => prev ? {
+                                                ...prev,
+                                                tvSettings: {
+                                                    ...(prev.tvSettings || { style: 'horizontal' }),
+                                                    showDigitalScoreboard: !prev.tvSettings?.showDigitalScoreboard,
+                                                },
+                                            } : null)}
+                                            className={`px-3 py-2 text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow transition min-h-[40px] whitespace-nowrap shrink-0 ${
+                                                liveMatch.tvSettings?.showDigitalScoreboard
+                                                    ? 'rounded-l-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-[0_0_15px_rgba(16,185,129,0.45)]'
+                                                    : 'rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/30'
+                                            }`}
+                                            title={liveMatch.tvSettings?.showDigitalScoreboard ? 'Desactivar Marcador Digital Stat Set (para poner Challenger)' : 'Activar Marcador Digital General (Stat Set) en una sola pantalla'}
+                                        >
+                                            <span>🖥️</span>
+                                            <span className="hidden sm:inline">
+                                                {liveMatch.tvSettings?.showDigitalScoreboard ? 'Stat Set Público ON' : 'Marcador Digital'}
+                                            </span>
+                                            <span className="sm:hidden">
+                                                {liveMatch.tvSettings?.showDigitalScoreboard ? 'Público ON' : 'Marcador'}
+                                            </span>
+                                        </button>
+                                        {liveMatch.tvSettings?.showDigitalScoreboard && (
+                                            <button
+                                                type="button"
+                                                onClick={() => setTvMode(true)}
+                                                className="px-2.5 py-2 rounded-r-lg bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-black min-h-[40px] border-l border-black/20 whitespace-nowrap shrink-0"
+                                                title="Ver Marcador Digital General (Stat Set) en pantalla completa"
+                                            >
+                                                Ver
+                                            </button>
+                                        )}
+                                    </div>
+                                    <button onClick={() => setTvMode(true)} className="bg-blue-600 hover:bg-blue-500 text-white px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shadow focus:ring-2 focus:ring-blue-400 outline-none shrink-0 min-h-[40px]">TV 📺</button>
+                                    <button onClick={openEditRules} className="bg-white/5 hover:bg-white/10 text-slate-300 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider border border-white/10 focus:ring-2 focus:ring-vnl-accent/50 outline-none shrink-0 min-h-[40px]">Reglas</button>
+                                    {liveMatch.status === 'playing' && <button onClick={() => {if(confirm('¿Terminar Set actual manualmente?')) handleSetOperation('FINISH', liveMatch.currentSet - 1)}} className="bg-orange-900/30 hover:bg-orange-900/50 text-orange-300 border border-orange-500/30 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shrink-0 min-h-[40px]">Fin Set</button>}
+                                    <button onClick={handleOpenMvpSelection} className="bg-red-900/30 hover:bg-red-900/50 text-red-300 border border-red-500/30 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shrink-0 min-h-[40px]">Fin Partido</button>
                                  </>
                              )}
                              {currentUser.role === 'REFEREE' && (
@@ -2544,6 +2309,140 @@ export const App: React.FC = () => {
                                         >
                                             {liveMatch.showScoreboard ? 'Visible' : 'Oculto'}
                                         </button>
+                                    </div>
+
+                                    <div className="flex flex-col gap-2 bg-black/35 rounded-xl p-2.5 mb-2 border border-emerald-500/25">
+                                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                            <div className="min-w-0">
+                                                <span className="text-xs font-black text-emerald-300 uppercase tracking-wider block">
+                                                    🖥️ Marcador Digital (Stat Set)
+                                                </span>
+                                                <span className="text-[10px] text-slate-400 block">
+                                                    Muestra las estadísticas y marcador del Set en pantalla pública
+                                                </span>
+                                            </div>
+                                            <button
+                                                type="button"
+                                                onClick={() => updateLiveMatch(prev => prev ? {
+                                                    ...prev,
+                                                    tvSettings: {
+                                                        ...(prev.tvSettings || { style: 'horizontal' }),
+                                                        showDigitalScoreboard: !prev.tvSettings?.showDigitalScoreboard,
+                                                    },
+                                                } : null)}
+                                                className={`px-3.5 py-2 rounded-lg text-xs font-black uppercase tracking-wider transition whitespace-nowrap shrink-0 min-h-[42px] ${
+                                                    liveMatch.tvSettings?.showDigitalScoreboard
+                                                        ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-[0_0_12px_rgba(16,185,129,0.4)]'
+                                                        : 'bg-slate-700 hover:bg-slate-600 text-slate-200'
+                                                }`}
+                                            >
+                                                {liveMatch.tvSettings?.showDigitalScoreboard ? 'Activo (Desactivar)' : 'Activar'}
+                                            </button>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                if (!liveMatch.tvSettings?.showDigitalScoreboard) {
+                                                    updateLiveMatch(prev => prev ? {
+                                                        ...prev,
+                                                        tvSettings: {
+                                                            ...(prev.tvSettings || { style: 'horizontal' }),
+                                                            showDigitalScoreboard: true,
+                                                        },
+                                                    } : null);
+                                                }
+                                                setTvMode(true);
+                                            }}
+                                            className="w-full py-2 px-3 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-400/30 text-[11px] font-black uppercase tracking-wider transition min-h-[40px]"
+                                        >
+                                            📺 Abrir Stat Set Digital en TV
+                                        </button>
+                                    </div>
+
+                                    {/* MEDIO TIEMPO & LOGOS DE ÉNFASIS */}
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-2">
+                                        <div className="bg-blue-950/35 border border-blue-500/30 rounded-xl p-2.5 flex flex-col justify-between gap-2">
+                                            <div>
+                                                <span className="text-xs font-black text-blue-300 uppercase tracking-wider block">
+                                                    ⏱️ Medio Tiempo TV
+                                                </span>
+                                                <span className="text-[10px] text-slate-400 block">
+                                                    Pantalla dividida de descanso y puntos por rally
+                                                </span>
+                                            </div>
+                                            <div className="flex gap-1.5">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => updateLiveMatch(prev => prev ? {
+                                                        ...prev,
+                                                        tvSettings: {
+                                                            ...(prev.tvSettings || { style: 'horizontal' }),
+                                                            halftimeActive: !prev.tvSettings?.halftimeActive,
+                                                        },
+                                                    } : null)}
+                                                    className={`flex-1 py-2 px-3 rounded-lg text-xs font-black uppercase tracking-wider transition min-h-[40px] ${
+                                                        liveMatch.tvSettings?.halftimeActive
+                                                            ? 'bg-blue-600 text-white shadow-[0_0_14px_rgba(37,99,235,0.55)]'
+                                                            : 'bg-slate-800 hover:bg-slate-700 text-blue-200 border border-white/10'
+                                                    }`}
+                                                >
+                                                    {liveMatch.tvSettings?.halftimeActive ? 'Activo (Quitar)' : 'Activar Medio Tiempo'}
+                                                </button>
+                                                {liveMatch.tvSettings?.halftimeActive && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setTvMode(true)}
+                                                        className="px-3 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-black uppercase min-h-[40px]"
+                                                        title="Ver en Pantalla TV"
+                                                    >
+                                                        Ver
+                                                    </button>
+                                                )}
+                                            </div>
+                                        </div>
+
+                                        <div className="bg-indigo-950/35 border border-indigo-500/30 rounded-xl p-2.5 flex flex-col justify-between gap-2">
+                                            {(() => {
+                                                const logos = getEmphasisLogosList(activeTournament, liveMatch);
+                                                const activeIdx = logos.length > 0 ? (liveMatch.tvSettings?.activeEmphasisLogoIndex || 0) % logos.length : 0;
+                                                const currentLogo = logos[activeIdx];
+                                                return (
+                                                    <>
+                                                        <div className="flex items-center justify-between gap-2">
+                                                            <div className="min-w-0">
+                                                                <span className="text-xs font-black text-indigo-300 uppercase tracking-wider block">
+                                                                    ✨ Logo de Énfasis
+                                                                </span>
+                                                                <span className="text-[10px] text-slate-400 block">
+                                                                    {logos.length > 0 ? `Activo ${activeIdx + 1} de ${logos.length}` : 'Sin logos configurados'}
+                                                                </span>
+                                                            </div>
+                                                            {currentLogo && (
+                                                                <img src={currentLogo} className="w-9 h-9 object-contain shrink-0" alt="Énfasis" />
+                                                            )}
+                                                        </div>
+                                                        <div className="flex gap-1.5">
+                                                            <button
+                                                                type="button"
+                                                                onClick={handleCycleEmphasisLogo}
+                                                                className="flex-1 py-2 px-2.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-[11px] font-black uppercase tracking-wider transition min-h-[40px]"
+                                                                title="Alternar logo de énfasis y disparar animación"
+                                                            >
+                                                                🔄 Cambiar Logo
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => setTourneyLogoPickerTarget('live_secondary')}
+                                                                className="px-2.5 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-indigo-200 text-[11px] font-bold uppercase min-h-[40px] shrink-0"
+                                                                title="Agregar o cambiar logo adicional de énfasis"
+                                                            >
+                                                                + Adicional
+                                                            </button>
+                                                        </div>
+                                                    </>
+                                                );
+                                            })()}
+                                        </div>
                                     </div>
 
                                     {/* Rotación Táctica en TV (Detallada con Cancha de Simulación) */}
@@ -3105,28 +3004,23 @@ export const App: React.FC = () => {
                                         </div>
                                     </div>
 
-                                    {/* SECCIÓN 3: RULETA EN TV Y SINCRONIZACIÓN DE MARCADOR */}
+                                    {/* SECCIÓN 3: RULETA EN TV */}
                                     <div className="border border-amber-500/25 rounded-xl overflow-hidden mt-3 bg-black/40">
                                         <div className="bg-amber-950/30 px-3 py-1.5 flex items-center justify-between text-[10px] font-bold uppercase tracking-widest text-amber-300 border-b border-amber-500/20">
-                                            <span>🎡 Ruleta TV & Sincronizar Marcador</span>
-                                            {liveMatch.tvSettings?.scoreSyncActive && liveMatch.tvSettings?.scoreSyncCode && (
-                                                <span className="font-mono text-[9px] text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded border border-emerald-500/30">
-                                                    {liveMatch.tvSettings.scoreSyncCode}
-                                                </span>
-                                            )}
+                                            <span>🎡 Ruleta en TV</span>
                                         </div>
-                                        <div className="p-2.5 space-y-2">
-                                            <div className="grid grid-cols-2 gap-2">
+                                        <div className="p-2.5">
+                                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                                                 <button
                                                     onClick={() => setShowRouletteModal(true)}
-                                                    className="py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition min-h-[42px] bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/30"
+                                                    className="py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition min-h-[44px] bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/30"
                                                 >
                                                     <span>🎡</span>
                                                     <span>Configurar Ruleta</span>
                                                 </button>
                                                 <button
                                                     onClick={() => setRouletteVisibilityOnTV(!liveMatch.tvSettings?.roulette?.isVisibleOnTV)}
-                                                    className={`py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition min-h-[42px] ${
+                                                    className={`py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition min-h-[44px] ${
                                                         liveMatch.tvSettings?.roulette?.isVisibleOnTV
                                                             ? 'bg-amber-400 text-slate-950 shadow-[0_0_16px_rgba(251,191,36,0.5)]'
                                                             : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-white/10'
@@ -3135,17 +3029,6 @@ export const App: React.FC = () => {
                                                     <span>{liveMatch.tvSettings?.roulette?.isVisibleOnTV ? '⏹️ Desactivar Ruleta' : '📺 Activar Ruleta TV'}</span>
                                                 </button>
                                             </div>
-                                            <button
-                                                onClick={() => setShowScoreSyncModal(true)}
-                                                className={`w-full py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition min-h-[42px] ${
-                                                    liveMatch.tvSettings?.scoreSyncActive
-                                                        ? 'bg-emerald-500 text-slate-950 shadow-[0_0_16px_rgba(16,185,129,0.4)]'
-                                                        : 'bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-500/30'
-                                                }`}
-                                            >
-                                                <span>🔗</span>
-                                                <span>{liveMatch.tvSettings?.scoreSyncActive ? 'Sincronizar Marcador (Activo)' : 'Sincronizar Marcador'}</span>
-                                            </button>
                                         </div>
                                     </div>
 
@@ -3739,27 +3622,73 @@ export const App: React.FC = () => {
                   <div className="space-y-4">
                       <div>
                           <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Nombre</label>
-                          <input value={editTourneyData.name} onChange={e => setEditTourneyData({...editTourneyData, name: e.target.value})} className="w-full p-3 bg-black/40 border border-white/10 text-white font-bold focus:border-vnl-accent outline-none" />
+                          <input value={editTourneyData.name} onChange={e => setEditTourneyData({...editTourneyData, name: e.target.value})} className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]" />
+                      </div>
+
+                      {/* LOGOS DE ÉNFASIS (PRINCIPAL Y ADICIONAL) */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Logo Principal</label>
+                              <div className="flex gap-2 items-center">
+                                  <button
+                                      type="button"
+                                      onClick={() => setTourneyLogoPickerTarget('edit_primary')}
+                                      className="flex-1 bg-black/40 hover:bg-white/5 border border-white/15 hover:border-vnl-accent rounded-xl p-2.5 flex items-center justify-center gap-2 transition min-h-[46px]"
+                                  >
+                                      <span>🏆</span>
+                                      <span className="text-xs font-bold text-slate-200 uppercase truncate">
+                                          {editTourneyData.logoUrl ? 'Cambiar #1' : 'Elegir Logo #1'}
+                                      </span>
+                                  </button>
+                                  {editTourneyData.logoUrl && (
+                                      <div className="w-11 h-11 bg-black/40 rounded-xl border border-white/10 flex items-center justify-center p-1 relative shrink-0">
+                                          <img src={editTourneyData.logoUrl} className="max-w-full max-h-full object-contain" />
+                                          <button type="button" onClick={() => setEditTourneyData(prev => ({ ...prev, logoUrl: '' }))} className="absolute -top-1 -right-1 bg-red-600 text-white rounded-full w-4 h-4 flex items-center justify-center text-[10px] font-bold">✕</button>
+                                      </div>
+                                  )}
+                              </div>
+                          </div>
+                          <div>
+                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Logo Adicional (Énfasis)</label>
+                              <div className="flex gap-2 items-center">
+                                  <button
+                                      type="button"
+                                      onClick={() => setTourneyLogoPickerTarget('edit_secondary')}
+                                      className="flex-1 bg-black/40 hover:bg-white/5 border border-white/15 hover:border-indigo-400 rounded-xl p-2.5 flex items-center justify-center gap-2 transition min-h-[46px]"
+                                  >
+                                      <span>✨</span>
+                                      <span className="text-xs font-bold text-indigo-200 uppercase truncate">
+                                          {editTourneyData.secondaryLogoUrl ? 'Cambiar #2' : 'Agregar Logo #2'}
+                                      </span>
+                                  </button>
+                                  {editTourneyData.secondaryLogoUrl && (
+                                      <div className="w-11 h-11 flex items-center justify-center relative shrink-0">
+                                          <img src={editTourneyData.secondaryLogoUrl} className="max-w-full max-h-full object-contain" alt="Logo #2" />
+                                          <button type="button" onClick={() => setEditTourneyData(prev => ({ ...prev, secondaryLogoUrl: '' }))} className="absolute -top-1 -right-1 bg-red-600 text-white rounded-full w-4 h-4 flex items-center justify-center text-[10px] font-bold">✕</button>
+                                      </div>
+                                  )}
+                              </div>
+                          </div>
                       </div>
                       
-                      <div className="grid grid-cols-2 gap-4">
-                          <div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div className="min-w-0">
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Formato</label>
                               <select 
                                 value={editTourneyData.format} 
                                 onChange={e => setEditTourneyData({...editTourneyData, format: e.target.value as any})} 
-                                className="w-full p-3 bg-black/40 border border-white/10 text-white font-bold focus:border-vnl-accent outline-none"
+                                className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]"
                               >
                                   <option value="LEAGUE">Liga (Todos contra Todos)</option>
                                   <option value="GROUPS">Fase de Grupos</option>
                               </select>
                           </div>
-                          <div>
+                          <div className="min-w-0">
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Fase Final</label>
                               <select 
                                 value={editTourneyData.knockout} 
                                 onChange={e => setEditTourneyData({...editTourneyData, knockout: e.target.value as any})} 
-                                className="w-full p-3 bg-black/40 border border-white/10 text-white font-bold focus:border-vnl-accent outline-none"
+                                className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]"
                               >
                                   <option value="SEMIS">Semifinal + Final (Top 4)</option>
                                   <option value="FINAL">Solo Final (Top 2)</option>
@@ -3768,14 +3697,14 @@ export const App: React.FC = () => {
                           </div>
                       </div>
 
-                      <div className="grid grid-cols-2 gap-4">
-                          <div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div className="min-w-0">
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Inicio</label>
-                              <input type="date" value={editTourneyData.startDate} onChange={e => setEditTourneyData({...editTourneyData, startDate: e.target.value})} className="w-full p-3 bg-black/40 border border-white/10 text-white font-bold focus:border-vnl-accent outline-none" />
+                              <input type="date" value={editTourneyData.startDate} onChange={e => setEditTourneyData({...editTourneyData, startDate: e.target.value})} className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]" />
                           </div>
-                          <div>
+                          <div className="min-w-0">
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Fin</label>
-                              <input type="date" value={editTourneyData.endDate} onChange={e => setEditTourneyData({...editTourneyData, endDate: e.target.value})} className="w-full p-3 bg-black/40 border border-white/10 text-white font-bold focus:border-vnl-accent outline-none" />
+                              <input type="date" value={editTourneyData.endDate} onChange={e => setEditTourneyData({...editTourneyData, endDate: e.target.value})} className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]" />
                           </div>
                       </div>
                       
@@ -3786,7 +3715,7 @@ export const App: React.FC = () => {
                       <button onClick={handleUpdateTournament} disabled={loading} className="w-full bg-vnl-accent hover:bg-cyan-400 text-black font-black py-3.5 rounded-xl uppercase tracking-widest text-xs shadow-lg transition mt-4 flex items-center justify-center gap-2 min-h-[44px]">
                           {loading ? 'Actualizando...' : 'Guardar Cambios'}
                       </button>
-                      <button onClick={() => setShowEditTourneyModal(false)} className="w-full text-slate-400 text-xs font-bold uppercase tracking-widest hover:text-white transition py-2.5">Cancelar</button>
+                      <button onClick={() => setShowEditTourneyModal(false)} className="w-full text-slate-400 text-xs font-bold uppercase tracking-widest hover:text-white transition py-2.5 min-h-[40px]">Cancelar</button>
                   </div>
               </div>
           </div>
@@ -3800,58 +3729,75 @@ export const App: React.FC = () => {
                   <div className="space-y-4">
                       <div>
                           <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Nombre</label>
-                          <input value={newTourneyData.name} onChange={e => setNewTourneyData({...newTourneyData, name: e.target.value})} className="w-full p-3 bg-black/40 border border-white/10 text-white font-bold focus:border-vnl-accent outline-none" placeholder="Ej: Copa Verano 2024" />
+                          <input value={newTourneyData.name} onChange={e => setNewTourneyData({...newTourneyData, name: e.target.value})} className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]" placeholder="Ej: Copa Verano 2024" />
                       </div>
                       
-                      {/* LOGO UPLOAD SECTION */}
-                      <div>
-                          <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Logo del Torneo (Opcional)</label>
-                          <div className="flex gap-2 items-center">
-                              <button
-                                  type="button"
-                                  onClick={() => setShowTourneyLogoModal(true)}
-                                  className="flex-1 bg-black/40 hover:bg-white/5 border border-white/15 hover:border-vnl-accent rounded-xl p-3 flex items-center justify-center gap-2 transition group min-h-[46px]"
-                              >
-                                  <span className="text-xl">🏆</span>
-                                  <span className="text-xs font-bold text-slate-300 group-hover:text-white uppercase tracking-wider">
-                                      {newTourneyData.logoUrl ? 'Cambiar Logo' : 'Galería / Subir Logo'}
-                                  </span>
-                              </button>
-                              
-                              {newTourneyData.logoUrl && (
-                                  <div className="w-14 h-14 bg-black/40 rounded-xl border border-white/10 flex items-center justify-center p-1 relative shrink-0">
-                                      <img src={newTourneyData.logoUrl} className="max-w-full max-h-full object-contain" />
-                                      <button 
-                                          onClick={() => setNewTourneyData(prev => ({...prev, logoUrl: ''}))}
-                                          className="absolute -top-1 -right-1 bg-red-600 text-white rounded-full w-5 h-5 flex items-center justify-center text-xs font-bold shadow-sm"
-                                          title="Quitar logo"
-                                      >
-                                          ✕
-                                      </button>
-                                  </div>
-                              )}
+                      {/* LOGO UPLOAD SECTION (PRINCIPAL Y ADICIONAL) */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Logo Principal</label>
+                              <div className="flex gap-2 items-center">
+                                  <button
+                                      type="button"
+                                      onClick={() => setTourneyLogoPickerTarget('create_primary')}
+                                      className="flex-1 bg-black/40 hover:bg-white/5 border border-white/15 hover:border-vnl-accent rounded-xl p-2.5 flex items-center justify-center gap-2 transition group min-h-[46px]"
+                                  >
+                                      <span>🏆</span>
+                                      <span className="text-xs font-bold text-slate-300 group-hover:text-white uppercase tracking-wider truncate">
+                                          {newTourneyData.logoUrl ? 'Cambiar #1' : 'Logo #1'}
+                                      </span>
+                                  </button>
+                                  {newTourneyData.logoUrl && (
+                                      <div className="w-12 h-12 bg-black/40 rounded-xl border border-white/10 flex items-center justify-center p-1 relative shrink-0">
+                                          <img src={newTourneyData.logoUrl} className="max-w-full max-h-full object-contain" />
+                                          <button type="button" onClick={() => setNewTourneyData(prev => ({...prev, logoUrl: ''}))} className="absolute -top-1 -right-1 bg-red-600 text-white rounded-full w-5 h-5 flex items-center justify-center text-xs font-bold shadow-sm">✕</button>
+                                      </div>
+                                  )}
+                              </div>
+                          </div>
+
+                          <div>
+                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Logo Adicional (Énfasis)</label>
+                              <div className="flex gap-2 items-center">
+                                  <button
+                                      type="button"
+                                      onClick={() => setTourneyLogoPickerTarget('create_secondary')}
+                                      className="flex-1 bg-black/40 hover:bg-white/5 border border-white/15 hover:border-indigo-400 rounded-xl p-2.5 flex items-center justify-center gap-2 transition group min-h-[46px]"
+                                  >
+                                      <span>✨</span>
+                                      <span className="text-xs font-bold text-indigo-200 group-hover:text-white uppercase tracking-wider truncate">
+                                          {newTourneyData.secondaryLogoUrl ? 'Cambiar #2' : 'Logo #2'}
+                                      </span>
+                                  </button>
+                                  {newTourneyData.secondaryLogoUrl && (
+                                      <div className="w-12 h-12 flex items-center justify-center relative shrink-0">
+                                          <img src={newTourneyData.secondaryLogoUrl} className="max-w-full max-h-full object-contain" alt="Logo #2" />
+                                          <button type="button" onClick={() => setNewTourneyData(prev => ({...prev, secondaryLogoUrl: ''}))} className="absolute -top-1 -right-1 bg-red-600 text-white rounded-full w-5 h-5 flex items-center justify-center text-xs font-bold shadow-sm">✕</button>
+                                      </div>
+                                  )}
+                              </div>
                           </div>
                       </div>
 
-                      <div className="grid grid-cols-2 gap-4">
-                          <div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div className="min-w-0">
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Formato</label>
                               <select 
                                 value={newTourneyData.format} 
                                 onChange={e => setNewTourneyData({...newTourneyData, format: e.target.value as 'LEAGUE' | 'GROUPS' | 'KNOCKOUT_4'})} 
-                                className="w-full p-3 bg-black/40 border border-white/10 text-white font-bold focus:border-vnl-accent outline-none"
+                                className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]"
                               >
                                   <option value="LEAGUE">Liga (Todos contra Todos)</option>
                                   <option value="GROUPS">Fase de Grupos</option>
                                   <option value="KNOCKOUT_4">Eliminatoria (4 Equipos)</option>
                               </select>
                           </div>
-                          <div>
+                          <div className="min-w-0">
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Fase Final</label>
                               <select 
                                 value={newTourneyData.knockout} 
                                 onChange={e => setNewTourneyData({...newTourneyData, knockout: e.target.value as 'SEMIS' | 'FINAL' | 'NONE'})} 
-                                className="w-full p-3 bg-black/40 border border-white/10 text-white font-bold focus:border-vnl-accent outline-none"
+                                className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]"
                               >
                                   <option value="SEMIS">Semifinal + Final (Top 4)</option>
                                   <option value="FINAL">Solo Final (Top 2)</option>
@@ -3859,14 +3805,14 @@ export const App: React.FC = () => {
                               </select>
                           </div>
                       </div>
-                      <div className="grid grid-cols-2 gap-4">
-                          <div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div className="min-w-0">
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Inicio</label>
-                              <input type="date" value={newTourneyData.startDate} onChange={e => setNewTourneyData({...newTourneyData, startDate: e.target.value})} className="w-full p-3 bg-black/40 border border-white/10 text-white font-bold focus:border-vnl-accent outline-none" />
+                              <input type="date" value={newTourneyData.startDate} onChange={e => setNewTourneyData({...newTourneyData, startDate: e.target.value})} className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]" />
                           </div>
-                          <div>
+                          <div className="min-w-0">
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Fin</label>
-                              <input type="date" value={newTourneyData.endDate} onChange={e => setNewTourneyData({...newTourneyData, endDate: e.target.value})} className="w-full p-3 bg-black/40 border border-white/10 text-white font-bold focus:border-vnl-accent outline-none" />
+                              <input type="date" value={newTourneyData.endDate} onChange={e => setNewTourneyData({...newTourneyData, endDate: e.target.value})} className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]" />
                           </div>
                       </div>
                       <div>
@@ -4066,312 +4012,6 @@ export const App: React.FC = () => {
               onTabChange={setRefereeRotationTab}
               onClose={() => { setShowRefereeRotationModal(false); setRefereePreviewMatch(null); }}
             />
-          );
-      })()}
-
-      {/* SCOREBOARD CONNECTION CODE MODAL (SOLO MARCADOR + SINCRONIZACIÓN CROSS-WEB) */}
-      {showScoreSyncModal && liveMatch && (() => {
-          const activeCode = liveMatch.tvSettings?.scoreSyncCode || '';
-          const isSyncOn = Boolean(liveMatch.tvSettings?.scoreSyncActive && activeCode);
-          const { currentOrigin, sharedOrigin, isDevPreview } = getShareableOrigins();
-          const resolvedHost = scoreHostPeerId || (activeCode ? getActiveScoreHostPeerId(activeCode) : '');
-          const hostQuery = resolvedHost ? `&host=${encodeURIComponent(resolvedHost)}` : '';
-          const scoreShareUrl = activeCode ? `${sharedOrigin}/?syncScore=${encodeURIComponent(activeCode)}${hostQuery}` : '';
-          const localScoreUrl = activeCode ? `${currentOrigin}/?syncScore=${encodeURIComponent(activeCode)}${hostQuery}` : '';
-          const apiJsonUrl = activeCode ? `${sharedOrigin}/api/sync/score/${encodeURIComponent(activeCode)}` : '';
-          const iframeCode = activeCode
-              ? `<iframe src="${scoreShareUrl}" style="width:100%;height:340px;border:0;background:#060913;" allow="autoplay"></iframe>`
-              : '';
-
-          const publishNow = (codeToUse: string, matchObj: LiveMatchState, webhookOverride?: string) => {
-              const payload = buildScoreSyncPayload(matchObj, codeToUse);
-              publishScoreSync(codeToUse, payload, webhookOverride ?? matchObj.tvSettings?.scoreWebhookUrl)
-                  .then((res) => {
-                      if (res.hostPeerId) setScoreHostPeerId(res.hostPeerId);
-                      setScoreSyncStatus({ ok: res.ok, at: new Date().toLocaleTimeString(), error: res.error });
-                  })
-                  .catch((err: any) => setScoreSyncStatus({ ok: false, at: new Date().toLocaleTimeString(), error: err?.message || 'Error' }));
-          };
-
-          const ensureCodeAndEnable = (forceNew = false, customCode?: string) => {
-              const rawInput = (customCode || '').trim();
-              const sanitizedCustom = rawInput ? sanitizeSyncCode(rawInput) : '';
-              const isRawUrl = isHttpUrl(rawInput);
-              const code = sanitizedCustom || ((!activeCode || forceNew) ? generateShortSyncCode('MRC') : activeCode);
-              const nextWebhook = (isRawUrl && !sanitizedCustom) ? rawInput : liveMatch.tvSettings?.scoreWebhookUrl;
-              const nextMatch: LiveMatchState = {
-                  ...liveMatch,
-                  tvSettings: {
-                      ...(liveMatch.tvSettings || { style: 'horizontal' }),
-                      scoreSyncCode: code,
-                      scoreSyncActive: true,
-                      ...(nextWebhook ? { scoreWebhookUrl: nextWebhook } : {}),
-                  }
-              };
-              updateLiveMatch(() => nextMatch);
-              publishNow(code, nextMatch, nextWebhook);
-              if (rawInput) setCustomScoreCodeInput('');
-          };
-
-          const toggleSyncActive = () => {
-              if (!activeCode) {
-                  ensureCodeAndEnable(true);
-                  return;
-              }
-              const nextActive = !liveMatch.tvSettings?.scoreSyncActive;
-              const nextMatch: LiveMatchState = {
-                  ...liveMatch,
-                  tvSettings: {
-                      ...(liveMatch.tvSettings || { style: 'horizontal' }),
-                      scoreSyncActive: nextActive,
-                  }
-              };
-              updateLiveMatch(() => nextMatch);
-              if (nextActive) publishNow(activeCode, nextMatch);
-          };
-
-          const saveWebhookUrl = () => {
-              const trimmed = scoreWebhookInput.trim();
-              const nextMatch: LiveMatchState = {
-                  ...liveMatch,
-                  tvSettings: {
-                      ...(liveMatch.tvSettings || { style: 'horizontal' }),
-                      scoreWebhookUrl: trimmed || undefined,
-                      scoreSyncCode: activeCode || generateShortSyncCode('MRC'),
-                      scoreSyncActive: true,
-                  }
-              };
-              updateLiveMatch(() => nextMatch);
-              publishNow(nextMatch.tvSettings!.scoreSyncCode!, nextMatch, trimmed || undefined);
-              setCopiedSyncToast(trimmed ? 'URL de envío guardada y sincronizada' : 'URL de envío eliminada');
-              setTimeout(() => setCopiedSyncToast(null), 2200);
-          };
-
-          const handleCopy = (val: string, label: string) => {
-              navigator.clipboard?.writeText(val).catch(() => {});
-              setCopiedSyncToast(label);
-              setTimeout(() => setCopiedSyncToast(null), 2200);
-          };
-
-          return (
-              <div className="fixed inset-0 bg-black/85 z-[130] flex items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto">
-                  <div className="bg-slate-900 border border-cyan-500/30 rounded-2xl w-full max-w-md p-5 sm:p-6 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto">
-                      <div className="flex items-center justify-between border-b border-white/10 pb-3">
-                          <div>
-                              <h3 className="text-lg font-black text-white uppercase italic tracking-tight">🔗 Sincronizar Marcador</h3>
-                              <p className="text-[11px] text-slate-400">Comparte solo el marcador en vivo hacia otra página web</p>
-                          </div>
-                          <button onClick={() => setShowScoreSyncModal(false)} className="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold">✕</button>
-                      </div>
-
-                      {!activeCode ? (
-                          <div className="text-center py-4 space-y-4">
-                              <p className="text-xs text-slate-300">Genera un código o pega el código / enlace de tu otra página para sincronizar solo el marcador.</p>
-                              <button
-                                  onClick={() => ensureCodeAndEnable(true)}
-                                  className="w-full py-3.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs uppercase tracking-widest min-h-[46px]"
-                              >
-                                  ✨ Generar Código de Conexión
-                              </button>
-                              <div className="flex gap-2 pt-1">
-                                  <input
-                                      type="text"
-                                      value={customScoreCodeInput}
-                                      onChange={e => setCustomScoreCodeInput(e.target.value)}
-                                      placeholder="Código (MRC-1234) o enlace web"
-                                      className="flex-1 px-3 py-2 bg-black/60 border border-white/15 rounded-xl text-white text-xs font-mono outline-none focus:border-cyan-400"
-                                  />
-                                  <button
-                                      type="button"
-                                      onClick={() => ensureCodeAndEnable(false, customScoreCodeInput)}
-                                      disabled={!sanitizeSyncCode(customScoreCodeInput) && !isHttpUrl(customScoreCodeInput)}
-                                      className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white text-xs font-bold uppercase"
-                                  >
-                                      Usar
-                                  </button>
-                              </div>
-                          </div>
-                      ) : (
-                          <>
-                              <div className="bg-black/50 border border-cyan-500/30 rounded-2xl p-4 flex items-center justify-between gap-3">
-                                  <div>
-                                      <span className="text-[10px] font-bold uppercase tracking-widest text-slate-400 block">Código de Conexión</span>
-                                      <span className="text-3xl font-mono font-black text-cyan-300 tracking-widest select-all">{activeCode}</span>
-                                  </div>
-                                  <button
-                                      onClick={toggleSyncActive}
-                                      className={`px-3.5 py-2 rounded-xl text-xs font-black uppercase min-h-[40px] ${
-                                          isSyncOn ? 'bg-emerald-500 text-slate-950' : 'bg-slate-700 text-slate-300'
-                                      }`}
-                                  >
-                                      {isSyncOn ? '● En Vivo' : 'Pausado'}
-                                  </button>
-                              </div>
-
-                              {isSyncOn && (
-                                  <div className={`px-3 py-2 rounded-xl border text-[11px] font-bold flex items-center justify-between ${
-                                      scoreSyncStatus?.ok
-                                          ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
-                                          : scoreSyncStatus?.error
-                                              ? 'bg-rose-500/15 border-rose-500/35 text-rose-300'
-                                              : 'bg-cyan-500/10 border-cyan-500/30 text-cyan-200'
-                                  }`}>
-                                      <span>
-                                          {scoreSyncStatus?.ok
-                                              ? `🟢 Transmitiendo en vivo (${scoreSyncStatus.at})`
-                                              : scoreSyncStatus?.error
-                                                  ? `⚠️ Error: ${scoreSyncStatus.error}`
-                                                  : '⏳ Conectando marcación...'}
-                                      </span>
-                                      <button
-                                          onClick={() => publishNow(activeCode, liveMatch)}
-                                          className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] uppercase"
-                                      >
-                                          Reenviar
-                                      </button>
-                                  </div>
-                              )}
-
-                              <div className="grid grid-cols-2 gap-2">
-                                  <button
-                                      onClick={() => handleCopy(activeCode, 'Código copiado')}
-                                      className="py-2.5 px-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-black uppercase min-h-[42px]"
-                                  >
-                                      📋 Copiar Código
-                                  </button>
-                                  <button
-                                      onClick={() => ensureCodeAndEnable(true)}
-                                      className="py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold uppercase min-h-[42px]"
-                                  >
-                                      🔄 Nuevo Código
-                                  </button>
-                              </div>
-
-                              <div className="bg-black/40 border border-white/10 rounded-xl p-3 space-y-2.5">
-                                  <div>
-                                      <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300 block mb-1">
-                                          Enlace Directo (Solo Marcador)
-                                      </span>
-                                      <div className="flex gap-1.5">
-                                          <input
-                                              type="text"
-                                              readOnly
-                                              value={scoreShareUrl}
-                                              className="flex-1 px-2.5 py-1.5 bg-black/60 border border-white/10 rounded-lg text-[11px] font-mono text-cyan-200 select-all"
-                                          />
-                                          <button
-                                              type="button"
-                                              onClick={() => handleCopy(scoreShareUrl, 'Enlace Solo Marcador copiado')}
-                                              className="px-2.5 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 text-[10px] font-black uppercase shrink-0"
-                                          >
-                                              Copiar
-                                          </button>
-                                      </div>
-                                  </div>
-
-                                  <div>
-                                      <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300 block mb-1">
-                                          Insertar en Otra Página Web (&lt;iframe&gt;)
-                                      </span>
-                                      <div className="flex gap-1.5">
-                                          <input
-                                              type="text"
-                                              readOnly
-                                              value={iframeCode}
-                                              className="flex-1 px-2.5 py-1.5 bg-black/60 border border-white/10 rounded-lg text-[10px] font-mono text-amber-200 select-all"
-                                          />
-                                          <button
-                                              type="button"
-                                              onClick={() => handleCopy(iframeCode, 'Código HTML iframe copiado')}
-                                              className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-[10px] font-black uppercase shrink-0"
-                                          >
-                                              Copiar
-                                          </button>
-                                      </div>
-                                  </div>
-
-                                  <div>
-                                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
-                                          Endpoint JSON en Tiempo Real (API)
-                                      </span>
-                                      <div className="flex gap-1.5">
-                                          <input
-                                              type="text"
-                                              readOnly
-                                              value={apiJsonUrl}
-                                              className="flex-1 px-2.5 py-1.5 bg-black/60 border border-white/10 rounded-lg text-[11px] font-mono text-emerald-200 select-all"
-                                          />
-                                          <button
-                                              type="button"
-                                              onClick={() => handleCopy(apiJsonUrl, 'URL API copiada')}
-                                              className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 text-[10px] font-black uppercase shrink-0"
-                                          >
-                                              Copiar
-                                          </button>
-                                      </div>
-                                  </div>
-                              </div>
-
-                              <div className="bg-black/30 border border-white/10 rounded-xl p-3 space-y-2">
-                                  <div className="flex gap-1.5">
-                                      <input
-                                          type="text"
-                                          value={customScoreCodeInput}
-                                          onChange={e => setCustomScoreCodeInput(e.target.value)}
-                                          placeholder="Usar código de otra página (ej: MRC-1234)"
-                                          className="flex-1 px-2.5 py-1.5 bg-black/60 border border-white/10 rounded-lg text-white text-[11px] font-mono outline-none focus:border-cyan-400"
-                                      />
-                                      <button
-                                          type="button"
-                                          onClick={() => ensureCodeAndEnable(false, customScoreCodeInput)}
-                                          disabled={!sanitizeSyncCode(customScoreCodeInput) && !isHttpUrl(customScoreCodeInput)}
-                                          className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white text-[10px] font-bold uppercase"
-                                      >
-                                          Conectar
-                                      </button>
-                                  </div>
-                                  <div className="flex gap-1.5">
-                                      <input
-                                          type="url"
-                                          value={scoreWebhookInput !== '' ? scoreWebhookInput : (liveMatch.tvSettings?.scoreWebhookUrl || '')}
-                                          onChange={e => setScoreWebhookInput(e.target.value)}
-                                          placeholder="URL receptora externa opcional (POST JSON)"
-                                          className="flex-1 px-2.5 py-1.5 bg-black/60 border border-white/10 rounded-lg text-white text-[11px] font-mono outline-none focus:border-cyan-400"
-                                      />
-                                      <button
-                                          type="button"
-                                          onClick={saveWebhookUrl}
-                                          className="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 text-[10px] font-bold uppercase"
-                                      >
-                                          Guardar
-                                      </button>
-                                  </div>
-                              </div>
-
-                              <div className="grid grid-cols-2 gap-2">
-                                  <a
-                                      href={isDevPreview ? localScoreUrl : scoreShareUrl}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="py-2.5 px-3 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-100 text-xs font-bold uppercase text-center min-h-[42px] flex items-center justify-center"
-                                  >
-                                      ↗️ Abrir Solo Marcador
-                                  </a>
-                                  <button
-                                      onClick={() => { setShowScoreSyncModal(false); setSyncedScoreViewCode(activeCode); }}
-                                      className="py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 text-xs font-bold uppercase min-h-[42px]"
-                                  >
-                                      👁️ Vista Previa Aquí
-                                  </button>
-                              </div>
-
-                              {copiedSyncToast && (
-                                  <p className="text-center text-xs font-bold text-emerald-400">{copiedSyncToast}</p>
-                              )}
-                          </>
-                      )}
-                  </div>
-              </div>
           );
       })()}
 
@@ -4886,14 +4526,58 @@ export const App: React.FC = () => {
         onClose={() => setShowTeamLogoModal(false)}
       />
 
-      {/* TOURNAMENT LOGO IMAGE PICKER MODAL */}
+      {/* TOURNAMENT LOGO IMAGE PICKER MODAL (PRINCIPAL O ADICIONAL DE ÉNFASIS) */}
       <ImageSelectorModal
-        isOpen={showTourneyLogoModal}
-        title="Logo Oficial del Torneo"
-        currentImage={newTourneyData.logoUrl}
+        isOpen={tourneyLogoPickerTarget !== null}
+        title={
+          tourneyLogoPickerTarget === 'create_secondary' ||
+          tourneyLogoPickerTarget === 'edit_secondary' ||
+          tourneyLogoPickerTarget === 'live_secondary'
+            ? 'Logo Adicional de Énfasis'
+            : 'Logo Oficial del Torneo'
+        }
+        currentImage={
+          tourneyLogoPickerTarget === 'create_primary'
+            ? newTourneyData.logoUrl
+            : tourneyLogoPickerTarget === 'create_secondary'
+              ? newTourneyData.secondaryLogoUrl
+              : tourneyLogoPickerTarget === 'edit_primary'
+                ? editTourneyData.logoUrl
+                : tourneyLogoPickerTarget === 'edit_secondary'
+                  ? editTourneyData.secondaryLogoUrl
+                  : activeTournament?.secondaryLogoUrl || ''
+        }
         targetType="team"
-        onSelectImage={(url) => setNewTourneyData(prev => ({ ...prev, logoUrl: url }))}
-        onClose={() => setShowTourneyLogoModal(false)}
+        onSelectImage={(url) => {
+          if (tourneyLogoPickerTarget === 'create_primary') {
+            setNewTourneyData(prev => ({ ...prev, logoUrl: url }));
+          } else if (tourneyLogoPickerTarget === 'create_secondary') {
+            setNewTourneyData(prev => ({ ...prev, secondaryLogoUrl: url }));
+          } else if (tourneyLogoPickerTarget === 'edit_primary') {
+            setEditTourneyData(prev => ({ ...prev, logoUrl: url }));
+          } else if (tourneyLogoPickerTarget === 'edit_secondary') {
+            setEditTourneyData(prev => ({ ...prev, secondaryLogoUrl: url }));
+          } else if (tourneyLogoPickerTarget === 'live_secondary' && activeTournament) {
+            const nextLogos = Array.from(
+              new Set([activeTournament.logoUrl, url, ...(activeTournament.emphasisLogos || [])].filter((x): x is string => Boolean(x)))
+            );
+            updateActiveTournament({ secondaryLogoUrl: url, emphasisLogos: nextLogos });
+            if (liveMatch) {
+              const idx = Math.max(0, nextLogos.indexOf(url));
+              updateLiveMatch(prev => prev ? {
+                ...prev,
+                tvSettings: {
+                  ...(prev.tvSettings || { style: 'horizontal' }),
+                  emphasisLogos: nextLogos,
+                  activeEmphasisLogoIndex: idx,
+                  triggerInLogoTransition: Date.now(),
+                },
+              } : null);
+            }
+          }
+          setTourneyLogoPickerTarget(null);
+        }}
+        onClose={() => setTourneyLogoPickerTarget(null)}
       />
 
         </Layout>

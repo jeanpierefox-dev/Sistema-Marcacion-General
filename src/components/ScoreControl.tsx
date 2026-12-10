@@ -291,22 +291,22 @@ export const ScoreControl: React.FC<ScoreControlProps> = ({
       )}
 
       {/* Coach/Admin Actions */}
-      <div className="mt-4 pt-4 border-t border-white/10 grid grid-cols-2 gap-3">
+      <div className="mt-4 pt-4 border-t border-white/10 grid grid-cols-2 gap-2.5 sm:gap-3">
         <button
           onClick={() => onRequestTimeout(teamId)}
           disabled={disabled || timeoutsUsed >= 2}
-          className="bg-yellow-600/80 hover:bg-yellow-500 disabled:opacity-30 disabled:grayscale text-white py-3 rounded text-sm font-black uppercase tracking-wider flex flex-col items-center shadow-lg transition"
+          className="min-h-[52px] bg-yellow-600/80 hover:bg-yellow-500 disabled:opacity-30 disabled:grayscale text-white py-3 rounded-xl text-sm font-black uppercase tracking-wider flex flex-col items-center justify-center shadow-lg transition active:scale-[0.98]"
         >
           <span>TIEMPO</span>
-          <span className="text-[9px] font-normal opacity-90 mt-1">{timeoutsUsed}/2</span>
+          <span className="text-[10px] font-normal opacity-90 mt-0.5 tabular-nums">{timeoutsUsed}/2</span>
         </button>
         <button
           onClick={() => onRequestSub(teamId)}
           disabled={disabled || subsUsed >= 6}
-          className="bg-blue-600/80 hover:bg-blue-500 disabled:opacity-30 disabled:grayscale text-white py-3 rounded text-sm font-black uppercase tracking-wider flex flex-col items-center shadow-lg transition"
+          className="min-h-[52px] bg-blue-600/80 hover:bg-blue-500 disabled:opacity-30 disabled:grayscale text-white py-3 rounded-xl text-sm font-black uppercase tracking-wider flex flex-col items-center justify-center shadow-lg transition active:scale-[0.98]"
         >
           <span>CAMBIO</span>
-          <span className="text-[9px] font-normal opacity-90 mt-1">{subsUsed}/6</span>
+          <span className="text-[10px] font-normal opacity-90 mt-0.5 tabular-nums">{subsUsed}/6</span>
         </button>
       </div>
     </div>

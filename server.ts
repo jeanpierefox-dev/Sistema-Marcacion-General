@@ -118,8 +118,20 @@ async function startServer() {
   // Create HTTP server
   const server = http.createServer(app);
 
-  // WebSocket Server on dedicated /ws path
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  // WebSocket Server on dedicated /ws path (noServer avoids aborting other upgrade requests)
+  const wss = new WebSocketServer({ noServer: true });
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+      if (pathname === '/ws') {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit('connection', ws, req);
+        });
+      }
+    } catch {
+      try { socket.destroy(); } catch {}
+    }
+  });
 
   // In-memory state
   let state: any = {
@@ -909,8 +921,23 @@ async function startServer() {
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: "spa",
+      plugins: [
+        {
+          name: "disable-vite-client-ws",
+          enforce: "post",
+          transform(code: string, id: string) {
+            if (id.replace(/\\/g, "/").endsWith("/vite/dist/client/client.mjs")) {
+              const patched = code.replace(
+                /let wsTransport = createWebSocketModuleRunnerTransport\([\s\S]*?(?=\n\s*return \{)/,
+                "let wsTransport = { async connect() {}, async disconnect() {}, send() {} };"
+              );
+              return { code: patched, map: null };
+            }
+          },
+        },
+      ],
     });
     app.use(vite.middlewares);
   } else {

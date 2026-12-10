@@ -41,9 +41,13 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
   const [cameraLabel, setCameraLabel] = useState('Cámara Celular VAR');
   const [assignedSection, setAssignedSection] = useState<string>('attack');
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [rotationDeg, setRotationDeg] = useState<0 | 90 | 270>(0);
   const [status, setStatus] = useState<'idle' | 'connecting' | 'streaming' | 'error'>('idle');
   const [errorMessage, setErrorMessage] = useState('');
   const [resolvedCodeBadge, setResolvedCodeBadge] = useState<string | null>(null);
+
+  const rotationDegRef = useRef<0 | 90 | 270>(0);
+  rotationDegRef.current = rotationDeg;
 
   const statusRef = useRef<'idle' | 'connecting' | 'streaming' | 'error'>('idle');
   const setStatusSafe = (next: 'idle' | 'connecting' | 'streaming' | 'error') => {
@@ -287,8 +291,9 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       {
         video: {
           facingMode: preferredFacing,
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          aspectRatio: { ideal: 16 / 9 },
           frameRate: { ideal: 30 },
         },
         audio: false,
@@ -433,47 +438,71 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       }
     };
 
-    const captureFrame = (): string => {
+    const drawHorizontalFrame = (
+      canvas: HTMLCanvasElement,
+      ctx: CanvasRenderingContext2D | null,
+      maxEdge: number,
+      quality: number
+    ): string => {
       const videoEl = videoRef.current;
-      if (captureCtx && videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
-        try {
-          const vw = videoEl.videoWidth;
-          const vh = videoEl.videoHeight;
-          const maxEdge = 960;
-          const scale = Math.min(1, maxEdge / Math.max(vw, vh));
-          const cw = Math.max(2, Math.round(vw * scale));
-          const ch = Math.max(2, Math.round(vh * scale));
-          if (captureCanvas.width !== cw || captureCanvas.height !== ch) {
-            captureCanvas.width = cw;
-            captureCanvas.height = ch;
-          }
-          captureCtx.drawImage(videoEl, 0, 0, cw, ch);
-          return captureCanvas.toDataURL('image/jpeg', 0.78);
-        } catch {}
+      if (!ctx || !videoEl || videoEl.readyState < 2 || videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0) {
+        return '';
       }
-      return '';
+      try {
+        const vw = videoEl.videoWidth;
+        const vh = videoEl.videoHeight;
+        const rot = rotationDegRef.current;
+
+        if (rot === 90 || rot === 270) {
+          // Fuente rotada 90°/270° -> salida siempre horizontal (16:9 si la resultante es vertical)
+          const rw = vh;
+          const rh = vw;
+          const isHoriz = rw >= rh;
+          const cw = Math.max(2, Math.round(Math.min(maxEdge, isHoriz ? rw : Math.round(rh * (16 / 9)))));
+          const ch = Math.max(2, Math.round(isHoriz ? (rh / rw) * cw : cw * (9 / 16)));
+          if (canvas.width !== cw || canvas.height !== ch) {
+            canvas.width = cw;
+            canvas.height = ch;
+          }
+          ctx.clearRect(0, 0, cw, ch);
+          ctx.save();
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.translate(cw / 2, ch / 2);
+          ctx.rotate((rot * Math.PI) / 180);
+          const scale = Math.max(cw / vh, ch / vw);
+          ctx.drawImage(videoEl, -(vw * scale) / 2, -(vh * scale) / 2, vw * scale, vh * scale);
+          ctx.restore();
+          return canvas.toDataURL('image/jpeg', quality);
+        }
+
+        // Si llega en vertical (celular parado), recortar franja horizontal 16:9 centrada
+        const sx = 0;
+        const isPortrait = vh > vw;
+        const sw = vw;
+        const sh = isPortrait ? Math.max(2, Math.min(vh, Math.round(vw * (9 / 16)))) : vh;
+        const sy = isPortrait ? Math.max(0, Math.round((vh - sh) / 2)) : 0;
+
+        const scale = Math.min(1, maxEdge / Math.max(sw, sh));
+        const cw = Math.max(2, Math.round(sw * scale));
+        const ch = Math.max(2, Math.round(sh * scale));
+        if (canvas.width !== cw || canvas.height !== ch) {
+          canvas.width = cw;
+          canvas.height = ch;
+        }
+        ctx.clearRect(0, 0, cw, ch);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, cw, ch);
+        return canvas.toDataURL('image/jpeg', quality);
+      } catch {
+        return '';
+      }
     };
 
-    const captureRelayThumbFrame = (): string => {
-      const videoEl = videoRef.current;
-      if (cloudCtx && videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
-        try {
-          const vw = videoEl.videoWidth;
-          const vh = videoEl.videoHeight;
-          const maxEdge = 560;
-          const scale = Math.min(1, maxEdge / Math.max(vw, vh));
-          const cw = Math.max(2, Math.round(vw * scale));
-          const ch = Math.max(2, Math.round(vh * scale));
-          if (cloudCanvas.width !== cw || cloudCanvas.height !== ch) {
-            cloudCanvas.width = cw;
-            cloudCanvas.height = ch;
-          }
-          cloudCtx.drawImage(videoEl, 0, 0, cw, ch);
-          return cloudCanvas.toDataURL('image/jpeg', 0.58);
-        } catch {}
-      }
-      return '';
-    };
+    const captureFrame = (): string => drawHorizontalFrame(captureCanvas, captureCtx, 1920, 0.92);
+
+    const captureRelayThumbFrame = (): string => drawHorizontalFrame(cloudCanvas, cloudCtx, 1080, 0.8);
 
     const applyResolvedInfo = (info: ResolvedCodeInfo) => {
       if (!info.found) return;
@@ -1047,54 +1076,75 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
     }
   };
 
-  return (
-    <div className="fixed inset-0 w-full h-full bg-black text-white overflow-hidden select-none touch-none">
-      <video
-        ref={videoRef}
-        autoPlay
-        playsInline
-        muted
-        className="absolute inset-0 w-full h-full object-contain bg-black z-0"
-      />
+  const cycleHorizontalRotation = () => {
+    setRotationDeg((prev) => (prev === 0 ? 90 : prev === 90 ? 270 : 0));
+  };
 
-      <div className="absolute top-4 inset-x-4 z-30 flex items-center justify-between pointer-events-none">
-        <div className="flex items-center gap-2 bg-black/75 backdrop-blur-md px-3.5 py-1.5 rounded-full border border-white/20 shadow-xl pointer-events-auto">
+  return (
+    <div className="fixed inset-0 w-full h-full bg-black text-white overflow-hidden select-none touch-none flex items-center justify-center">
+      {/* Marco estricto 16:9 horizontal para que toda señal salga en formato horizontal */}
+      <div className="relative w-full aspect-video max-h-full max-w-full bg-black overflow-hidden flex items-center justify-center z-0">
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted
+          style={rotationDeg !== 0 ? { transform: `rotate(${rotationDeg}deg) scale(1.78)` } : undefined}
+          className="w-full h-full object-cover bg-black z-0 transition-transform duration-200"
+        />
+      </div>
+
+      <div className="absolute top-3 inset-x-3 sm:top-4 sm:inset-x-4 z-30 flex items-center justify-between gap-2 pointer-events-none">
+        <div className="flex items-center gap-2 bg-black/75 backdrop-blur-md px-3 py-2 min-h-[44px] rounded-full border border-white/20 shadow-xl pointer-events-auto max-w-[60%] truncate">
           {status === 'streaming' ? (
             <>
-              <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse"></span>
-              <span className="text-[11px] font-black uppercase tracking-wider text-white">
-                🔴 EN VIVO • {cameraLabel}
+              <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse shrink-0"></span>
+              <span className="text-[11px] font-black uppercase tracking-wider text-white truncate">
+                🔴 EN VIVO • {cameraLabel} · 16:9
               </span>
             </>
           ) : status === 'connecting' ? (
             <>
-              <span className="w-2.5 h-2.5 rounded-full bg-yellow-400 animate-spin"></span>
-              <span className="text-[11px] font-bold uppercase tracking-wider text-yellow-300">
+              <span className="w-2.5 h-2.5 rounded-full bg-yellow-400 animate-spin shrink-0"></span>
+              <span className="text-[11px] font-bold uppercase tracking-wider text-yellow-300 truncate">
                 CONECTANDO AL VAR...
               </span>
             </>
           ) : status === 'error' ? (
             <>
-              <span className="w-2.5 h-2.5 rounded-full bg-rose-500"></span>
-              <span className="text-[11px] font-bold uppercase tracking-wider text-rose-300">
+              <span className="w-2.5 h-2.5 rounded-full bg-rose-500 shrink-0"></span>
+              <span className="text-[11px] font-bold uppercase tracking-wider text-rose-300 truncate">
                 ERROR DE CONEXIÓN
               </span>
             </>
           ) : (
             <>
-              <span className="w-2.5 h-2.5 rounded-full bg-slate-400"></span>
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
-                LISTO PARA CONECTAR
+              <span className="w-2.5 h-2.5 rounded-full bg-slate-400 shrink-0"></span>
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-300 truncate">
+                LISTO PARA CONECTAR (16:9)
               </span>
             </>
           )}
         </div>
 
-        <div className="flex items-center gap-2 pointer-events-auto">
+        <div className="flex items-center gap-1.5 sm:gap-2 pointer-events-auto shrink-0">
+          <button
+            type="button"
+            onClick={cycleHorizontalRotation}
+            className={`px-2.5 h-11 rounded-full backdrop-blur-md border text-xs font-black flex items-center justify-center shadow-xl active:scale-95 transition ${
+              rotationDeg !== 0
+                ? 'bg-cyan-500 text-slate-950 border-cyan-300'
+                : 'bg-black/70 text-white border-white/20'
+            }`}
+            title="Rotar imagen 90° para encuadre horizontal"
+          >
+            📐 {rotationDeg === 0 ? '90°' : `${rotationDeg}°`}
+          </button>
+
           <button
             type="button"
             onClick={toggleFacingMode}
-            className="w-10 h-10 rounded-full bg-black/70 backdrop-blur-md border border-white/20 text-white flex items-center justify-center text-base shadow-xl active:scale-95 transition"
+            className="w-11 h-11 rounded-full bg-black/70 backdrop-blur-md border border-white/20 text-white flex items-center justify-center text-base shadow-xl active:scale-95 transition"
             title="Cambiar Cámara Delantera / Trasera"
           >
             🔄
@@ -1107,7 +1157,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
               stopTransmission();
               onExit();
             }}
-            className="w-10 h-10 rounded-full bg-black/70 backdrop-blur-md border border-white/20 text-white flex items-center justify-center text-sm font-bold shadow-xl active:scale-95 transition"
+            className="w-11 h-11 rounded-full bg-black/70 backdrop-blur-md border border-white/20 text-white flex items-center justify-center text-sm font-bold shadow-xl active:scale-95 transition"
             title="Cerrar Transmisión"
           >
             ✕
@@ -1115,10 +1165,10 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         </div>
       </div>
 
-      <div className="absolute inset-0 pointer-events-none z-10 flex items-center justify-center">
-        <div className="w-[85%] h-[75%] border border-white/15 rounded-3xl relative">
-          <div className="absolute top-2 left-3 text-[9px] font-mono text-white/40 uppercase tracking-widest">
-            VAR CHALLENGE • EN VIVO
+      <div className="absolute inset-0 pointer-events-none z-10 flex items-center justify-center px-3">
+        <div className="w-full max-w-[94%] aspect-video max-h-[82%] border border-cyan-400/25 rounded-2xl relative">
+          <div className="absolute top-2 left-3 text-[9px] font-mono text-cyan-300/80 uppercase tracking-widest">
+            VAR HORIZONTAL 16:9 • EN VIVO
           </div>
           <div className="absolute -top-1 -left-1 w-3 h-3 border-t-2 border-l-2 border-cyan-400"></div>
           <div className="absolute -top-1 -right-1 w-3 h-3 border-t-2 border-r-2 border-cyan-400"></div>
@@ -1128,8 +1178,8 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       </div>
 
       {status !== 'streaming' && status !== 'connecting' && (
-        <div className="absolute inset-0 bg-black/85 backdrop-blur-md z-40 flex flex-col items-center justify-center p-5 text-center overflow-y-auto">
-          <div className="max-w-sm w-full bg-slate-900/95 border border-cyan-500/35 p-6 rounded-3xl shadow-2xl flex flex-col gap-3.5">
+        <div className="absolute inset-0 bg-black/85 backdrop-blur-md z-40 flex flex-col items-center justify-center p-3 sm:p-5 text-center overflow-y-auto touch-pan-y">
+          <div className="max-w-sm w-full bg-slate-900/95 border border-cyan-500/35 p-4 sm:p-6 rounded-3xl shadow-2xl flex flex-col gap-3 my-auto">
             <span className="text-4xl">📹</span>
             <div>
               <h2 className="text-lg font-black uppercase text-white tracking-wide">
@@ -1197,7 +1247,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
             <button
               type="button"
               onClick={handleManualStart}
-              className="w-full bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white font-black text-sm py-3.5 rounded-2xl uppercase tracking-wider shadow-lg shadow-red-600/30 active:scale-95 transition mt-1"
+              className="w-full min-h-[48px] bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white font-black text-sm py-3.5 rounded-2xl uppercase tracking-wider shadow-lg shadow-red-600/30 active:scale-95 transition mt-1"
             >
               🔴 Conectar y Transmitir
             </button>
@@ -1209,7 +1259,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
                 stopTransmission();
                 onExit();
               }}
-              className="text-xs text-slate-400 hover:text-white uppercase tracking-wider py-1"
+              className="min-h-[44px] text-xs text-slate-400 hover:text-white uppercase tracking-wider py-2"
             >
               Cancelar y Salir
             </button>

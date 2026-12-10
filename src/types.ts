@@ -78,6 +78,8 @@ export interface Tournament {
   ownerId: string; // ID of the ADMIN who created it
   name: string;
   logoUrl?: string;
+  secondaryLogoUrl?: string;
+  emphasisLogos?: string[];
   startDate: string;
   endDate: string;
   teams: Team[];
@@ -133,6 +135,8 @@ export interface LiveMatchState {
   tvSettings?: {
     style: 'horizontal' | 'vertical';
     triggerInLogoTransition?: number;
+    activeEmphasisLogoIndex?: number;
+    emphasisLogos?: string[];
     triggerHawkEye?: number;
     hawkEyeStatus?: 'in' | 'out' | null;
     showPlayerStats?: boolean;
@@ -173,10 +177,13 @@ export interface LiveMatchState {
     };
     timeoutCameraActive?: boolean;
     timeoutCameraTeam?: 'teamA' | 'teamB' | 'both';
+    halftimeActive?: boolean;
+    halftimeLeftCamId?: string;
+    halftimeRightCamId?: string;
+    halftimeSubtitle?: string;
     roulette?: RouletteState;
-    scoreSyncCode?: string;
-    scoreSyncActive?: boolean;
-    scoreWebhookUrl?: string;
+    showScoreboard?: boolean;
+    showDigitalScoreboard?: boolean;
   };
 }
 
@@ -204,29 +211,6 @@ export interface RouletteState {
   rotationDeg?: number;
   updatedAt?: number | string;
   explicitlyActivatedAt?: number;
-}
-
-export interface SyncedScoreboardPayload {
-  code: string;
-  matchId: string;
-  tournamentName: string;
-  tournamentLogo?: string;
-  status: 'warmup' | 'playing' | 'paused' | 'finished_set' | 'finished';
-  currentSet: number;
-  scoreA: number;
-  scoreB: number;
-  setsWonA: number;
-  setsWonB: number;
-  sets: { scoreA: number; scoreB: number }[];
-  servingTeamId: string;
-  timeoutsA: number;
-  timeoutsB: number;
-  substitutionsA: number;
-  substitutionsB: number;
-  teamA: { id: string; name: string; logoUrl?: string; color?: string };
-  teamB: { id: string; name: string; logoUrl?: string; color?: string };
-  swapSides?: boolean;
-  updatedAt: number | string;
 }
 
 export interface VarChallengeState {
