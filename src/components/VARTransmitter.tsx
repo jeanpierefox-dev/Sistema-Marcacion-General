@@ -293,7 +293,6 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
           facingMode: preferredFacing,
           width: { ideal: 1920 },
           height: { ideal: 1080 },
-          aspectRatio: { ideal: 16 / 9 },
           frameRate: { ideal: 30 },
         },
         audio: false,
@@ -438,7 +437,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       }
     };
 
-    const drawHorizontalFrame = (
+    const captureNativeFrame = (
       canvas: HTMLCanvasElement,
       ctx: CanvasRenderingContext2D | null,
       maxEdge: number,
@@ -454,12 +453,13 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         const rot = rotationDegRef.current;
 
         if (rot === 90 || rot === 270) {
-          // Fuente rotada 90°/270° -> salida siempre horizontal (16:9 si la resultante es vertical)
           const rw = vh;
           const rh = vw;
-          const isHoriz = rw >= rh;
-          const cw = Math.max(2, Math.round(Math.min(maxEdge, isHoriz ? rw : Math.round(rh * (16 / 9)))));
-          const ch = Math.max(2, Math.round(isHoriz ? (rh / rw) * cw : cw * (9 / 16)));
+          const scale = Math.min(1, maxEdge / Math.max(rw, rh));
+          const cw = Math.max(2, Math.round(rw * scale));
+          const ch = Math.max(2, Math.round(rh * scale));
+          const dw = Math.max(2, Math.round(vw * scale));
+          const dh = Math.max(2, Math.round(vh * scale));
           if (canvas.width !== cw || canvas.height !== ch) {
             canvas.width = cw;
             canvas.height = ch;
@@ -470,22 +470,15 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
           ctx.imageSmoothingQuality = 'high';
           ctx.translate(cw / 2, ch / 2);
           ctx.rotate((rot * Math.PI) / 180);
-          const scale = Math.max(cw / vh, ch / vw);
-          ctx.drawImage(videoEl, -(vw * scale) / 2, -(vh * scale) / 2, vw * scale, vh * scale);
+          ctx.drawImage(videoEl, -dw / 2, -dh / 2, dw, dh);
           ctx.restore();
           return canvas.toDataURL('image/jpeg', quality);
         }
 
-        // Si llega en vertical (celular parado), recortar franja horizontal 16:9 centrada
-        const sx = 0;
-        const isPortrait = vh > vw;
-        const sw = vw;
-        const sh = isPortrait ? Math.max(2, Math.min(vh, Math.round(vw * (9 / 16)))) : vh;
-        const sy = isPortrait ? Math.max(0, Math.round((vh - sh) / 2)) : 0;
-
-        const scale = Math.min(1, maxEdge / Math.max(sw, sh));
-        const cw = Math.max(2, Math.round(sw * scale));
-        const ch = Math.max(2, Math.round(sh * scale));
+        // Capturar el encuadre completo en el tamaño normal/nativo de la cámara sin recortar
+        const scale = Math.min(1, maxEdge / Math.max(vw, vh));
+        const cw = Math.max(2, Math.round(vw * scale));
+        const ch = Math.max(2, Math.round(vh * scale));
         if (canvas.width !== cw || canvas.height !== ch) {
           canvas.width = cw;
           canvas.height = ch;
@@ -493,16 +486,16 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         ctx.clearRect(0, 0, cw, ch);
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
-        ctx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, cw, ch);
+        ctx.drawImage(videoEl, 0, 0, vw, vh, 0, 0, cw, ch);
         return canvas.toDataURL('image/jpeg', quality);
       } catch {
         return '';
       }
     };
 
-    const captureFrame = (): string => drawHorizontalFrame(captureCanvas, captureCtx, 1920, 0.92);
+    const captureFrame = (): string => captureNativeFrame(captureCanvas, captureCtx, 1920, 0.92);
 
-    const captureRelayThumbFrame = (): string => drawHorizontalFrame(cloudCanvas, cloudCtx, 1080, 0.8);
+    const captureRelayThumbFrame = (): string => captureNativeFrame(cloudCanvas, cloudCtx, 1080, 0.8);
 
     const applyResolvedInfo = (info: ResolvedCodeInfo) => {
       if (!info.found) return;
@@ -1082,15 +1075,25 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
 
   return (
     <div className="fixed inset-0 w-full h-full bg-black text-white overflow-hidden select-none touch-none flex items-center justify-center">
-      {/* Marco estricto 16:9 horizontal para que toda señal salga en formato horizontal */}
-      <div className="relative w-full aspect-video max-h-full max-w-full bg-black overflow-hidden flex items-center justify-center z-0">
+      {/* Cámara en tamaño normal/original sin recortes ni zoom forzado */}
+      <div className="relative w-full h-full bg-black overflow-hidden flex items-center justify-center z-0">
         <video
           ref={videoRef}
           autoPlay
           playsInline
           muted
-          style={rotationDeg !== 0 ? { transform: `rotate(${rotationDeg}deg) scale(1.78)` } : undefined}
-          className="w-full h-full object-cover bg-black z-0 transition-transform duration-200"
+          style={
+            rotationDeg !== 0
+              ? {
+                  width: '100vh',
+                  height: '100vw',
+                  maxWidth: 'none',
+                  maxHeight: 'none',
+                  transform: `rotate(${rotationDeg}deg)`,
+                }
+              : undefined
+          }
+          className="w-full h-full object-contain bg-black z-0 transition-transform duration-200"
         />
       </div>
 
@@ -1100,7 +1103,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
             <>
               <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse shrink-0"></span>
               <span className="text-[11px] font-black uppercase tracking-wider text-white truncate">
-                🔴 EN VIVO • {cameraLabel} · 16:9
+                🔴 EN VIVO • {cameraLabel}
               </span>
             </>
           ) : status === 'connecting' ? (
@@ -1121,7 +1124,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
             <>
               <span className="w-2.5 h-2.5 rounded-full bg-slate-400 shrink-0"></span>
               <span className="text-[11px] font-bold uppercase tracking-wider text-slate-300 truncate">
-                LISTO PARA CONECTAR (16:9)
+                LISTO PARA CONECTAR
               </span>
             </>
           )}
@@ -1136,7 +1139,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
                 ? 'bg-cyan-500 text-slate-950 border-cyan-300'
                 : 'bg-black/70 text-white border-white/20'
             }`}
-            title="Rotar imagen 90° para encuadre horizontal"
+            title="Rotar imagen 90°"
           >
             📐 {rotationDeg === 0 ? '90°' : `${rotationDeg}°`}
           </button>
@@ -1165,15 +1168,15 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         </div>
       </div>
 
-      <div className="absolute inset-0 pointer-events-none z-10 flex items-center justify-center px-3">
-        <div className="w-full max-w-[94%] aspect-video max-h-[82%] border border-cyan-400/25 rounded-2xl relative">
-          <div className="absolute top-2 left-3 text-[9px] font-mono text-cyan-300/80 uppercase tracking-widest">
-            VAR HORIZONTAL 16:9 • EN VIVO
+      <div className="absolute inset-0 pointer-events-none z-10 p-3 sm:p-5">
+        <div className="w-full h-full border border-cyan-400/20 rounded-2xl relative">
+          <div className="absolute bottom-2 left-3 text-[9px] font-mono text-cyan-300/75 uppercase tracking-widest">
+            CÁMARA VAR • TAMAÑO NORMAL
           </div>
-          <div className="absolute -top-1 -left-1 w-3 h-3 border-t-2 border-l-2 border-cyan-400"></div>
-          <div className="absolute -top-1 -right-1 w-3 h-3 border-t-2 border-r-2 border-cyan-400"></div>
-          <div className="absolute -bottom-1 -left-1 w-3 h-3 border-b-2 border-l-2 border-cyan-400"></div>
-          <div className="absolute -bottom-1 -right-1 w-3 h-3 border-b-2 border-r-2 border-cyan-400"></div>
+          <div className="absolute -top-0.5 -left-0.5 w-3 h-3 border-t-2 border-l-2 border-cyan-400"></div>
+          <div className="absolute -top-0.5 -right-0.5 w-3 h-3 border-t-2 border-r-2 border-cyan-400"></div>
+          <div className="absolute -bottom-0.5 -left-0.5 w-3 h-3 border-b-2 border-l-2 border-cyan-400"></div>
+          <div className="absolute -bottom-0.5 -right-0.5 w-3 h-3 border-b-2 border-r-2 border-cyan-400"></div>
         </div>
       </div>
 

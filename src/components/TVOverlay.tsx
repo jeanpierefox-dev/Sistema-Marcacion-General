@@ -187,7 +187,7 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
                 el.srcObject = fallbackStream;
               }
             }}
-            className="w-full h-full object-cover"
+            className="w-full h-full object-contain bg-black"
           />
         </div>
         <div className="absolute bottom-20 md:bottom-24 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 bg-slate-950/80 backdrop-blur-md border border-emerald-500/40 rounded-full px-3.5 py-1.5 shadow-xl">
@@ -309,7 +309,7 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
                 el.srcObject = fallbackStream;
               }
             }}
-            className="w-full h-full object-cover"
+            className="w-full h-full object-contain bg-black"
           />
         </div>
       </div>
@@ -1577,7 +1577,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                 autoPlay 
                 playsInline 
                 muted={!isViewer}
-                className="absolute inset-0 w-full h-full object-cover"
+                className="absolute inset-0 w-full h-full object-contain bg-black"
                 style={{ zIndex: -1 }} 
             />
             <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent pointer-events-none" style={{ zIndex: 0 }}></div>
@@ -4026,7 +4026,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                         el.play().catch(() => {});
                       }
                     }}
-                    className="w-full h-full object-cover"
+                    className="w-full h-full object-contain bg-black"
                   />
                   <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-black/70 border border-white/20 text-[9px] sm:text-[10px] font-black uppercase text-white tracking-wider">
                     {feed.label}
@@ -4040,7 +4040,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                   <img
                     src={feed.frameDataUrl}
                     alt={feed.label}
-                    className="w-full h-full object-cover"
+                    className="w-full h-full object-contain bg-black"
                   />
                   <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-black/70 border border-white/20 text-[9px] sm:text-[10px] font-black uppercase text-white tracking-wider">
                     {feed.label}

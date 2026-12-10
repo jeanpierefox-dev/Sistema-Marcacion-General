@@ -133,7 +133,12 @@ async function startServer() {
     }
   });
 
-  // In-memory state
+  // Persistent disk backup for server restarts + in-memory appStateRooms
+  const STATE_CACHE_FILE = path.join("/tmp", "jsport_app_state_cache.json");
+  const appStateRooms: Record<string, { data: any; updatedAt: number; clientId?: string }> = {};
+  const appStateSse: Record<string, Set<express.Response>> = {};
+  const hydratingRooms = new Map<string, Promise<{ data: any; updatedAt: number; clientId?: string } | null>>();
+
   let state: any = {
     users: [],
     teams: [],
@@ -141,21 +146,143 @@ async function startServer() {
     liveMatch: null,
   };
 
+  try {
+    if (fs.existsSync(STATE_CACHE_FILE)) {
+      const rawCache = fs.readFileSync(STATE_CACHE_FILE, "utf8");
+      const parsedCache = JSON.parse(rawCache);
+      if (parsedCache && typeof parsedCache === "object") {
+        for (const [k, v] of Object.entries<any>(parsedCache)) {
+          if (v && typeof v === "object" && "data" in v) {
+            appStateRooms[k] = {
+              data: v.data,
+              updatedAt: Number(v.updatedAt) || Date.now(),
+              clientId: v.clientId,
+            };
+            state[k] = v.data;
+          }
+        }
+      }
+    }
+  } catch {}
+
+  let persistTimer: ReturnType<typeof setTimeout> | null = null;
+  const schedulePersistCache = () => {
+    if (persistTimer) return;
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      try {
+        fs.writeFile(STATE_CACHE_FILE, JSON.stringify(appStateRooms), () => {});
+      } catch {}
+    }, 450);
+  };
+
+  const hydrateAppStateRoom = async (key: string): Promise<{ data: any; updatedAt: number; clientId?: string } | null> => {
+    if (!key) return null;
+    if (appStateRooms[key]) return appStateRooms[key];
+    const existingPromise = hydratingRooms.get(key);
+    if (existingPromise) return existingPromise;
+
+    const p = (async () => {
+      try {
+        const remote = await readFirestoreAppState(key);
+        if (remote !== null && remote !== undefined && !appStateRooms[key]) {
+          const entry = { data: remote, updatedAt: Date.now() };
+          appStateRooms[key] = entry;
+          state[key] = remote;
+          schedulePersistCache();
+          return entry;
+        }
+        return appStateRooms[key] || null;
+      } finally {
+        hydratingRooms.delete(key);
+      }
+    })();
+
+    hydratingRooms.set(key, p);
+    return p;
+  };
+
+  const updateAppStateRoom = (
+    rawKey: string,
+    data: any,
+    clientId?: string,
+    excludeWs?: WebSocket
+  ) => {
+    const key = String(rawKey || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+    if (!key) return null;
+    const prevTs = appStateRooms[key]?.updatedAt || 0;
+    const updatedAt = Math.max(Date.now(), prevTs + 1);
+    const entry = {
+      data: data ?? null,
+      updatedAt,
+      ...(clientId ? { clientId: String(clientId).slice(0, 48) } : {}),
+    };
+    appStateRooms[key] = entry;
+    state[key] = entry.data;
+    schedulePersistCache();
+
+    const clients = appStateSse[key];
+    if (clients && clients.size > 0) {
+      const sseMsg = `data: ${JSON.stringify(entry)}\n\n`;
+      clients.forEach((clientRes) => {
+        try {
+          clientRes.write(sseMsg);
+        } catch {
+          clients.delete(clientRes);
+        }
+      });
+    }
+
+    const wsPayload = JSON.stringify({
+      type: "STATE_SYNC",
+      path: key,
+      data: entry.data,
+      updatedAt,
+      clientId: entry.clientId,
+    });
+    wss.clients.forEach((client) => {
+      if (client !== excludeWs && client.readyState === WebSocket.OPEN) {
+        try {
+          client.send(wsPayload);
+        } catch {}
+      }
+    });
+
+    return entry;
+  };
+
   wss.on('connection', (ws) => {
-    ws.send(JSON.stringify({ type: 'INIT', data: state }));
+    const sendSnapshot = () => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      try {
+        ws.send(JSON.stringify({ type: 'INIT', data: state, rooms: appStateRooms }));
+      } catch {}
+    };
+
+    const missingCore = ['users', 'teams', 'tournaments', 'liveMatch'].filter((k) => !appStateRooms[k]);
+    if (missingCore.length > 0) {
+      Promise.all(missingCore.map((k) => hydrateAppStateRoom(k))).then(() => {
+        sendSnapshot();
+      }).catch(() => {
+        sendSnapshot();
+      });
+    } else {
+      sendSnapshot();
+    }
 
     ws.on('message', (message) => {
       try {
         const parsed = JSON.parse(message.toString());
 
-        if (parsed.type === 'UPDATE') {
-          const { path: statePath, data } = parsed;
-          state[statePath] = data;
-          wss.clients.forEach((client) => {
-            if (client !== ws && client.readyState === WebSocket.OPEN) {
-              client.send(JSON.stringify({ type: 'UPDATE', path: statePath, data }));
-            }
-          });
+        if (parsed.type === 'PING') {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'PONG', serverTime: Date.now() }));
+          }
+        } else if ((parsed.type === 'UPDATE' || parsed.type === 'STATE_SYNC') && parsed.path) {
+          const updated = updateAppStateRoom(parsed.path, parsed.data, parsed.clientId, ws);
+          if (updated && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'STATE_ACK', path: parsed.path, updatedAt: updated.updatedAt }));
+          }
         } else if (parsed.type === 'SYNC_SCORE' && parsed.code && parsed.data) {
           const cleanCode = normalizeRoomCode(parsed.code);
           if (cleanCode) {
@@ -251,7 +378,16 @@ async function startServer() {
             }
           });
         } else if (parsed.type === 'SYNC_REQUEST') {
-          ws.send(JSON.stringify({ type: 'INIT', data: state }));
+          const missingCore = ['users', 'teams', 'tournaments', 'liveMatch'].filter((k) => !appStateRooms[k]);
+          if (missingCore.length > 0) {
+            Promise.all(missingCore.map((k) => hydrateAppStateRoom(k))).then(() => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'INIT', data: state, rooms: appStateRooms }));
+              }
+            }).catch(() => {});
+          } else {
+            ws.send(JSON.stringify({ type: 'INIT', data: state, rooms: appStateRooms }));
+          }
         }
       } catch (e) {
         console.error('Error processing message', e);
@@ -384,10 +520,6 @@ async function startServer() {
     });
   };
 
-  // General app_state relay for resilient sync even when Firestore daily write quota is exhausted
-  const appStateRooms: Record<string, { data: any; updatedAt: number }> = {};
-  const appStateSse: Record<string, Set<express.Response>> = {};
-
   app.use("/api/state", (_req, res, next) => {
     res.header("Access-Control-Allow-Origin", "*");
     res.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -397,29 +529,31 @@ async function startServer() {
     next();
   });
 
-  app.get("/api/state/:path", (req, res) => {
+  app.get("/api/state/:path", async (req, res) => {
     const key = String(req.params.path || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
     if (!key) return res.status(400).json({ error: "Invalid path" });
-    const entry = appStateRooms[key];
+    const entry = appStateRooms[key] || (await hydrateAppStateRoom(key));
     if (!entry) return res.status(404).json({ error: "Not found" });
     res.json(entry);
   });
 
-  app.get("/api/state/:path/stream", (req, res) => {
+  app.get("/api/state/:path/stream", async (req, res) => {
     const key = String(req.params.path || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
     if (!key) return res.status(400).end();
     res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
     res.flushHeaders?.();
     if (!appStateSse[key]) appStateSse[key] = new Set();
     appStateSse[key].add(res);
-    if (appStateRooms[key]) {
-      res.write(`data: ${JSON.stringify(appStateRooms[key])}\n\n`);
+    const entry = appStateRooms[key] || (await hydrateAppStateRoom(key));
+    if (entry) {
+      res.write(`data: ${JSON.stringify(entry)}\n\n`);
     }
     const keepAlive = setInterval(() => {
       try { res.write(": ping\n\n"); } catch {}
-    }, 20000);
+    }, 15000);
     req.on("close", () => {
       clearInterval(keepAlive);
       appStateSse[key]?.delete(res);
@@ -429,18 +563,8 @@ async function startServer() {
   app.post("/api/state/:path", (req, res) => {
     const key = String(req.params.path || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
     if (!key) return res.status(400).json({ error: "Invalid path" });
-    const updatedAt = Number(req.body?.updatedAt) || Date.now();
-    const entry = { data: req.body?.data ?? null, updatedAt };
-    appStateRooms[key] = entry;
-    state[key] = entry.data;
-    const clients = appStateSse[key];
-    if (clients) {
-      const msg = `data: ${JSON.stringify(entry)}\n\n`;
-      clients.forEach((clientRes) => {
-        try { clientRes.write(msg); } catch { clients.delete(clientRes); }
-      });
-    }
-    res.json({ ok: true, updatedAt });
+    const entry = updateAppStateRoom(key, req.body?.data ?? null, req.body?.clientId);
+    res.json({ ok: true, updatedAt: entry?.updatedAt || Date.now() });
   });
 
   app.get("/api/sync/score", async (req, res) => {

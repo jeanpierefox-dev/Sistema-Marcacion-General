@@ -1013,8 +1013,8 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     }
 
     const attempts: MediaStreamConstraints[] = [
-      { video: { facingMode: { exact: preferredFacing }, width: { ideal: 1920 }, height: { ideal: 1080 }, aspectRatio: { ideal: 16 / 9 } }, audio: false },
-      { video: { facingMode: preferredFacing, width: { ideal: 1920 }, height: { ideal: 1080 }, aspectRatio: { ideal: 16 / 9 } }, audio: false },
+      { video: { facingMode: { exact: preferredFacing }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false },
+      { video: { facingMode: preferredFacing, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false },
       { video: { facingMode: preferredFacing }, audio: false },
       { video: true, audio: false },
     ];
@@ -1086,12 +1086,12 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
     const attempts: MediaStreamConstraints[] = selectedUsbDeviceId
       ? [
-          { video: { deviceId: { exact: selectedUsbDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 }, aspectRatio: { ideal: 16 / 9 } }, audio: false },
+          { video: { deviceId: { exact: selectedUsbDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false },
           { video: { deviceId: { ideal: selectedUsbDeviceId } }, audio: false },
           { video: true, audio: false },
         ]
       : [
-          { video: { width: { ideal: 1920 }, height: { ideal: 1080 }, aspectRatio: { ideal: 16 / 9 } }, audio: false },
+          { video: { width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false },
           { video: true, audio: false },
         ];
 
@@ -1259,14 +1259,9 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
           const vw = videoEl.videoWidth;
           const vh = videoEl.videoHeight;
-          // Normalizar siempre a formato horizontal 16:9 (si la señal entra vertical, recortar franja 16:9 centrada)
-          const isPortrait = vh > vw;
-          const sx = 0;
-          const sw = vw;
-          const sh = isPortrait ? Math.max(2, Math.min(vh, Math.round(vw * (9 / 16)))) : vh;
-          const sy = isPortrait ? Math.max(0, Math.round((vh - sh) / 2)) : 0;
-          const cw = sw;
-          const ch = sh;
+          // Capturar en el tamaño normal/nativo de la cámara sin recortar bordes
+          const cw = vw;
+          const ch = vh;
           if (renderCanvas.width !== cw || renderCanvas.height !== ch) {
             renderCanvas.width = cw;
             renderCanvas.height = ch;
@@ -1275,7 +1270,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           rCtx.imageSmoothingEnabled = true;
           rCtx.imageSmoothingQuality = 'high';
           try {
-            rCtx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, cw, ch);
+            rCtx.drawImage(videoEl, 0, 0, vw, vh, 0, 0, cw, ch);
             const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.93);
             const list = buffersRef.current[cam.id];
             list.push({ timestamp: now, dataUrl });
@@ -1660,8 +1655,8 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     }
 
     const srcCanvas = previewCanvasRef.current;
-    const baseW = srcCanvas && srcCanvas.width >= srcCanvas.height ? srcCanvas.width : 960;
-    const baseH = srcCanvas && srcCanvas.width >= srcCanvas.height ? srcCanvas.height : 540;
+    const fallbackW = srcCanvas && srcCanvas.width > 0 ? srcCanvas.width : 960;
+    const fallbackH = srcCanvas && srcCanvas.height > 0 ? srcCanvas.height : 540;
 
     const workCanvas = document.createElement('canvas');
     const wCtx = workCanvas.getContext('2d');
@@ -1675,8 +1670,8 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       new Promise((resolve) => {
         const img = new Image();
         img.onload = () => {
-          const cw = baseW;
-          const ch = baseH;
+          const cw = img.naturalWidth || fallbackW;
+          const ch = img.naturalHeight || fallbackH;
           if (workCanvas.width !== cw || workCanvas.height !== ch) {
             workCanvas.width = cw;
             workCanvas.height = ch;
@@ -1709,18 +1704,29 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
             sy = Math.max(0, reg.y + inset);
             sw = Math.max(2, Math.min(cw - sx, reg.w - inset * 2));
             sh = Math.max(2, Math.min(ch - sy, reg.h - inset * 2));
+            const layout = computeHorizontalOutputLayout(sw, sh, maxOutEdge, 1.5);
+            if (outCanvas.width !== layout.outW || outCanvas.height !== layout.outH) {
+              outCanvas.width = layout.outW;
+              outCanvas.height = layout.outH;
+            }
+            oCtx.fillStyle = '#000000';
+            oCtx.fillRect(0, 0, layout.outW, layout.outH);
+            oCtx.imageSmoothingEnabled = true;
+            oCtx.imageSmoothingQuality = 'high';
+            oCtx.drawImage(workCanvas, sx, sy, sw, sh, layout.dx, layout.dy, layout.dw, layout.dh);
+          } else {
+            const scale = Math.min(1, maxOutEdge / Math.max(cw, ch));
+            const outW = Math.max(2, Math.round(cw * scale));
+            const outH = Math.max(2, Math.round(ch * scale));
+            if (outCanvas.width !== outW || outCanvas.height !== outH) {
+              outCanvas.width = outW;
+              outCanvas.height = outH;
+            }
+            oCtx.clearRect(0, 0, outW, outH);
+            oCtx.imageSmoothingEnabled = true;
+            oCtx.imageSmoothingQuality = 'high';
+            oCtx.drawImage(workCanvas, 0, 0, cw, ch, 0, 0, outW, outH);
           }
-
-          const layout = computeHorizontalOutputLayout(sw, sh, maxOutEdge, 1.5);
-          if (outCanvas.width !== layout.outW || outCanvas.height !== layout.outH) {
-            outCanvas.width = layout.outW;
-            outCanvas.height = layout.outH;
-          }
-          oCtx.fillStyle = '#000000';
-          oCtx.fillRect(0, 0, layout.outW, layout.outH);
-          oCtx.imageSmoothingEnabled = true;
-          oCtx.imageSmoothingQuality = 'high';
-          oCtx.drawImage(workCanvas, sx, sy, sw, sh, layout.dx, layout.dy, layout.dw, layout.dh);
           try {
             resolve(outCanvas.toDataURL('image/jpeg', jpegQuality));
           } catch {
@@ -2356,7 +2362,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                                 muted
                                 playsInline
                                 autoPlay
-                                className="w-full h-full object-cover bg-black"
+                                className="w-full h-full object-contain bg-black"
                               />
                             ) : latestUrl ? (
                               <img
@@ -2622,7 +2628,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                         el.play().catch(() => {});
                       }
                     }}
-                    className="absolute inset-0 w-full h-full object-cover pointer-events-none z-10 bg-black"
+                    className="absolute inset-0 w-full h-full object-contain pointer-events-none z-10 bg-black"
                   />
                 )}
 

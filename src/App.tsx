@@ -395,12 +395,14 @@ export const App: React.FC = () => {
                       roulette: nextRoulette,
                   },
               };
-              pushData('liveMatch', updated).catch(() => {});
+              if (canControlMatch) {
+                  pushData('liveMatch', updated).catch(() => {});
+              }
               return updated;
           });
       });
       return () => unsub();
-  }, [activeRouletteSyncCode]);
+  }, [activeRouletteSyncCode, canControlMatch]);
 
   // Poll external roulette link periodically for spun data, image, eliminations, and winner updates
   const activeRouletteExternalUrl = liveMatch?.tvSettings?.roulette?.externalUrl || '';
@@ -458,14 +460,16 @@ export const App: React.FC = () => {
                           },
                       },
                   };
-                  pushData('liveMatch', updated).catch(() => {});
+                  if (canControlMatch) {
+                      pushData('liveMatch', updated).catch(() => {});
+                  }
                   return updated;
               });
           } catch {}
       };
       const timer = setInterval(pollExternal, 2500);
       return () => { cancelled = true; clearInterval(timer); };
-  }, [activeRouletteExternalUrl, activeRouletteVisible, showRouletteModal]);
+  }, [activeRouletteExternalUrl, activeRouletteVisible, showRouletteModal, canControlMatch]);
 
   // Listen for postMessage events from embedded external roulette pages
   useEffect(() => {
@@ -508,14 +512,16 @@ export const App: React.FC = () => {
                       ...prev,
                       tvSettings: { ...(prev.tvSettings || { style: 'horizontal' }), roulette: nextRoulette },
                   };
-                  pushData('liveMatch', updated).catch(() => {});
+                  if (canControlMatch) {
+                      pushData('liveMatch', updated).catch(() => {});
+                  }
                   return updated;
               });
           }
       };
       window.addEventListener('message', onMessage);
       return () => window.removeEventListener('message', onMessage);
-  }, []);
+  }, [canControlMatch]);
 
   // --- VIEWER AUTO-SYNC LOGIC ---
   useEffect(() => {

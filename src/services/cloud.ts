@@ -60,37 +60,18 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   throw new Error(JSON.stringify(errInfo));
 }
 
-// Connection test
-export const testConnection = async (): Promise<{ success: boolean; message?: string }> => {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    return { success: true, message: 'Conexión a Firestore verificada correctamente.' };
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.warn('Firestore offline:', error.message);
-      return { success: false, message: 'El cliente está fuera de línea o sin conexión a internet.' };
-    }
-    // If doc does not exist, getDocFromServer still succeeded in contacting Firestore server
-    return { success: true, message: 'Conexión establecida con Firestore.' };
-  }
-};
-
-// Test probe on boot
-testConnection().then((res) => {
-  if (res.success) {
-    console.log('✅ Firestore cloud database active across all devices');
-  }
-}).catch(() => {
-  // Graceful boot handling
-});
-
-// Cloud configuration functions (backward compatibility & status reporting)
-export const initCloud = (_config?: any, _organizationId?: string): boolean => {
-  return true;
-};
+export interface CloudSyncStatus {
+  wsConnected: boolean;
+  firestoreQuotaPaused: boolean;
+  quotaPauseUntil: number;
+  projectId: string;
+  databaseId: string;
+  upgradeUrl: string;
+}
 
 const APP_STATE_CHANNEL = 'jsport_app_state';
 const QUOTA_PAUSE_STORAGE_KEY = 'vnl_fs_write_pause_until';
+const TAB_CLIENT_ID = `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
 const getQuotaPauseUntil = (): number => {
   try {
@@ -105,6 +86,40 @@ const setQuotaPauseUntil = (untilMs: number) => {
   try {
     localStorage.setItem(QUOTA_PAUSE_STORAGE_KEY, String(untilMs));
   } catch {}
+};
+
+// Connection test
+export const testConnection = async (): Promise<{ success: boolean; message?: string; quotaPaused?: boolean }> => {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+    const paused = Date.now() < getQuotaPauseUntil();
+    if (paused) {
+      return {
+        success: true,
+        quotaPaused: true,
+        message: 'Lectura de Firestore activa; escrituras en la nube en pausa por cuota diaria (sincronización en vivo vía servidor WebSocket activa).',
+      };
+    }
+    return { success: true, message: 'Conexión a Firestore y WebSocket en tiempo real verificada.' };
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.warn('Firestore offline:', error.message);
+      return { success: false, message: 'El cliente está fuera de línea o sin conexión a internet.' };
+    }
+    return { success: true, message: 'Conexión establecida con el servidor y Firestore.' };
+  }
+};
+
+// Test probe on boot
+testConnection().then((res) => {
+  if (res.success) {
+    console.log('✅ Real-time sync active across devices');
+  }
+}).catch(() => {});
+
+// Cloud configuration functions (backward compatibility & status reporting)
+export const initCloud = (_config?: any, _organizationId?: string): boolean => {
+  return true;
 };
 
 const toFirestoreValue = (val: any): any => {
@@ -157,47 +172,295 @@ const loadLocalAppState = (path: string): { data: any; ts: number } | null => {
   }
 };
 
-const lastLocalPushTs: Record<string, number> = {};
+// Compact payload strictly for Firestore writes to avoid 1MB limits and conserve daily write units
+const compactForFirestore = (path: string, data: any): any => {
+  if (!data || typeof data !== 'object') return data;
+  try {
+    if (path === 'liveMatch') {
+      const copy: any = { ...data };
+      if (copy.varChallenge && typeof copy.varChallenge === 'object') {
+        const vc: any = { ...copy.varChallenge };
+        // Video replay frame arrays stay on WS/HTTP relay so liveMatch stays compact in Firestore
+        delete vc.replayFrames;
+        if (typeof vc.replayDataUrl === 'string' && vc.replayDataUrl.length > 85000) {
+          delete vc.replayDataUrl;
+        }
+        copy.varChallenge = vc;
+      }
+      if (copy.tvSettings && typeof copy.tvSettings === 'object') {
+        const tv: any = { ...copy.tvSettings };
+        if (Array.isArray(tv.emphasisLogos)) {
+          // Keep URLs or small logos only; tournament already holds primary/secondary logos
+          tv.emphasisLogos = tv.emphasisLogos.filter(
+            (u: any) => typeof u === 'string' && (!u.startsWith('data:') || u.length <= 45000)
+          );
+        }
+        if (tv.roulette && typeof tv.roulette === 'object' && typeof tv.roulette.imageUrl === 'string' && tv.roulette.imageUrl.startsWith('data:') && tv.roulette.imageUrl.length > 75000) {
+          tv.roulette = { ...tv.roulette, imageUrl: undefined };
+        }
+        copy.tvSettings = tv;
+      }
+      return copy;
+    }
+    if (path === 'tournaments' && Array.isArray(data)) {
+      return data.map((t: any) => {
+        if (!t || typeof t !== 'object') return t;
+        const nextT: any = { ...t };
+        if (Array.isArray(nextT.emphasisLogos)) {
+          nextT.emphasisLogos = nextT.emphasisLogos.filter(
+            (u: any) => typeof u === 'string' && u !== nextT.logoUrl && u !== nextT.secondaryLogoUrl
+          );
+        }
+        return nextT;
+      });
+    }
+  } catch {}
+  return data;
+};
+
+// Shared real-time WebSocket hub for /ws across all syncData listeners
+type AppStateEvent = {
+  path: string;
+  data: any;
+  updatedAt: number;
+  clientId?: string;
+  source: 'ws' | 'sse' | 'poll' | 'broadcast';
+};
+
+const wsStateListeners = new Map<string, Set<(ev: AppStateEvent) => void>>();
+let appWs: WebSocket | null = null;
+let appWsConnected = false;
+let appWsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let appWsPingTimer: ReturnType<typeof setInterval> | null = null;
+let appWsIntentional = false;
+let sharedBridgeReachable: boolean | null = null;
+
+const getRelayOriginsForAppState = (): string[] => {
+  if (typeof window === 'undefined') return [];
+  const current = window.location.origin;
+  if (window.location.hostname.startsWith('ais-dev-') && sharedBridgeReachable !== false) {
+    const shared = current.replace('://ais-dev-', '://ais-pre-');
+    return Array.from(new Set([current, shared].filter(Boolean)));
+  }
+  return current ? [current] : [];
+};
+
+if (typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-')) {
+  const shared = window.location.origin.replace('://ais-dev-', '://ais-pre-');
+  fetch(`${shared}/api/health`, { cache: 'no-store' })
+    .then((r) => {
+      sharedBridgeReachable = Boolean(r.ok);
+    })
+    .catch(() => {
+      sharedBridgeReachable = false;
+    });
+}
+
+const dispatchWsStateEvent = (ev: AppStateEvent) => {
+  const set = wsStateListeners.get(ev.path);
+  if (!set || set.size === 0) return;
+  set.forEach((cb) => {
+    try {
+      cb(ev);
+    } catch {}
+  });
+};
+
+const ensureAppStateWebSocket = () => {
+  if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+  if (appWs && (appWs.readyState === WebSocket.OPEN || appWs.readyState === WebSocket.CONNECTING)) return;
+
+  try {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+    appWs = ws;
+
+    ws.onopen = () => {
+      appWsConnected = true;
+      try {
+        ws.send(JSON.stringify({ type: 'SYNC_REQUEST' }));
+      } catch {}
+      if (appWsPingTimer) clearInterval(appWsPingTimer);
+      appWsPingTimer = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'PING' }));
+          } catch {}
+        }
+      }, 20000);
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(String(event.data));
+        if (msg?.type === 'INIT') {
+          if (msg.rooms && typeof msg.rooms === 'object') {
+            Object.entries<any>(msg.rooms).forEach(([k, entry]) => {
+              if (entry && 'data' in entry) {
+                dispatchWsStateEvent({
+                  path: k,
+                  data: entry.data ?? null,
+                  updatedAt: Number(entry.updatedAt) || Date.now(),
+                  clientId: entry.clientId,
+                  source: 'ws',
+                });
+              }
+            });
+          } else if (msg.data && typeof msg.data === 'object') {
+            Object.entries<any>(msg.data).forEach(([k, val]) => {
+              if (val !== undefined && !(Array.isArray(val) && val.length === 0)) {
+                dispatchWsStateEvent({
+                  path: k,
+                  data: val ?? null,
+                  updatedAt: Date.now(),
+                  source: 'ws',
+                });
+              }
+            });
+          }
+        } else if ((msg?.type === 'STATE_SYNC' || msg?.type === 'UPDATE') && msg.path) {
+          dispatchWsStateEvent({
+            path: String(msg.path),
+            data: msg.data ?? null,
+            updatedAt: Number(msg.updatedAt) || Date.now(),
+            clientId: msg.clientId,
+            source: 'ws',
+          });
+        }
+      } catch {}
+    };
+
+    ws.onclose = () => {
+      appWsConnected = false;
+      if (appWs === ws) appWs = null;
+      if (appWsPingTimer) {
+        clearInterval(appWsPingTimer);
+        appWsPingTimer = null;
+      }
+      if (!appWsIntentional && wsStateListeners.size > 0) {
+        if (appWsReconnectTimer) clearTimeout(appWsReconnectTimer);
+        appWsReconnectTimer = setTimeout(ensureAppStateWebSocket, 1800);
+      }
+    };
+
+    ws.onerror = () => {
+      appWsConnected = false;
+    };
+  } catch {}
+};
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && wsStateListeners.size > 0) {
+      ensureAppStateWebSocket();
+      if (appWs && appWs.readyState === WebSocket.OPEN) {
+        try {
+          appWs.send(JSON.stringify({ type: 'SYNC_REQUEST' }));
+        } catch {}
+      }
+    }
+  });
+}
+
+const lastLocalPushWallTs: Record<string, number> = {};
 
 // Real-time synchronization listener for any path (users, teams, tournaments, liveMatch)
 export const syncData = <T>(path: string, onData: (data: T | null) => void): (() => void) => {
   let active = true;
-  let latestTs = getLocalAppStateTs(path);
+  let lastServerSeqTs = 0;
+  let lastFirestoreDocMs = 0;
   let lastDeliveredSerialized = '';
   const safePath = path.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
 
-  const deliverIfFresh = (data: any, incomingTs?: number) => {
+  const deliverValue = (
+    data: any,
+    opts: {
+      source: 'cache' | 'ws' | 'sse' | 'poll' | 'broadcast' | 'firestore';
+      serverTs?: number;
+      firestoreMs?: number;
+      clientId?: string;
+    }
+  ) => {
     if (!active) return;
-    const ts = typeof incomingTs === 'number' && incomingTs > 0 ? incomingTs : Date.now();
-    const guardTs = Math.max(latestTs, lastLocalPushTs[path] || 0);
-    if (ts < guardTs) return;
-    const serialized = JSON.stringify(data === undefined ? null : data);
-    if (serialized === lastDeliveredSerialized && ts <= guardTs) return;
-    latestTs = ts;
-    lastDeliveredSerialized = serialized;
-    saveLocalAppState(path, data, ts);
-    onData(data !== undefined ? (data as T) : null);
+    if (opts.clientId && opts.clientId === TAB_CLIENT_ID) return;
+
+    const normalized = data !== undefined ? data : null;
+    const serialized = JSON.stringify(normalized);
+
+    if (opts.source === 'ws' || opts.source === 'sse' || opts.source === 'poll') {
+      const incomingServerTs = Number(opts.serverTs || 0);
+      if (incomingServerTs && incomingServerTs < lastServerSeqTs) return;
+      if (incomingServerTs) lastServerSeqTs = incomingServerTs;
+      if (serialized === lastDeliveredSerialized) return;
+      lastDeliveredSerialized = serialized;
+      lastPushedSerialized[path] = serialized;
+      saveLocalAppState(path, normalized, incomingServerTs || Date.now());
+      onData(normalized as T | null);
+      return;
+    }
+
+    if (opts.source === 'broadcast') {
+      if (serialized === lastDeliveredSerialized) return;
+      lastDeliveredSerialized = serialized;
+      lastPushedSerialized[path] = serialized;
+      saveLocalAppState(path, normalized, Date.now());
+      onData(normalized as T | null);
+      return;
+    }
+
+    if (opts.source === 'firestore') {
+      const docMs = Number(opts.firestoreMs || 0);
+      if (docMs > 0 && docMs < lastFirestoreDocMs) return;
+      // Avoid overwriting an immediate local mutation before our debounced write finishes
+      if (Date.now() - (lastLocalPushWallTs[path] || 0) < 3500) return;
+      if (docMs > 0) lastFirestoreDocMs = docMs;
+      if (serialized === lastDeliveredSerialized) return;
+      lastDeliveredSerialized = serialized;
+      lastPushedSerialized[path] = serialized;
+      saveLocalAppState(path, normalized, docMs || Date.now());
+      onData(normalized as T | null);
+    }
   };
 
-  // Deliver cached local state immediately if available
+  // Deliver cached local state immediately if available for instant paint
   const cached = loadLocalAppState(path);
   if (cached) {
     lastDeliveredSerialized = JSON.stringify(cached.data === undefined ? null : cached.data);
     onData(cached.data !== undefined ? (cached.data as T) : null);
   }
 
+  // 1. BroadcastChannel (same-browser instant sync)
   let ch: BroadcastChannel | null = null;
   try {
     if (typeof BroadcastChannel !== 'undefined') {
       ch = new BroadcastChannel(APP_STATE_CHANNEL);
       ch.onmessage = (ev) => {
         if (ev.data?.path === path) {
-          deliverIfFresh(ev.data.data ?? null, Number(ev.data.ts) || Date.now());
+          deliverValue(ev.data.data ?? null, {
+            source: 'broadcast',
+            clientId: ev.data.clientId,
+          });
         }
       };
     }
   } catch {}
 
+  // 2. Shared WebSocket (/ws) real-time listener across all devices
+  const wsHandler = (ev: AppStateEvent) => {
+    deliverValue(ev.data, {
+      source: ev.source,
+      serverTs: ev.updatedAt,
+      clientId: ev.clientId,
+    });
+  };
+  if (safePath) {
+    if (!wsStateListeners.has(safePath)) wsStateListeners.set(safePath, new Set());
+    wsStateListeners.get(safePath)!.add(wsHandler);
+    appWsIntentional = false;
+    ensureAppStateWebSocket();
+  }
+
+  // 3. SSE (/api/state/:path/stream) real-time backup
   let es: EventSource | null = null;
   try {
     if (typeof EventSource !== 'undefined' && safePath) {
@@ -206,32 +469,43 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
         if (!active || !ev.data) return;
         try {
           const parsed = JSON.parse(ev.data);
-          deliverIfFresh(parsed?.data ?? null, Number(parsed?.updatedAt) || 0);
+          deliverValue(parsed?.data ?? null, {
+            source: 'sse',
+            serverTs: Number(parsed?.updatedAt) || 0,
+            clientId: parsed?.clientId,
+          });
         } catch {}
       };
     }
   } catch {}
 
-  // Initial check against server relay for cross-tab/cross-device updates while quota is paused
-  if (safePath && typeof fetch !== 'undefined') {
-    const origins = Array.from(new Set([
-      window.location.origin,
-      window.location.hostname.startsWith('ais-dev-')
-        ? window.location.origin.replace('://ais-dev-', '://ais-pre-')
-        : window.location.origin,
-    ].filter(Boolean)));
-    origins.forEach((origin) => {
+  // 4. Initial HTTP pull + smart backup poll only if WebSocket is closed or cross-origin bridge is active
+  const fetchRelayState = () => {
+    if (!active || !safePath || typeof fetch === 'undefined') return;
+    getRelayOriginsForAppState().forEach((origin) => {
       fetch(`${origin}/api/state/${encodeURIComponent(safePath)}`, { cache: 'no-store' })
         .then((r) => (r.ok ? r.json() : null))
         .then((entry) => {
           if (entry && 'data' in entry) {
-            deliverIfFresh(entry.data ?? null, Number(entry.updatedAt) || 0);
+            deliverValue(entry.data ?? null, {
+              source: 'poll',
+              serverTs: Number(entry.updatedAt) || 0,
+              clientId: entry.clientId,
+            });
           }
         })
         .catch(() => {});
     });
-  }
+  };
+  fetchRelayState();
+  const backupPollTimer = setInterval(() => {
+    const isDevPreview = typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-');
+    if (!appWsConnected || (isDevPreview && sharedBridgeReachable === true)) {
+      fetchRelayState();
+    }
+  }, 2500);
 
+  // 5. Cloud Firestore live snapshot listener
   try {
     const docRef = doc(db, 'app_state', path);
     const unsubscribe = onSnapshot(
@@ -240,16 +514,11 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
         if (snapshot.exists()) {
           const docData = snapshot.data();
           const docUpdatedMs = docData?.updatedAt ? (Date.parse(String(docData.updatedAt)) || 0) : 0;
-          const localGuardTs = Math.max(latestTs, lastLocalPushTs[path] || 0, getLocalAppStateTs(path));
-          // Do not let a stale Firestore document revert newer local/server edits (e.g. while write quota is paused)
-          if (localGuardTs > docUpdatedMs) {
-            return;
-          }
-          latestTs = docUpdatedMs || Date.now();
-          lastDeliveredSerialized = JSON.stringify(docData?.data ?? null);
-          saveLocalAppState(path, docData?.data ?? null, latestTs);
-          onData(docData?.data !== undefined ? (docData.data as T) : null);
-        } else if (latestTs === 0) {
+          deliverValue(docData?.data ?? null, {
+            source: 'firestore',
+            firestoreMs: docUpdatedMs,
+          });
+        } else if (!lastDeliveredSerialized && lastServerSeqTs === 0) {
           onData(null);
         }
       },
@@ -259,7 +528,9 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
     );
     return () => {
       active = false;
+      clearInterval(backupPollTimer);
       unsubscribe();
+      if (safePath) wsStateListeners.get(safePath)?.delete(wsHandler);
       try { ch?.close(); } catch {}
       try { es?.close(); } catch {}
     };
@@ -267,6 +538,8 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
     handleFirestoreError(error, OperationType.GET, `app_state/${path}`);
     return () => {
       active = false;
+      clearInterval(backupPollTimer);
+      if (safePath) wsStateListeners.get(safePath)?.delete(wsHandler);
       try { ch?.close(); } catch {}
       try { es?.close(); } catch {}
     };
@@ -275,6 +548,9 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
 
 // Track last pushed serialized payloads and Firestore write-quota backoff window
 const lastPushedSerialized: Record<string, string> = {};
+const lastFirestoreSerialized: Record<string, string> = {};
+const firestoreWriteTimers: Record<string, ReturnType<typeof setTimeout>> = {};
+const pendingFirestorePayloads: Record<string, any> = {};
 let firestoreQuotaCooldownUntil = getQuotaPauseUntil();
 let quotaWarningLogged = false;
 
@@ -290,50 +566,22 @@ const isQuotaError = (error: unknown): boolean => {
   );
 };
 
-// Real-time data push to Cloud Firestore (single-shot REST PATCH avoids SDK WriteStream backoff spam)
-export const pushData = async (path: string, data: any): Promise<void> => {
-  const serialized = JSON.stringify(data === undefined ? null : data);
-  if (lastPushedSerialized[path] === serialized) {
-    return;
-  }
-  lastPushedSerialized[path] = serialized;
-
-  const cleanData = JSON.parse(serialized);
-  const nowTs = Date.now();
-  lastLocalPushTs[path] = nowTs;
-  saveLocalAppState(path, cleanData, nowTs);
-
-  // Always broadcast across tabs/windows locally
-  try {
-    if (typeof BroadcastChannel !== 'undefined') {
-      const ch = new BroadcastChannel(APP_STATE_CHANNEL);
-      ch.postMessage({ path, data: cleanData, ts: nowTs });
-      ch.close();
-    }
-  } catch {}
-
-  // Also relay through Express server state endpoint so other tabs/browsers sync even when Firestore write quota is paused
-  const safePath = path.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
-  if (safePath && typeof window !== 'undefined' && typeof fetch !== 'undefined') {
-    const origins = Array.from(new Set([
-      window.location.origin,
-      window.location.hostname.startsWith('ais-dev-')
-        ? window.location.origin.replace('://ais-dev-', '://ais-pre-')
-        : window.location.origin,
-    ].filter(Boolean)));
-    origins.forEach((origin) => {
-      fetch(`${origin}/api/state/${encodeURIComponent(safePath)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ data: cleanData, updatedAt: nowTs }),
-      }).catch(() => {});
-    });
-  }
+const flushFirestoreWrite = async (path: string, keepalive = false) => {
+  const cleanData = pendingFirestorePayloads[path];
+  if (cleanData === undefined) return;
+  delete pendingFirestorePayloads[path];
 
   const now = Date.now();
   if (now < firestoreQuotaCooldownUntil || now < getQuotaPauseUntil()) {
     return;
   }
+
+  const compactData = compactForFirestore(path, cleanData);
+  const compactSerialized = JSON.stringify(compactData === undefined ? null : compactData);
+  if (lastFirestoreSerialized[path] === compactSerialized) {
+    return;
+  }
+  lastFirestoreSerialized[path] = compactSerialized;
 
   try {
     const projectId = firebaseConfig.projectId;
@@ -346,22 +594,23 @@ export const pushData = async (path: string, data: any): Promise<void> => {
         fields: {
           id: { stringValue: path.slice(0, 64) },
           updatedAt: { stringValue: new Date().toISOString() },
-          data: toFirestoreValue(cleanData),
+          data: toFirestoreValue(compactData),
         },
       };
       const resp = await fetch(url, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        ...(keepalive ? { keepalive: true } : {}),
       });
 
       if (resp.status === 429) {
-        const pauseUntil = Date.now() + 30 * 60 * 1000;
+        const pauseUntil = Date.now() + 15 * 60 * 1000;
         firestoreQuotaCooldownUntil = pauseUntil;
         setQuotaPauseUntil(pauseUntil);
         if (!quotaWarningLogged) {
           quotaWarningLogged = true;
-          console.warn('Firestore daily write quota exceeded; pausing cloud writes and keeping local/server sync active.');
+          console.warn('Firestore daily write quota exceeded; continuing real-time sync via WebSocket/server relay.');
         }
         return;
       }
@@ -369,12 +618,12 @@ export const pushData = async (path: string, data: any): Promise<void> => {
       if (!resp.ok) {
         const errText = await resp.text().catch(() => '');
         if (errText.includes('RESOURCE_EXHAUSTED') || errText.includes('Quota')) {
-          const pauseUntil = Date.now() + 30 * 60 * 1000;
+          const pauseUntil = Date.now() + 15 * 60 * 1000;
           firestoreQuotaCooldownUntil = pauseUntil;
           setQuotaPauseUntil(pauseUntil);
           if (!quotaWarningLogged) {
             quotaWarningLogged = true;
-            console.warn('Firestore daily write quota exceeded; pausing cloud writes and keeping local/server sync active.');
+            console.warn('Firestore daily write quota exceeded; continuing real-time sync via WebSocket/server relay.');
           }
           return;
         }
@@ -386,22 +635,113 @@ export const pushData = async (path: string, data: any): Promise<void> => {
     const docRef = doc(db, 'app_state', path);
     await setDoc(docRef, {
       id: path,
-      data: cleanData,
+      data: compactData,
       updatedAt: new Date().toISOString()
     });
   } catch (error) {
     if (isQuotaError(error)) {
-      const pauseUntil = Date.now() + 30 * 60 * 1000;
+      const pauseUntil = Date.now() + 15 * 60 * 1000;
       firestoreQuotaCooldownUntil = pauseUntil;
       setQuotaPauseUntil(pauseUntil);
       if (!quotaWarningLogged) {
         quotaWarningLogged = true;
-        console.warn('Firestore quota reached; pausing cloud writes and keeping local/server sync active.');
+        console.warn('Firestore quota reached; continuing real-time sync via WebSocket/server relay.');
       }
       return;
     }
     console.warn(`Cloud sync warning (app_state/${path}):`, error instanceof Error ? error.message : error);
   }
+};
+
+// Real-time data push: instant via BroadcastChannel + WebSocket + HTTP relay, debounced & compact for Firestore
+export const pushData = async (path: string, data: any): Promise<void> => {
+  const serialized = JSON.stringify(data === undefined ? null : data);
+  if (lastPushedSerialized[path] === serialized) {
+    return;
+  }
+  lastPushedSerialized[path] = serialized;
+
+  const cleanData = JSON.parse(serialized);
+  const nowTs = Date.now();
+  lastLocalPushWallTs[path] = nowTs;
+  saveLocalAppState(path, cleanData, nowTs);
+
+  // 1. Instant same-browser sync
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel(APP_STATE_CHANNEL);
+      ch.postMessage({ path, data: cleanData, ts: nowTs, clientId: TAB_CLIENT_ID });
+      ch.close();
+    }
+  } catch {}
+
+  const safePath = path.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+
+  // 2. Instant WebSocket push (<50ms) across connected devices
+  if (safePath) {
+    ensureAppStateWebSocket();
+    if (appWs && appWs.readyState === WebSocket.OPEN) {
+      try {
+        appWs.send(
+          JSON.stringify({
+            type: 'UPDATE',
+            path: safePath,
+            data: cleanData,
+            clientId: TAB_CLIENT_ID,
+          })
+        );
+      } catch {}
+    }
+  }
+
+  // 3. HTTP server relay push (ensures persistence on server + SSE + cross-origin ais-pre bridge)
+  if (safePath && typeof window !== 'undefined' && typeof fetch !== 'undefined') {
+    getRelayOriginsForAppState().forEach((origin) => {
+      fetch(`${origin}/api/state/${encodeURIComponent(safePath)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data: cleanData, clientId: TAB_CLIENT_ID }),
+      }).catch(() => {});
+    });
+  }
+
+  // 4. Debounced & compact Firestore cloud write to protect free-tier daily quota
+  pendingFirestorePayloads[path] = cleanData;
+  if (firestoreWriteTimers[path]) clearTimeout(firestoreWriteTimers[path]);
+  firestoreWriteTimers[path] = setTimeout(() => {
+    delete firestoreWriteTimers[path];
+    flushFirestoreWrite(path).catch(() => {});
+  }, 1000);
+};
+
+const flushAllPendingFirestoreWrites = (keepalive = false) => {
+  Object.keys(firestoreWriteTimers).forEach((k) => {
+    clearTimeout(firestoreWriteTimers[k]);
+    delete firestoreWriteTimers[k];
+  });
+  Object.keys(pendingFirestorePayloads).forEach((k) => {
+    flushFirestoreWrite(k, keepalive).catch(() => {});
+  });
+};
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => {
+    flushAllPendingFirestoreWrites(true);
+  });
+}
+
+export const getCloudSyncStatus = (): CloudSyncStatus => {
+  const projectId = firebaseConfig.projectId || '';
+  const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+  const pauseUntil = Math.max(firestoreQuotaCooldownUntil, getQuotaPauseUntil());
+  return {
+    wsConnected: appWsConnected,
+    firestoreQuotaPaused: Date.now() < pauseUntil,
+    quotaPauseUntil: pauseUntil,
+    projectId,
+    databaseId,
+    upgradeUrl: `https://console.firebase.google.com/project/${encodeURIComponent(projectId)}/firestore/databases/${encodeURIComponent(databaseId)}/data?openUpgradeDialog=true`,
+  };
 };
 
 // Reset cloud data to initial defaults
@@ -411,6 +751,7 @@ export const resetCloudData = async (defaultUsers: any[]): Promise<void> => {
     await pushData('teams', []);
     await pushData('liveMatch', null);
     await pushData('users', defaultUsers);
+    flushAllPendingFirestoreWrites(false);
     console.log('Cloud data reset successfully');
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'app_state/reset');

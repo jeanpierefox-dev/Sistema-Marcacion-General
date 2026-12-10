@@ -1,5 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { testConnection, resetCloudData } from '../services/cloud';
+import {
+  testConnection,
+  resetCloudData,
+  getCloudSyncStatus,
+  getShareableOrigins,
+  CloudSyncStatus,
+} from '../services/cloud';
 import { User } from '../types';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -11,22 +17,33 @@ interface CloudConfigProps {
 
 export const CloudConfig: React.FC<CloudConfigProps> = ({ onClose, onConnected, currentUser }) => {
   const [isTesting, setIsTesting] = useState(false);
-  const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
+  const [testResult, setTestResult] = useState<{ success: boolean; message: string; quotaPaused?: boolean } | null>(null);
+  const [syncStatus, setSyncStatus] = useState<CloudSyncStatus>(() => getCloudSyncStatus());
   const [copied, setCopied] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetMessage, setResetMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
   const isAdmin = currentUser?.role === 'ADMIN';
-  const shareableUrl = window.location.href;
+  const { currentOrigin, sharedOrigin, isDevPreview } = getShareableOrigins();
+  const shareableUrl = sharedOrigin || currentOrigin || window.location.origin;
 
   useEffect(() => {
-    // Initial silent check
-    testConnection().then(res => {
+    const refreshStatus = () => setSyncStatus(getCloudSyncStatus());
+    refreshStatus();
+    const timer = setInterval(refreshStatus, 1500);
+
+    testConnection().then((res) => {
       setTestResult({
         success: res.success,
-        message: res.message || (res.success ? 'Conectado a Google Cloud Firestore' : 'Error')
+        quotaPaused: res.quotaPaused,
+        message: res.message || (res.success ? 'Conectado en tiempo real' : 'Error de conexión'),
       });
+      refreshStatus();
       if (res.success && onConnected) onConnected();
     });
+
+    return () => clearInterval(timer);
   }, [onConnected]);
 
   const handleTestConnection = async () => {
@@ -36,13 +53,15 @@ export const CloudConfig: React.FC<CloudConfigProps> = ({ onClose, onConnected, 
       const res = await testConnection();
       setTestResult({
         success: res.success,
-        message: res.message || (res.success ? 'Conexión a Cloud Firestore activa en tiempo real.' : 'No se pudo conectar.')
+        quotaPaused: res.quotaPaused,
+        message: res.message || (res.success ? 'Conexión verificada en tiempo real.' : 'No se pudo conectar.'),
       });
+      setSyncStatus(getCloudSyncStatus());
       if (res.success && onConnected) onConnected();
     } catch (err: any) {
       setTestResult({
         success: false,
-        message: err.message || 'Error al conectar con la base de datos.'
+        message: err.message || 'Error al conectar con la base de datos.',
       });
     } finally {
       setIsTesting(false);
@@ -57,25 +76,36 @@ export const CloudConfig: React.FC<CloudConfigProps> = ({ onClose, onConnected, 
 
   const handleResetData = async () => {
     if (!isAdmin) return;
-    const confirm1 = window.confirm('⚠️ ¿Estás seguro de que deseas restablecer los datos de la nube a valores iniciales?');
-    if (!confirm1) return;
+    if (!confirmReset) {
+      setConfirmReset(true);
+      return;
+    }
 
     setIsResetting(true);
+    setResetMessage(null);
     try {
       await resetCloudData([{ id: 'admin', username: 'admin', password: '1234', role: 'ADMIN' }]);
-      alert('✅ Base de datos restablecida correctamente. El usuario administrador es admin / 1234.');
-      onClose();
+      setConfirmReset(false);
+      setResetMessage({
+        ok: true,
+        text: 'Datos restablecidos correctamente (usuario admin / 1234).',
+      });
     } catch (e: any) {
-      alert('Error al restablecer: ' + e.message);
+      setResetMessage({
+        ok: false,
+        text: 'Error al restablecer: ' + (e?.message || 'Error desconocido'),
+      });
     } finally {
       setIsResetting(false);
     }
   };
 
+  const quotaPaused = syncStatus.firestoreQuotaPaused || Boolean(testResult?.quotaPaused);
+
   return (
     <div className="fixed inset-0 bg-black/85 z-[100] flex items-center justify-center p-4 backdrop-blur-md">
       <div className="bg-corp-panel border border-white/10 rounded-2xl shadow-2xl p-6 md:p-8 w-full max-w-lg max-h-[90vh] overflow-y-auto relative animate-in fade-in zoom-in-95 duration-200">
-        
+
         {/* Header */}
         <div className="flex items-center justify-between pb-4 border-b border-white/10">
           <div className="flex items-center gap-3">
@@ -83,12 +113,12 @@ export const CloudConfig: React.FC<CloudConfigProps> = ({ onClose, onConnected, 
               ☁️
             </div>
             <div>
-              <h2 className="text-lg font-bold text-white tracking-wide">Conexión a la Nube</h2>
-              <p className="text-xs text-slate-400">Google Cloud Firestore en tiempo real</p>
+              <h2 className="text-lg font-bold text-white tracking-wide">Sincronización en Tiempo Real</h2>
+              <p className="text-xs text-slate-400">WebSocket directo entre dispositivos + Cloud Firestore</p>
             </div>
           </div>
-          <button 
-            onClick={onClose} 
+          <button
+            onClick={onClose}
             className="text-slate-400 hover:text-white p-2 rounded-lg hover:bg-white/5 transition"
             aria-label="Cerrar"
           >
@@ -96,13 +126,23 @@ export const CloudConfig: React.FC<CloudConfigProps> = ({ onClose, onConnected, 
           </button>
         </div>
 
-        {/* Cloud Status Card */}
+        {/* Cloud & WebSocket Status Card */}
         <div className="my-5 p-4 rounded-xl bg-black/30 border border-white/5 space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Estado del Servidor</span>
-            <div className="flex items-center gap-2 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs font-medium">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-              Nube Activa
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Canal en Vivo (WebSocket)</span>
+            <div
+              className={`flex items-center gap-2 px-2.5 py-1 rounded-full border text-xs font-medium ${
+                syncStatus.wsConnected
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
+                  : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  syncStatus.wsConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
+                }`}
+              ></span>
+              {syncStatus.wsConnected ? 'WebSocket Conectado' : 'Reconectando / Respaldo HTTP'}
             </div>
           </div>
 
@@ -114,20 +154,41 @@ export const CloudConfig: React.FC<CloudConfigProps> = ({ onClose, onConnected, 
               </div>
             </div>
             <div className="bg-white/5 p-2.5 rounded-lg border border-white/5">
-              <div className="text-[10px] text-slate-500 uppercase font-sans font-bold">Base de Datos</div>
-              <div className="text-slate-200 truncate font-semibold">
-                Cloud Firestore
+              <div className="text-[10px] text-slate-500 uppercase font-sans font-bold">Nube Firestore</div>
+              <div className={`truncate font-semibold ${quotaPaused ? 'text-amber-300' : 'text-emerald-300'}`}>
+                {quotaPaused ? 'Cuota Diaria Alcanzada' : 'Activa (Lectura y Escritura)'}
               </div>
             </div>
           </div>
 
+          {quotaPaused && (
+            <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 space-y-1.5 leading-relaxed">
+              <div className="font-bold text-amber-300">⚠️ Límite diario de escrituras gratuitas en Firestore alcanzado</div>
+              <p>
+                La cuota gratuita diaria se reinicia automáticamente a la medianoche (hora del Pacífico). Mientras tanto, la sincronización en vivo entre dispositivos sigue funcionando al instante por el canal WebSocket del servidor.
+              </p>
+              <a
+                href={syncStatus.upgradeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-block text-blue-300 hover:text-blue-200 underline font-semibold"
+              >
+                Ver o actualizar cuota en Firebase Console →
+              </a>
+            </div>
+          )}
+
           {testResult && (
-            <div className={`p-3 rounded-lg text-xs font-medium flex items-center gap-2 ${
-              testResult.success 
-                ? 'bg-emerald-500/10 border border-emerald-500/20 text-emerald-300' 
-                : 'bg-rose-500/10 border border-rose-500/20 text-rose-300'
-            }`}>
-              <span>{testResult.success ? '✓' : '⚠️'}</span>
+            <div
+              className={`p-3 rounded-lg text-xs font-medium flex items-center gap-2 ${
+                testResult.success
+                  ? testResult.quotaPaused
+                    ? 'bg-amber-500/10 border border-amber-500/20 text-amber-200'
+                    : 'bg-emerald-500/10 border border-emerald-500/20 text-emerald-300'
+                  : 'bg-rose-500/10 border border-rose-500/20 text-rose-300'
+              }`}
+            >
+              <span>{testResult.success ? (testResult.quotaPaused ? '⚠️' : '✓') : '⚠️'}</span>
               <span>{testResult.message}</span>
             </div>
           )}
@@ -145,7 +206,7 @@ export const CloudConfig: React.FC<CloudConfigProps> = ({ onClose, onConnected, 
             ) : (
               <>
                 <span>🔄</span>
-                <span>Probar Conexión con Firestore</span>
+                <span>Probar Conexión</span>
               </>
             )}
           </button>
@@ -158,26 +219,32 @@ export const CloudConfig: React.FC<CloudConfigProps> = ({ onClose, onConnected, 
             <h3>Ingresar desde otros dispositivos</h3>
           </div>
           <p className="text-xs text-slate-300 leading-relaxed">
-            El sistema se sincroniza <strong>automáticamente en tiempo real</strong>. Abre este enlace desde cualquier teléfono, tableta o computadora (árbitro de cancha, mesa de control, TV/OBS o público):
+            Abre este mismo enlace en cada teléfono, tableta o computadora (árbitro, mesa de control, TV/OBS o público) para mantener los puntos, rotaciones y torneos sincronizados al instante:
           </p>
 
           <div className="flex gap-2">
-            <input 
-              readOnly 
-              value={shareableUrl} 
+            <input
+              readOnly
+              value={shareableUrl}
               className="flex-1 bg-black/40 border border-white/10 rounded-lg px-3 py-2 text-xs font-mono text-blue-300 select-all outline-none focus:border-corp-accent"
             />
             <button
               onClick={handleCopyLink}
               className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
-                copied 
-                  ? 'bg-emerald-600 text-white' 
+                copied
+                  ? 'bg-emerald-600 text-white'
                   : 'bg-corp-accent hover:bg-corp-accent-hover text-white shadow-md'
               }`}
             >
               <span>{copied ? '✓ Copiado' : 'Copiar'}</span>
             </button>
           </div>
+
+          {isDevPreview && (
+            <p className="text-[11px] text-slate-400">
+              Nota: Estás en vista previa de desarrollo; el enlace copiado apunta a la URL compartida pública para que otros dispositivos puedan abrirlo sin cuenta de desarrollador.
+            </p>
+          )}
 
           <div className="bg-blue-500/10 border border-blue-500/20 rounded-xl p-3.5 space-y-2 text-xs text-slate-300">
             <div className="font-semibold text-blue-400 flex items-center gap-1.5">
@@ -195,20 +262,46 @@ export const CloudConfig: React.FC<CloudConfigProps> = ({ onClose, onConnected, 
 
         {/* Admin Danger Zone */}
         {isAdmin && (
-          <div className="mt-6 pt-4 border-t border-white/10">
-            <div className="flex items-center justify-between">
+          <div className="mt-6 pt-4 border-t border-white/10 space-y-3">
+            <div className="flex items-center justify-between gap-3">
               <div>
                 <div className="text-xs font-bold text-slate-300">Zona de Administración</div>
                 <div className="text-[11px] text-slate-500">Reiniciar datos del torneo en la nube</div>
               </div>
-              <button
-                onClick={handleResetData}
-                disabled={isResetting}
-                className="px-3 py-1.5 bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 rounded-lg text-xs font-semibold transition"
-              >
-                {isResetting ? 'Reiniciando...' : 'Restablecer Nube'}
-              </button>
+              <div className="flex items-center gap-2">
+                {confirmReset && (
+                  <button
+                    onClick={() => setConfirmReset(false)}
+                    disabled={isResetting}
+                    className="px-2.5 py-1.5 bg-white/5 hover:bg-white/10 text-slate-300 rounded-lg text-xs font-semibold transition"
+                  >
+                    Cancelar
+                  </button>
+                )}
+                <button
+                  onClick={handleResetData}
+                  disabled={isResetting}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
+                    confirmReset
+                      ? 'bg-rose-600 hover:bg-rose-500 text-white border-rose-400'
+                      : 'bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border-rose-500/30'
+                  }`}
+                >
+                  {isResetting ? 'Reiniciando...' : confirmReset ? 'Confirmar Reinicio' : 'Restablecer Nube'}
+                </button>
+              </div>
             </div>
+            {resetMessage && (
+              <div
+                className={`p-2.5 rounded-lg text-xs ${
+                  resetMessage.ok
+                    ? 'bg-emerald-500/10 border border-emerald-500/20 text-emerald-300'
+                    : 'bg-rose-500/10 border border-rose-500/20 text-rose-300'
+                }`}
+              >
+                {resetMessage.text}
+              </div>
+            )}
           </div>
         )}
 
