@@ -786,6 +786,12 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     let cloudPollInFlight = false;
     const pollCloudSlots = async () => {
       if (!mounted || cloudPollInFlight) return;
+      const hasRecentActiveCam = addedCamerasRef.current.some(
+        (c) =>
+          (c.stream && c.stream.active) ||
+          (c.relayLastSeen && Date.now() - c.relayLastSeen < 5000)
+      );
+      if (hasRecentActiveCam) return;
       cloudPollInFlight = true;
       try {
         const cloudCams = await readVarCameraSlotsFromFirestore(matchKey);
@@ -810,7 +816,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       }
     };
     pollCloudSlots();
-    const cloudPollTimer = setInterval(pollCloudSlots, 1500);
+    const cloudPollTimer = setInterval(pollCloudSlots, 8000);
 
     const handleBeforeUnload = () => {
       if (peer) {

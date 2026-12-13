@@ -225,7 +225,7 @@ const compactForFirestore = (path: string, data: any): any => {
   return data;
 };
 
-// Shared real-time WebSocket hub for /ws across all syncData listeners
+// Shared real-time WebSocket + P2P WebRTC mesh hub across all syncData listeners
 type AppStateEvent = {
   path: string;
   data: any;
@@ -233,7 +233,237 @@ type AppStateEvent = {
   seq?: number;
   origin?: string;
   clientId?: string;
-  source: 'ws' | 'sse' | 'poll' | 'broadcast';
+  source: 'ws' | 'sse' | 'poll' | 'broadcast' | 'p2p';
+};
+
+// --- AUTOMATIC BIDIRECTIONAL P2P WEBRTC MESH (WORKS ACROSS DEVICES/ORIGINS WITH 0 FIRESTORE QUOTA) ---
+const MESH_CORE_PATHS = ['liveMatch', 'users', 'teams', 'tournaments'] as const;
+const MESH_SLOT_COUNT = 6;
+const MESH_SHORT_PROJECT = String(firebaseConfig.projectId || 'vnl')
+  .toLowerCase()
+  .replace(/[^a-z0-9]/g, '')
+  .slice(0, 12) || 'vnl';
+const MESH_SHORT_DB = String(firebaseConfig.firestoreDatabaseId || 'db')
+  .toLowerCase()
+  .replace(/[^a-z0-9]/g, '')
+  .slice(-8) || 'db';
+const MESH_SLOT_IDS = Array.from(
+  { length: MESH_SLOT_COUNT },
+  (_, i) => `jsport-mesh-${MESH_SHORT_PROJECT}-${MESH_SHORT_DB}-h${i}`
+);
+
+let meshPeer: Peer | null = null;
+let meshMyPeerId = '';
+let meshStarting = false;
+let meshReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let meshDiscoverTimer: ReturnType<typeof setInterval> | null = null;
+const meshConns = new Map<string, DataConnection>();
+const meshSeenMsgIds = new Set<string>();
+const meshLatestByPath: Record<string, { data: any; ts: number }> = {};
+
+const recordMeshSeen = (msgId: string): boolean => {
+  if (!msgId) return false;
+  if (meshSeenMsgIds.has(msgId)) return false;
+  meshSeenMsgIds.add(msgId);
+  if (meshSeenMsgIds.size > 300) {
+    const first = meshSeenMsgIds.values().next().value;
+    if (first) meshSeenMsgIds.delete(first);
+  }
+  return true;
+};
+
+const getMeshPathSnapshot = (path: string): { data: any; ts: number } | null => {
+  if (meshLatestByPath[path]) return meshLatestByPath[path];
+  const cached = loadLocalAppState(path);
+  if (cached && cached.data !== undefined && cached.data !== null) {
+    return { data: cached.data, ts: cached.ts || 0 };
+  }
+  return null;
+};
+
+const broadcastMeshPayload = (payload: any, excludePeerId?: string) => {
+  meshConns.forEach((conn, peerId) => {
+    if (peerId === excludePeerId) return;
+    if (conn.open) {
+      try {
+        conn.send(payload);
+      } catch {}
+    }
+  });
+};
+
+const broadcastMeshUpdate = (path: string, data: any, ts: number) => {
+  if (!MESH_CORE_PATHS.includes(path as any)) return;
+  meshLatestByPath[path] = { data, ts };
+  const msgId = `${TAB_CLIENT_ID}_${ts}_${Math.random().toString(36).slice(2, 6)}`;
+  recordMeshSeen(msgId);
+  broadcastMeshPayload({
+    type: 'MESH_UPDATE',
+    msgId,
+    path,
+    data,
+    ts,
+    clientId: TAB_CLIENT_ID,
+  });
+};
+
+const setupMeshConnection = (conn: DataConnection) => {
+  const remoteId = conn.peer;
+  if (!remoteId || remoteId === meshMyPeerId) return;
+  const existing = meshConns.get(remoteId);
+  if (existing && existing.open && existing !== conn) return;
+  meshConns.set(remoteId, conn);
+
+  const sendHello = () => {
+    if (!conn.open) return;
+    const have: Record<string, number> = {};
+    MESH_CORE_PATHS.forEach((p) => {
+      const snap = getMeshPathSnapshot(p);
+      have[p] = snap?.ts || 0;
+    });
+    try {
+      conn.send({ type: 'MESH_HELLO', clientId: TAB_CLIENT_ID, have });
+    } catch {}
+  };
+
+  conn.on('open', () => {
+    sendHello();
+  });
+
+  conn.on('data', (raw: any) => {
+    if (!raw || typeof raw !== 'object') return;
+    if (raw.type === 'MESH_HELLO' && raw.have && typeof raw.have === 'object') {
+      MESH_CORE_PATHS.forEach((p) => {
+        const localSnap = getMeshPathSnapshot(p);
+        if (!localSnap) return;
+        const remoteTs = Number(raw.have[p] || 0);
+        // Always push liveMatch on connect if we have a newer or equal-unknown copy
+        if (localSnap.ts > remoteTs || (p === 'liveMatch' && remoteTs === 0 && localSnap.data)) {
+          const msgId = `sync_${TAB_CLIENT_ID}_${p}_${localSnap.ts}_${Math.random().toString(36).slice(2, 5)}`;
+          try {
+            conn.send({
+              type: 'MESH_UPDATE',
+              msgId,
+              path: p,
+              data: localSnap.data,
+              ts: localSnap.ts || Date.now(),
+              clientId: TAB_CLIENT_ID,
+            });
+          } catch {}
+        }
+      });
+      return;
+    }
+
+    if (raw.type === 'MESH_UPDATE' && raw.path) {
+      const p = String(raw.path);
+      if (!MESH_CORE_PATHS.includes(p as any)) return;
+      const msgId = String(raw.msgId || `${p}_${raw.ts}_${raw.clientId}`);
+      if (!recordMeshSeen(msgId)) return;
+      const ts = Number(raw.ts) || Date.now();
+      const prev = meshLatestByPath[p];
+      if (!prev || ts >= prev.ts) {
+        meshLatestByPath[p] = { data: raw.data ?? null, ts };
+      }
+      dispatchWsStateEvent({
+        path: p,
+        data: raw.data ?? null,
+        updatedAt: ts,
+        clientId: raw.clientId ? String(raw.clientId) : undefined,
+        source: 'p2p',
+      });
+      // Relay (gossip) to every other connected peer so all devices/NATs converge instantly
+      broadcastMeshPayload(raw, remoteId);
+    }
+  });
+
+  const cleanup = () => {
+    if (meshConns.get(remoteId) === conn) {
+      meshConns.delete(remoteId);
+    }
+  };
+  conn.on('close', cleanup);
+  conn.on('error', cleanup);
+};
+
+const meshConnectingAt = new Map<string, number>();
+
+const connectToMeshSlots = () => {
+  if (!meshPeer || meshPeer.destroyed || !meshPeer.open) return;
+  const now = Date.now();
+  MESH_SLOT_IDS.forEach((slotId) => {
+    if (slotId === meshMyPeerId) return;
+    const existing = meshConns.get(slotId);
+    if (existing && existing.open) return;
+    const lastAttempt = meshConnectingAt.get(slotId) || 0;
+    if (now - lastAttempt < 8000) return;
+    meshConnectingAt.set(slotId, now);
+    try {
+      const conn = meshPeer!.connect(slotId, { reliable: true, serialization: 'json' });
+      setupMeshConnection(conn);
+    } catch {}
+  });
+};
+
+const ensureGlobalP2PMesh = (slotIdx = 0) => {
+  if (typeof window === 'undefined') return;
+  if (meshPeer && !meshPeer.destroyed) return;
+  if (meshStarting) return;
+  meshStarting = true;
+
+  try {
+    const candidateId = slotIdx < MESH_SLOT_IDS.length ? MESH_SLOT_IDS[slotIdx] : undefined;
+    const peer = candidateId ? new Peer(candidateId, PEER_CONFIG) : new Peer(PEER_CONFIG);
+    meshPeer = peer;
+
+    peer.on('open', (id) => {
+      meshStarting = false;
+      meshMyPeerId = id;
+      connectToMeshSlots();
+      if (meshDiscoverTimer) clearInterval(meshDiscoverTimer);
+      meshDiscoverTimer = setInterval(connectToMeshSlots, 9000);
+    });
+
+    peer.on('connection', (conn) => {
+      setupMeshConnection(conn);
+    });
+
+    peer.on('error', (err: any) => {
+      if (err?.type === 'unavailable-id' && slotIdx < MESH_SLOT_IDS.length) {
+        meshStarting = false;
+        try { peer.destroy(); } catch {}
+        if (meshPeer === peer) meshPeer = null;
+        ensureGlobalP2PMesh(slotIdx + 1);
+        return;
+      }
+      if (err?.type === 'peer-unavailable') {
+        // Expected when fewer than 6 devices are open
+        return;
+      }
+      meshStarting = false;
+    });
+
+    peer.on('disconnected', () => {
+      if (!peer.destroyed) {
+        try { peer.reconnect(); } catch {}
+      }
+    });
+
+    peer.on('close', () => {
+      meshStarting = false;
+      if (meshPeer === peer) meshPeer = null;
+      if (meshDiscoverTimer) {
+        clearInterval(meshDiscoverTimer);
+        meshDiscoverTimer = null;
+      }
+      if (wsStateListeners.size > 0) {
+        if (meshReconnectTimer) clearTimeout(meshReconnectTimer);
+        meshReconnectTimer = setTimeout(() => ensureGlobalP2PMesh(0), 3500);
+      }
+    });
+  } catch {
+    meshStarting = false;
+  }
 };
 
 const wsStateListeners = new Map<string, Set<(ev: AppStateEvent) => void>>();
@@ -555,7 +785,7 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
   const deliverValue = (
     data: any,
     opts: {
-      source: 'cache' | 'ws' | 'sse' | 'poll' | 'broadcast' | 'firestore';
+      source: 'cache' | 'ws' | 'sse' | 'poll' | 'broadcast' | 'firestore' | 'p2p';
       serverTs?: number;
       serverSeq?: number;
       origin?: string;
@@ -597,6 +827,9 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
       lastDeliveredSerialized = serialized;
       // Clear local push dedup so if this tab later clicks back to a prior state, it always pushes
       delete lastPushedSerialized[path];
+      if (MESH_CORE_PATHS.includes(path as any)) {
+        meshLatestByPath[path] = { data: normalized, ts: incomingTs || Date.now() };
+      }
       saveLocalAppState(path, normalized, incomingTs || Date.now());
       onData(normalized as T | null);
       return;
@@ -607,7 +840,25 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
       // Do NOT mix local client Date.now() into server timestamp trackers
       lastDeliveredSerialized = serialized;
       delete lastPushedSerialized[path];
+      if (MESH_CORE_PATHS.includes(path as any)) {
+        meshLatestByPath[path] = { data: normalized, ts: Date.now() };
+      }
       saveLocalAppState(path, normalized, Date.now());
+      onData(normalized as T | null);
+      return;
+    }
+
+    if (opts.source === 'p2p') {
+      const p2pTs = Number(opts.serverTs || 0);
+      if (Date.now() - (lastLocalPushWallTs[path] || 0) < 400 && p2pTs > 0 && p2pTs < (lastLocalPushWallTs[path] || 0)) {
+        return;
+      }
+      if (p2pTs > lastAcceptedTs) lastAcceptedTs = p2pTs;
+      if (serialized === lastDeliveredSerialized) return;
+      lastDeliveredSerialized = serialized;
+      delete lastPushedSerialized[path];
+      meshLatestByPath[path] = { data: normalized, ts: p2pTs || Date.now() };
+      saveLocalAppState(path, normalized, p2pTs || Date.now());
       onData(normalized as T | null);
       return;
     }
@@ -670,6 +921,9 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
     wsStateListeners.get(safePath)!.add(wsHandler);
     appWsIntentional = false;
     ensureAppStateWebSocket();
+    if (MESH_CORE_PATHS.includes(safePath as any)) {
+      ensureGlobalP2PMesh();
+    }
   }
 
   // 3. SSE (/api/state/:path/stream) real-time backup
@@ -739,6 +993,16 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
         }
       },
       (error) => {
+        if (isQuotaError(error)) {
+          const pauseUntil = Date.now() + 15 * 60 * 1000;
+          firestoreQuotaCooldownUntil = pauseUntil;
+          setQuotaPauseUntil(pauseUntil);
+          if (!quotaWarningLogged) {
+            quotaWarningLogged = true;
+            console.warn('Firestore daily quota reached; real-time sync continues via WebSocket & P2P WebRTC.');
+          }
+          return;
+        }
         console.warn(`Firestore listener warning (app_state/${path}):`, error?.message || error);
       }
     );
@@ -910,6 +1174,11 @@ export const pushData = async (path: string, data: any): Promise<void> => {
         } catch {}
       }
     });
+    // 2b. Instant P2P WebRTC Mesh broadcast across devices/origins (0 Firestore quota!)
+    if (MESH_CORE_PATHS.includes(safePath as any)) {
+      ensureGlobalP2PMesh();
+      broadcastMeshUpdate(safePath, cleanData, nowTs);
+    }
   }
 
   // 3. HTTP server relay push (ensures persistence on server + SSE + cross-origin ais-pre bridge)

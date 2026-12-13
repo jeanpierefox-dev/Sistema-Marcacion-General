@@ -65,12 +65,19 @@ function toFirestoreValue(val: any): any {
   return { stringValue: String(val) };
 }
 
+let serverReadPausedUntil = 0;
+
 async function readFirestoreAppStateWithMeta(docId: string): Promise<{ data: any; updatedAtMs: number } | null> {
-  if (!FB_BASE_URL || !docId) return null;
+  if (!FB_BASE_URL || !docId || Date.now() < serverReadPausedUntil) return null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 2500);
   try {
     const resp = await fetch(`${FB_BASE_URL}/${encodeURIComponent(docId)}`, { signal: controller.signal });
+    if (resp.status === 429) {
+      serverReadPausedUntil = Date.now() + 20 * 60 * 1000;
+      console.warn("Firestore daily read quota reached; pausing server Firestore reads for 20m (WebSocket/P2P live sync remains active).");
+      return null;
+    }
     if (!resp.ok) return null;
     const json: any = await resp.json();
     const dataField = json?.fields?.data;
@@ -207,11 +214,12 @@ async function startServer() {
     const now = Date.now();
     const lastCheck = lastHydrateCheck[key] || 0;
     const lastWrite = lastLocalRoomWriteAt[key] || 0;
+    const refreshIntervalMs = key === "liveMatch" ? 180000 : 600000;
     // Never overwrite a very recent live button press with an in-flight/older Firestore read
-    if (existing && now - lastWrite < 4500) {
+    if (existing && (now - lastWrite < 4500 || now < serverReadPausedUntil)) {
       return existing;
     }
-    if (existing && (!allowRefresh || now - lastCheck < 15000)) {
+    if (existing && (!allowRefresh || now - lastCheck < refreshIntervalMs)) {
       return existing;
     }
     const existingPromise = hydratingRooms.get(key);

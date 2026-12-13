@@ -136,6 +136,10 @@ export async function readVarCodeFromFirestore(rawCode: string): Promise<{
 }> {
   const candidates = expandVarCodeCandidates(rawCode);
   if (candidates.length === 0 || !firebaseConfig?.projectId) return { found: false };
+  try {
+    const pausedUntil = Number(localStorage.getItem('vnl_var_relay_read_pause_until') || 0) || 0;
+    if (Date.now() < pausedUntil) return { found: false };
+  } catch {}
   const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
 
   for (const clean of candidates) {
@@ -143,6 +147,12 @@ export async function readVarCodeFromFirestore(rawCode: string): Promise<{
     const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(dbId)}/documents/app_state/${encodeURIComponent(docId)}`;
     try {
       const resp = await fetch(url, { cache: 'no-store' });
+      if (resp.status === 429) {
+        try {
+          localStorage.setItem('vnl_var_relay_read_pause_until', String(Date.now() + 15 * 60 * 1000));
+        } catch {}
+        return { found: false };
+      }
       if (!resp.ok) continue;
       const json = await resp.json();
       const data = decodeFsVal(json?.fields?.data);
@@ -307,6 +317,10 @@ export async function readVarCameraSlotsFromFirestore(matchId: string): Promise<
   }>
 > {
   if (!firebaseConfig?.projectId) return [];
+  try {
+    const pausedUntil = Number(localStorage.getItem('vnl_var_relay_read_pause_until') || 0) || 0;
+    if (Date.now() < pausedUntil) return [];
+  } catch {}
   const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
   const now = Date.now();
   const slots = Array.from({ length: VAR_CLOUD_SLOT_COUNT }, (_, idx) => idx);
@@ -318,6 +332,12 @@ export async function readVarCameraSlotsFromFirestore(matchId: string): Promise<
       const timer = controller ? setTimeout(() => controller.abort(), 1500) : null;
       try {
         const resp = await fetch(url, { cache: 'no-store', signal: controller?.signal });
+        if (resp.status === 429) {
+          try {
+            localStorage.setItem('vnl_var_relay_read_pause_until', String(Date.now() + 15 * 60 * 1000));
+          } catch {}
+          return null;
+        }
         if (!resp.ok) return null;
         const json = await resp.json();
         const data = decodeFsVal(json?.fields?.data);
