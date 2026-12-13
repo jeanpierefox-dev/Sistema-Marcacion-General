@@ -187,6 +187,13 @@ const compactForFirestore = (path: string, data: any): any => {
         }
         copy.varChallenge = vc;
       }
+      if (copy.highlightBroadcast && typeof copy.highlightBroadcast === 'object') {
+        const hb: any = { ...copy.highlightBroadcast };
+        delete hb.localUrl;
+        delete hb.videoDataUrl;
+        delete hb.blobUrl;
+        copy.highlightBroadcast = hb;
+      }
       if (copy.tvSettings && typeof copy.tvSettings === 'object') {
         const tv: any = { ...copy.tvSettings };
         if (Array.isArray(tv.emphasisLogos)) {
@@ -235,7 +242,7 @@ let appWsPingTimer: ReturnType<typeof setInterval> | null = null;
 let appWsIntentional = false;
 let sharedBridgeReachable: boolean | null = null;
 
-const getRelayOriginsForAppState = (): string[] => {
+export const getRelayOriginsForAppState = (): string[] => {
   if (typeof window === 'undefined') return [];
   const current = window.location.origin;
   if (window.location.hostname.startsWith('ais-dev-') && sharedBridgeReachable !== false) {
@@ -243,6 +250,106 @@ const getRelayOriginsForAppState = (): string[] => {
     return Array.from(new Set([current, shared].filter(Boolean)));
   }
   return current ? [current] : [];
+};
+
+export const normalizeVarSyncKey = (raw: string): string =>
+  String(raw || 'partido')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '_')
+    .slice(0, 64);
+
+export const publishVarChallengeClip = (matchId: string, challenge: any) => {
+  if (typeof window === 'undefined' || !challenge) return;
+  const matchKey = normalizeVarSyncKey(matchId);
+  const updatedAt = Number(challenge.updatedAt || Date.now());
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel(`jsport_var_live_${matchKey}`);
+      ch.postMessage({ type: 'VAR_CHALLENGE_CLIP', matchId: matchKey, challenge, updatedAt });
+      ch.close();
+    }
+  } catch {}
+  if (appWs && appWs.readyState === WebSocket.OPEN) {
+    try {
+      appWs.send(JSON.stringify({ type: 'VAR_CHALLENGE_CLIP', matchId: matchKey, challenge, updatedAt }));
+    } catch {}
+  }
+  getRelayOriginsForAppState().forEach((origin) => {
+    fetch(`${origin}/api/var/challenge/${encodeURIComponent(matchKey)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challenge, updatedAt }),
+    }).catch(() => {});
+  });
+};
+
+export const publishVarChallengeLiveFrame = (matchId: string, frameDataUrl: string) => {
+  if (typeof window === 'undefined' || !frameDataUrl) return;
+  const matchKey = normalizeVarSyncKey(matchId);
+  const updatedAt = Date.now();
+  getRelayOriginsForAppState().forEach((origin) => {
+    fetch(`${origin}/api/var/challenge-frame/${encodeURIComponent(matchKey)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ frameDataUrl, updatedAt }),
+    }).catch(() => {});
+  });
+};
+
+export const uploadHighlightVideoToRelay = async (
+  matchId: string,
+  file: Blob,
+  opts: { highlightId: string; fileName: string }
+): Promise<{ ok: boolean; error?: string }> => {
+  if (typeof window === 'undefined' || !file) return { ok: false, error: 'Archivo inválido' };
+  if (file.size > 44 * 1024 * 1024) {
+    return { ok: false, error: 'El archivo supera 44 MB. Recorta la jugada antes de enviarla.' };
+  }
+  const matchKey = normalizeVarSyncKey(matchId);
+  const contentType = file.type && file.type.startsWith('video/') ? file.type : 'video/webm';
+  const origins = getRelayOriginsForAppState();
+  let anyOk = false;
+  let lastError = 'No se pudo subir el video al servidor en vivo.';
+  await Promise.all(
+    origins.map(async (origin) => {
+      try {
+        const resp = await fetch(`${origin}/api/var/highlight-video/${encodeURIComponent(matchKey)}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': contentType,
+            'X-File-Name': encodeURIComponent(opts.fileName || 'highlight.webm'),
+            'X-Highlight-Id': opts.highlightId,
+          },
+          body: file,
+        });
+        if (resp.ok) {
+          anyOk = true;
+        } else {
+          lastError = `Error HTTP ${resp.status}`;
+        }
+      } catch (e: any) {
+        lastError = e?.message || lastError;
+      }
+    })
+  );
+  return anyOk ? { ok: true } : { ok: false, error: lastError };
+};
+
+export const clearHighlightVideoFromRelay = (matchId: string) => {
+  if (typeof window === 'undefined') return;
+  const matchKey = normalizeVarSyncKey(matchId);
+  getRelayOriginsForAppState().forEach((origin) => {
+    fetch(`${origin}/api/var/highlight-video/${encodeURIComponent(matchKey)}`, {
+      method: 'DELETE',
+    }).catch(() => {});
+  });
+};
+
+export const getHighlightVideoUrl = (matchId: string, highlightId?: string): string => {
+  const matchKey = normalizeVarSyncKey(matchId);
+  const q = highlightId ? `?h=${encodeURIComponent(highlightId)}` : '';
+  return `/api/var/highlight-video/${encodeURIComponent(matchKey)}${q}`;
 };
 
 if (typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-')) {
@@ -367,8 +474,7 @@ const lastLocalPushWallTs: Record<string, number> = {};
 // Real-time synchronization listener for any path (users, teams, tournaments, liveMatch)
 export const syncData = <T>(path: string, onData: (data: T | null) => void): (() => void) => {
   let active = true;
-  let lastServerSeqTs = 0;
-  let lastFirestoreDocMs = 0;
+  let lastAcceptedTs = 0;
   let lastDeliveredSerialized = '';
   const safePath = path.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
 
@@ -388,32 +494,36 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
     const serialized = JSON.stringify(normalized);
 
     if (opts.source === 'ws' || opts.source === 'sse' || opts.source === 'poll') {
-      const incomingServerTs = Number(opts.serverTs || 0);
-      if (incomingServerTs && incomingServerTs < lastServerSeqTs) return;
-      if (incomingServerTs) lastServerSeqTs = incomingServerTs;
+      const incomingTs = Number(opts.serverTs || 0);
+      // Reject snapshots strictly older than the latest accepted state from ANY source (including Firestore)
+      if (incomingTs > 0 && lastAcceptedTs > 0 && incomingTs < lastAcceptedTs - 1500) return;
+      if (incomingTs > lastAcceptedTs) lastAcceptedTs = incomingTs;
       if (serialized === lastDeliveredSerialized) return;
       lastDeliveredSerialized = serialized;
       lastPushedSerialized[path] = serialized;
-      saveLocalAppState(path, normalized, incomingServerTs || Date.now());
+      saveLocalAppState(path, normalized, incomingTs || Date.now());
       onData(normalized as T | null);
       return;
     }
 
     if (opts.source === 'broadcast') {
       if (serialized === lastDeliveredSerialized) return;
+      const now = Date.now();
+      if (now > lastAcceptedTs) lastAcceptedTs = now;
       lastDeliveredSerialized = serialized;
       lastPushedSerialized[path] = serialized;
-      saveLocalAppState(path, normalized, Date.now());
+      saveLocalAppState(path, normalized, now);
       onData(normalized as T | null);
       return;
     }
 
     if (opts.source === 'firestore') {
       const docMs = Number(opts.firestoreMs || 0);
-      if (docMs > 0 && docMs < lastFirestoreDocMs) return;
+      // Reject Firestore snapshots strictly older than the latest accepted state from WS/server
+      if (docMs > 0 && lastAcceptedTs > 0 && docMs < lastAcceptedTs - 1500) return;
       // Avoid overwriting an immediate local mutation before our debounced write finishes
-      if (Date.now() - (lastLocalPushWallTs[path] || 0) < 3500) return;
-      if (docMs > 0) lastFirestoreDocMs = docMs;
+      if (Date.now() - (lastLocalPushWallTs[path] || 0) < 2500) return;
+      if (docMs > lastAcceptedTs) lastAcceptedTs = docMs;
       if (serialized === lastDeliveredSerialized) return;
       lastDeliveredSerialized = serialized;
       lastPushedSerialized[path] = serialized;
@@ -518,7 +628,7 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
             source: 'firestore',
             firestoreMs: docUpdatedMs,
           });
-        } else if (!lastDeliveredSerialized && lastServerSeqTs === 0) {
+        } else if (!lastDeliveredSerialized && lastAcceptedTs === 0) {
           onData(null);
         }
       },
@@ -581,7 +691,6 @@ const flushFirestoreWrite = async (path: string, keepalive = false) => {
   if (lastFirestoreSerialized[path] === compactSerialized) {
     return;
   }
-  lastFirestoreSerialized[path] = compactSerialized;
 
   try {
     const projectId = firebaseConfig.projectId;
@@ -629,6 +738,7 @@ const flushFirestoreWrite = async (path: string, keepalive = false) => {
         }
         throw new Error(`Firestore HTTP ${resp.status}: ${errText}`);
       }
+      lastFirestoreSerialized[path] = compactSerialized;
       return;
     }
 
@@ -638,6 +748,7 @@ const flushFirestoreWrite = async (path: string, keepalive = false) => {
       data: compactData,
       updatedAt: new Date().toISOString()
     });
+    lastFirestoreSerialized[path] = compactSerialized;
   } catch (error) {
     if (isQuotaError(error)) {
       const pauseUntil = Date.now() + 15 * 60 * 1000;
@@ -708,10 +819,11 @@ export const pushData = async (path: string, data: any): Promise<void> => {
   // 4. Debounced & compact Firestore cloud write to protect free-tier daily quota
   pendingFirestorePayloads[path] = cleanData;
   if (firestoreWriteTimers[path]) clearTimeout(firestoreWriteTimers[path]);
+  const debounceMs = path === 'liveMatch' ? 350 : 750;
   firestoreWriteTimers[path] = setTimeout(() => {
     delete firestoreWriteTimers[path];
     flushFirestoreWrite(path).catch(() => {});
-  }, 1000);
+  }, debounceMs);
 };
 
 const flushAllPendingFirestoreWrites = (keepalive = false) => {

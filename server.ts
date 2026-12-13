@@ -65,22 +65,32 @@ function toFirestoreValue(val: any): any {
   return { stringValue: String(val) };
 }
 
-async function readFirestoreAppState(docId: string): Promise<any | null> {
+async function readFirestoreAppStateWithMeta(docId: string): Promise<{ data: any; updatedAtMs: number } | null> {
   if (!FB_BASE_URL || !docId) return null;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 1500);
+  const timer = setTimeout(() => controller.abort(), 2500);
   try {
     const resp = await fetch(`${FB_BASE_URL}/${encodeURIComponent(docId)}`, { signal: controller.signal });
     if (!resp.ok) return null;
     const json: any = await resp.json();
     const dataField = json?.fields?.data;
     if (!dataField) return null;
-    return fromFirestoreValue(dataField);
+    const rawUpdated = json?.fields?.updatedAt?.stringValue || json?.fields?.updatedAt?.timestampValue || json?.updateTime || "";
+    const parsedMs = rawUpdated ? Date.parse(String(rawUpdated)) : 0;
+    return {
+      data: fromFirestoreValue(dataField),
+      updatedAtMs: Number.isFinite(parsedMs) && parsedMs > 0 ? parsedMs : Date.now(),
+    };
   } catch {
     return null;
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function readFirestoreAppState(docId: string): Promise<any | null> {
+  const res = await readFirestoreAppStateWithMeta(docId);
+  return res ? res.data : null;
 }
 
 let serverWritePausedUntil = 0;
@@ -137,7 +147,14 @@ async function startServer() {
   const STATE_CACHE_FILE = path.join("/tmp", "jsport_app_state_cache.json");
   const appStateRooms: Record<string, { data: any; updatedAt: number; clientId?: string }> = {};
   const appStateSse: Record<string, Set<express.Response>> = {};
+  const lastHydrateCheck: Record<string, number> = {};
   const hydratingRooms = new Map<string, Promise<{ data: any; updatedAt: number; clientId?: string } | null>>();
+  const varChallengeClips: Record<string, { challenge: any; updatedAt: number }> = {};
+  const varChallengeLiveFrames: Record<string, { frameDataUrl: string; updatedAt: number }> = {};
+  const varHighlightVideos: Record<
+    string,
+    { buffer: Buffer; contentType: string; fileName: string; highlightId: string; updatedAt: number }
+  > = {};
 
   let state: any = {
     users: [],
@@ -176,21 +193,59 @@ async function startServer() {
     }, 450);
   };
 
-  const hydrateAppStateRoom = async (key: string): Promise<{ data: any; updatedAt: number; clientId?: string } | null> => {
+  const hydrateAppStateRoom = async (
+    key: string,
+    allowRefresh = false
+  ): Promise<{ data: any; updatedAt: number; clientId?: string } | null> => {
     if (!key) return null;
-    if (appStateRooms[key]) return appStateRooms[key];
+    const existing = appStateRooms[key];
+    const now = Date.now();
+    const lastCheck = lastHydrateCheck[key] || 0;
+    if (existing && (!allowRefresh || now - lastCheck < 15000)) {
+      return existing;
+    }
     const existingPromise = hydratingRooms.get(key);
     if (existingPromise) return existingPromise;
 
+    lastHydrateCheck[key] = now;
     const p = (async () => {
       try {
-        const remote = await readFirestoreAppState(key);
-        if (remote !== null && remote !== undefined && !appStateRooms[key]) {
-          const entry = { data: remote, updatedAt: Date.now() };
-          appStateRooms[key] = entry;
-          state[key] = remote;
-          schedulePersistCache();
-          return entry;
+        const remote = await readFirestoreAppStateWithMeta(key);
+        if (remote && remote.data !== undefined) {
+          const current = appStateRooms[key];
+          if (!current || remote.updatedAtMs > current.updatedAt) {
+            const entry = { data: remote.data, updatedAt: remote.updatedAtMs };
+            appStateRooms[key] = entry;
+            state[key] = entry.data;
+            schedulePersistCache();
+
+            const clients = appStateSse[key];
+            if (clients && clients.size > 0) {
+              const sseMsg = `data: ${JSON.stringify(entry)}\n\n`;
+              clients.forEach((clientRes) => {
+                try {
+                  clientRes.write(sseMsg);
+                } catch {
+                  clients.delete(clientRes);
+                }
+              });
+            }
+
+            const wsPayload = JSON.stringify({
+              type: "STATE_SYNC",
+              path: key,
+              data: entry.data,
+              updatedAt: entry.updatedAt,
+            });
+            wss.clients.forEach((client) => {
+              if (client.readyState === WebSocket.OPEN) {
+                try {
+                  client.send(wsPayload);
+                } catch {}
+              }
+            });
+            return entry;
+          }
         }
         return appStateRooms[key] || null;
       } finally {
@@ -219,6 +274,7 @@ async function startServer() {
     };
     appStateRooms[key] = entry;
     state[key] = entry.data;
+    lastHydrateCheck[key] = Date.now();
     schedulePersistCache();
 
     const clients = appStateSse[key];
@@ -259,13 +315,23 @@ async function startServer() {
       } catch {}
     };
 
-    const missingCore = ['users', 'teams', 'tournaments', 'liveMatch'].filter((k) => !appStateRooms[k]);
-    if (missingCore.length > 0) {
-      Promise.all(missingCore.map((k) => hydrateAppStateRoom(k))).then(() => {
+    const coreKeys = ['users', 'teams', 'tournaments', 'liveMatch'];
+    const now = Date.now();
+    const staleOrMissing = coreKeys.filter(
+      (k) => !appStateRooms[k] || now - (lastHydrateCheck[k] || 0) >= 15000
+    );
+    if (staleOrMissing.length > 0) {
+      // Send immediate cached snapshot only for already hydrated rooms if none are missing
+      if (coreKeys.every((k) => Boolean(appStateRooms[k]))) {
         sendSnapshot();
-      }).catch(() => {
-        sendSnapshot();
-      });
+      }
+      Promise.all(staleOrMissing.map((k) => hydrateAppStateRoom(k, true)))
+        .then(() => {
+          sendSnapshot();
+        })
+        .catch(() => {
+          sendSnapshot();
+        });
     } else {
       sendSnapshot();
     }
@@ -341,8 +407,28 @@ async function startServer() {
               }
             }).catch(() => {});
           }
+        } else if (parsed.type === 'VAR_CHALLENGE_CLIP' && parsed.matchId && parsed.challenge) {
+          const matchKey = normalizeVarMatchKey(parsed.matchId);
+          const updatedAt = Number(parsed.updatedAt || parsed.challenge?.updatedAt || Date.now());
+          varChallengeClips[matchKey] = { challenge: parsed.challenge, updatedAt };
+          const payload = JSON.stringify({
+            type: 'VAR_CHALLENGE_CLIP',
+            matchId: matchKey,
+            challenge: parsed.challenge,
+            updatedAt,
+          });
+          wss.clients.forEach((client) => {
+            if (client !== ws && client.readyState === WebSocket.OPEN) {
+              try { client.send(payload); } catch {}
+            }
+          });
         } else if (parsed.type === 'VAR_CHALLENGE_LIVE_FRAME' && parsed.matchId && parsed.frameDataUrl) {
           const matchKey = normalizeVarMatchKey(parsed.matchId);
+          const updatedAt = Number(parsed.updatedAt || Date.now());
+          varChallengeLiveFrames[matchKey] = {
+            frameDataUrl: String(parsed.frameDataUrl),
+            updatedAt,
+          };
           wss.clients.forEach((client) => {
             if (client !== ws && client.readyState === WebSocket.OPEN) {
               client.send(
@@ -350,9 +436,35 @@ async function startServer() {
                   type: 'VAR_CHALLENGE_LIVE_FRAME',
                   matchId: matchKey,
                   frameDataUrl: parsed.frameDataUrl,
-                  updatedAt: Number(parsed.updatedAt || Date.now()),
+                  updatedAt,
                 })
               );
+            }
+          });
+        } else if (parsed.type === 'VAR_HIGHLIGHT_UPDATE' && parsed.matchId) {
+          const matchKey = normalizeVarMatchKey(parsed.matchId);
+          const payload = JSON.stringify({
+            type: 'VAR_HIGHLIGHT_UPDATE',
+            matchId: matchKey,
+            highlightId: parsed.highlightId,
+            updatedAt: Number(parsed.updatedAt || Date.now()),
+          });
+          wss.clients.forEach((client) => {
+            if (client !== ws && client.readyState === WebSocket.OPEN) {
+              try { client.send(payload); } catch {}
+            }
+          });
+        } else if (parsed.type === 'VAR_HIGHLIGHT_CLEARED' && parsed.matchId) {
+          const matchKey = normalizeVarMatchKey(parsed.matchId);
+          delete varHighlightVideos[matchKey];
+          const payload = JSON.stringify({
+            type: 'VAR_HIGHLIGHT_CLEARED',
+            matchId: matchKey,
+            updatedAt: Date.now(),
+          });
+          wss.clients.forEach((client) => {
+            if (client !== ws && client.readyState === WebSocket.OPEN) {
+              try { client.send(payload); } catch {}
             }
           });
         } else if (parsed.type === 'VAR_FRAME' && (parsed.matchId || parsed.camCode) && parsed.camId) {
@@ -378,9 +490,13 @@ async function startServer() {
             }
           });
         } else if (parsed.type === 'SYNC_REQUEST') {
-          const missingCore = ['users', 'teams', 'tournaments', 'liveMatch'].filter((k) => !appStateRooms[k]);
-          if (missingCore.length > 0) {
-            Promise.all(missingCore.map((k) => hydrateAppStateRoom(k))).then(() => {
+          const coreKeys = ['users', 'teams', 'tournaments', 'liveMatch'];
+          const now = Date.now();
+          const staleOrMissing = coreKeys.filter(
+            (k) => !appStateRooms[k] || now - (lastHydrateCheck[k] || 0) >= 15000
+          );
+          if (staleOrMissing.length > 0) {
+            Promise.all(staleOrMissing.map((k) => hydrateAppStateRoom(k, true))).then(() => {
               if (ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ type: 'INIT', data: state, rooms: appStateRooms }));
               }
@@ -532,7 +648,7 @@ async function startServer() {
   app.get("/api/state/:path", async (req, res) => {
     const key = String(req.params.path || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
     if (!key) return res.status(400).json({ error: "Invalid path" });
-    const entry = appStateRooms[key] || (await hydrateAppStateRoom(key));
+    const entry = await hydrateAppStateRoom(key, true);
     if (!entry) return res.status(404).json({ error: "Not found" });
     res.json(entry);
   });
@@ -929,7 +1045,8 @@ async function startServer() {
   app.use("/api/var", (_req, res, next) => {
     res.header("Access-Control-Allow-Origin", "*");
     res.header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-    res.header("Access-Control-Allow-Headers", "Content-Type");
+    res.header("Access-Control-Allow-Headers", "Content-Type, Range, X-File-Name, X-Highlight-Id");
+    res.header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length");
     res.header("Cache-Control", "no-store, no-cache, must-revalidate");
     if (_req.method === "OPTIONS") return res.sendStatus(204);
     next();
@@ -1036,6 +1153,153 @@ async function startServer() {
       delete varCameraRooms[matchKey][camId];
     }
     res.json({ ok: true });
+  });
+
+  app.get("/api/var/challenge/:matchId", (req, res) => {
+    const matchKey = normalizeVarMatchKey(req.params.matchId);
+    const entry = varChallengeClips[matchKey];
+    if (!entry || Date.now() - entry.updatedAt > 2 * 3600 * 1000) {
+      return res.json({ ok: true, found: false, challenge: null, updatedAt: 0 });
+    }
+    res.json({ ok: true, found: true, challenge: entry.challenge, updatedAt: entry.updatedAt });
+  });
+
+  app.post("/api/var/challenge/:matchId", (req, res) => {
+    const matchKey = normalizeVarMatchKey(req.params.matchId);
+    const challenge = req.body?.challenge;
+    if (!challenge || typeof challenge !== "object") {
+      return res.status(400).json({ ok: false, error: "Missing challenge" });
+    }
+    const updatedAt = Number(req.body?.updatedAt || challenge.updatedAt || Date.now());
+    varChallengeClips[matchKey] = { challenge, updatedAt };
+    const wsPayload = JSON.stringify({
+      type: "VAR_CHALLENGE_CLIP",
+      matchId: matchKey,
+      challenge,
+      updatedAt,
+    });
+    wss.clients.forEach((client) => {
+      if (client.readyState === WebSocket.OPEN) {
+        try { client.send(wsPayload); } catch {}
+      }
+    });
+    res.json({ ok: true, matchId: matchKey, updatedAt });
+  });
+
+  app.get("/api/var/challenge-frame/:matchId", (req, res) => {
+    const matchKey = normalizeVarMatchKey(req.params.matchId);
+    const entry = varChallengeLiveFrames[matchKey];
+    if (!entry || Date.now() - entry.updatedAt > 15000) {
+      return res.json({ ok: true, found: false, frameDataUrl: null, updatedAt: 0 });
+    }
+    res.json({ ok: true, found: true, frameDataUrl: entry.frameDataUrl, updatedAt: entry.updatedAt });
+  });
+
+  app.post("/api/var/challenge-frame/:matchId", (req, res) => {
+    const matchKey = normalizeVarMatchKey(req.params.matchId);
+    const frameDataUrl = typeof req.body?.frameDataUrl === "string" ? req.body.frameDataUrl : "";
+    if (!frameDataUrl.startsWith("data:image/")) {
+      return res.status(400).json({ ok: false, error: "Invalid frameDataUrl" });
+    }
+    const updatedAt = Number(req.body?.updatedAt || Date.now());
+    varChallengeLiveFrames[matchKey] = { frameDataUrl, updatedAt };
+    const wsPayload = JSON.stringify({
+      type: "VAR_CHALLENGE_LIVE_FRAME",
+      matchId: matchKey,
+      frameDataUrl,
+      updatedAt,
+    });
+    wss.clients.forEach((client) => {
+      if (client.readyState === WebSocket.OPEN) {
+        try { client.send(wsPayload); } catch {}
+      }
+    });
+    res.json({ ok: true, matchId: matchKey, updatedAt });
+  });
+
+  // Ephemeral in-memory relay for PC-selected highlight clips (Jugadas Buenas / Monster Block).
+  // Never written to Firestore or disk; freed immediately on DELETE or replacement.
+  app.post(
+    "/api/var/highlight-video/:matchId",
+    express.raw({ type: "*/*", limit: "45mb" }),
+    (req, res) => {
+      const matchKey = normalizeVarMatchKey(req.params.matchId);
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (buf.length === 0) {
+        return res.status(400).json({ ok: false, error: "Empty video body" });
+      }
+      const rawType = String(req.get("Content-Type") || "video/webm").split(";")[0].trim().toLowerCase();
+      const contentType = rawType.startsWith("video/") ? rawType : "video/webm";
+      const fileName = String(req.get("X-File-Name") || "highlight.webm").slice(0, 120);
+      const highlightId = String(req.get("X-Highlight-Id") || `hl_${Date.now()}`).slice(0, 64);
+      const updatedAt = Date.now();
+      varHighlightVideos[matchKey] = {
+        buffer: buf,
+        contentType,
+        fileName,
+        highlightId,
+        updatedAt,
+      };
+      const wsPayload = JSON.stringify({
+        type: "VAR_HIGHLIGHT_UPDATE",
+        matchId: matchKey,
+        highlightId,
+        updatedAt,
+      });
+      wss.clients.forEach((client) => {
+        if (client.readyState === WebSocket.OPEN) {
+          try { client.send(wsPayload); } catch {}
+        }
+      });
+      res.json({ ok: true, matchId: matchKey, highlightId, sizeBytes: buf.length, updatedAt });
+    }
+  );
+
+  app.get("/api/var/highlight-video/:matchId", (req, res) => {
+    const matchKey = normalizeVarMatchKey(req.params.matchId);
+    const entry = varHighlightVideos[matchKey];
+    if (!entry) {
+      return res.status(404).json({ ok: false, error: "No active highlight video" });
+    }
+    const total = entry.buffer.length;
+    const range = req.headers.range;
+    res.setHeader("Content-Type", entry.contentType);
+    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("Cache-Control", "no-store");
+
+    if (range) {
+      const match = range.match(/bytes=(\d*)-(\d*)/);
+      if (!match) return res.status(416).end();
+      const start = match[1] ? parseInt(match[1], 10) : 0;
+      const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
+      if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= total) {
+        res.setHeader("Content-Range", `bytes */${total}`);
+        return res.status(416).end();
+      }
+      res.status(206);
+      res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
+      res.setHeader("Content-Length", String(end - start + 1));
+      return res.end(entry.buffer.subarray(start, end + 1));
+    }
+
+    res.setHeader("Content-Length", String(total));
+    res.end(entry.buffer);
+  });
+
+  app.delete("/api/var/highlight-video/:matchId", (req, res) => {
+    const matchKey = normalizeVarMatchKey(req.params.matchId);
+    delete varHighlightVideos[matchKey];
+    const wsPayload = JSON.stringify({
+      type: "VAR_HIGHLIGHT_CLEARED",
+      matchId: matchKey,
+      updatedAt: Date.now(),
+    });
+    wss.clients.forEach((client) => {
+      if (client.readyState === WebSocket.OPEN) {
+        try { client.send(wsPayload); } catch {}
+      }
+    });
+    res.json({ ok: true, matchId: matchKey });
   });
 
   app.get("/api/health", (_req, res) => {

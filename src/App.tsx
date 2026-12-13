@@ -613,12 +613,14 @@ export const App: React.FC = () => {
       });
   };
   const updateTournaments = (newTourneys: Tournament[]) => { setTournaments(newTourneys); pushData('tournaments', newTourneys); };
+  const liveMatchRef = useRef<LiveMatchState | null>(null);
+  liveMatchRef.current = liveMatch;
   const updateLiveMatch = (update: LiveMatchState | null | ((prev: LiveMatchState | null) => LiveMatchState | null)) => {
-      setLiveMatch(prev => {
-          const newVal = update instanceof Function ? update(prev) : update;
-          pushData('liveMatch', newVal);
-          return newVal;
-      });
+      const prev = liveMatchRef.current;
+      const newVal = update instanceof Function ? update(prev) : update;
+      liveMatchRef.current = newVal;
+      setLiveMatch(newVal);
+      pushData('liveMatch', newVal);
   };
   const setRouletteVisibilityOnTV = (nextVisible: boolean) => {
       const now = Date.now();

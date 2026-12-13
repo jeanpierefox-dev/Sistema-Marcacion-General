@@ -15,6 +15,8 @@ import {
   writeVarCodeToFirestore,
 } from '../constants/peerConfig';
 import { QRCodeSVG } from 'qrcode.react';
+import { publishVarChallengeClip, publishVarChallengeLiveFrame } from '../services/cloud';
+import { HighlightPickerModal } from './HighlightPickerModal';
 
 interface VARConsoleProps {
   match: LiveMatchState;
@@ -158,7 +160,35 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
   // Controles de Reproducción, Corte y Búfer (Pantalla General)
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
-  const [playbackSpeed, setPlaybackSpeed] = useState<number>(0.25);
+  const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
+  const [videoRotationDeg, setVideoRotationDeg] = useState<0 | 90 | 180 | 270>(0);
+  const lastLiveHttpFrameTsRef = useRef<number>(0);
+
+  // Guardado directo en PC (cortes y grabaciones de 5 min por set, sin ocupar espacio en el sistema)
+  const [showHighlightModal, setShowHighlightModal] = useState<boolean>(false);
+  const [isExportingClip, setIsExportingClip] = useState<boolean>(false);
+  const [isRecordingSet, setIsRecordingSet] = useState<boolean>(false);
+  const [recordElapsedSec, setRecordElapsedSec] = useState<number>(0);
+  const [recordSegmentNum, setRecordSegmentNum] = useState<number>(1);
+  const [pcFolderName, setPcFolderName] = useState<string | null>(null);
+  const [pcSaveNotice, setPcSaveNotice] = useState<string | null>(null);
+  const pcDirHandleRef = useRef<any>(null);
+  const setRecorderRef = useRef<MediaRecorder | null>(null);
+  const setRecordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const setRecordDrawTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const setRecordStreamRef = useRef<MediaStream | null>(null);
+  const setRecordVideoRef = useRef<HTMLVideoElement | null>(null);
+  const setRecordActiveRef = useRef<boolean>(false);
+  const setRecordSegmentRef = useRef<number>(1);
+  const setRecordChunksRef = useRef<BlobPart[]>([]);
+  const setRecordMimeRef = useRef<string>('video/webm');
+  const setRecordImgRef = useRef<HTMLImageElement | null>(null);
+  const setRecordLastImgSrcRef = useRef<string>('');
+  const selectedCamIdRef = useRef<string>(selectedCamId);
+  selectedCamIdRef.current = selectedCamId;
+  const videoRotationDegRef = useRef<0 | 90 | 180 | 270>(videoRotationDeg);
+  videoRotationDegRef.current = videoRotationDeg;
+
   const [playheadIndex, setPlayheadIndex] = useState<number>(0);
   const [clipStartIndex, setClipStartIndex] = useState<number | null>(null);
   const [clipEndIndex, setClipEndIndex] = useState<number | null>(null);
@@ -1587,7 +1617,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     const targetIdx = Math.min(Math.max(0, playheadIndex), Math.max(0, list.length - 1));
     const targetFrame = list[targetIdx];
 
-    if (!selectedRegion && zoomLevel === 1 && !showInspectionCircle && targetFrame?.dataUrl) {
+    if (videoRotationDeg === 0 && !selectedRegion && zoomLevel === 1 && !showInspectionCircle && targetFrame?.dataUrl) {
       return targetFrame.dataUrl;
     }
 
@@ -1614,16 +1644,29 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         oCtx.imageSmoothingEnabled = true;
         oCtx.imageSmoothingQuality = 'high';
         oCtx.drawImage(srcCanvas, sx, sy, sw, sh, layout.dx, layout.dy, layout.dw, layout.dh);
-        return outCanvas.toDataURL('image/jpeg', 0.95);
+        return outCanvas.toDataURL('image/jpeg', 0.92);
       }
     }
 
     try {
-      return srcCanvas.toDataURL('image/jpeg', 0.95);
+      const layout = computeHorizontalOutputLayout(srcCanvas.width, srcCanvas.height, 1440, 1.5);
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = layout.outW;
+      outCanvas.height = layout.outH;
+      const oCtx = outCanvas.getContext('2d');
+      if (oCtx) {
+        oCtx.fillStyle = '#000000';
+        oCtx.fillRect(0, 0, layout.outW, layout.outH);
+        oCtx.imageSmoothingEnabled = true;
+        oCtx.imageSmoothingQuality = 'high';
+        oCtx.drawImage(srcCanvas, 0, 0, srcCanvas.width, srcCanvas.height, layout.dx, layout.dy, layout.dw, layout.dh);
+        return outCanvas.toDataURL('image/jpeg', 0.9);
+      }
+      return srcCanvas.toDataURL('image/jpeg', 0.9);
     } catch {
       return targetFrame?.dataUrl;
     }
-  }, [selectedCamId, playheadIndex, selectedRegion, zoomLevel, showInspectionCircle]);
+  }, [selectedCamId, playheadIndex, selectedRegion, zoomLevel, showInspectionCircle, videoRotationDeg]);
 
   // Genera la secuencia de frames HORIZONTALES de VIDEO respetando el corte (Inicio/Fin) o alrededor del playhead
   const buildChallengeClipFrames = useCallback(async (): Promise<string[]> => {
@@ -1676,8 +1719,11 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       new Promise((resolve) => {
         const img = new Image();
         img.onload = () => {
-          const cw = img.naturalWidth || fallbackW;
-          const ch = img.naturalHeight || fallbackH;
+          const rawW = img.naturalWidth || fallbackW;
+          const rawH = img.naturalHeight || fallbackH;
+          const swapDims = videoRotationDeg === 90 || videoRotationDeg === 270;
+          const cw = swapDims ? rawH : rawW;
+          const ch = swapDims ? rawW : rawH;
           if (workCanvas.width !== cw || workCanvas.height !== ch) {
             workCanvas.width = cw;
             workCanvas.height = ch;
@@ -1688,8 +1734,10 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           wCtx.imageSmoothingQuality = 'high';
           wCtx.translate(cw / 2 + panOffset.x, ch / 2 + panOffset.y);
           wCtx.scale(zoomLevel, zoomLevel);
-          wCtx.translate(-cw / 2, -ch / 2);
-          wCtx.drawImage(img, 0, 0, cw, ch);
+          if (videoRotationDeg !== 0) {
+            wCtx.rotate((videoRotationDeg * Math.PI) / 180);
+          }
+          wCtx.drawImage(img, -rawW / 2, -rawH / 2, rawW, rawH);
           wCtx.restore();
 
           const uiScale = Math.max(1, Math.min(2, cw / 640));
@@ -1710,29 +1758,18 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
             sy = Math.max(0, reg.y + inset);
             sw = Math.max(2, Math.min(cw - sx, reg.w - inset * 2));
             sh = Math.max(2, Math.min(ch - sy, reg.h - inset * 2));
-            const layout = computeHorizontalOutputLayout(sw, sh, maxOutEdge, 1.5);
-            if (outCanvas.width !== layout.outW || outCanvas.height !== layout.outH) {
-              outCanvas.width = layout.outW;
-              outCanvas.height = layout.outH;
-            }
-            oCtx.fillStyle = '#000000';
-            oCtx.fillRect(0, 0, layout.outW, layout.outH);
-            oCtx.imageSmoothingEnabled = true;
-            oCtx.imageSmoothingQuality = 'high';
-            oCtx.drawImage(workCanvas, sx, sy, sw, sh, layout.dx, layout.dy, layout.dw, layout.dh);
-          } else {
-            const scale = Math.min(1, maxOutEdge / Math.max(cw, ch));
-            const outW = Math.max(2, Math.round(cw * scale));
-            const outH = Math.max(2, Math.round(ch * scale));
-            if (outCanvas.width !== outW || outCanvas.height !== outH) {
-              outCanvas.width = outW;
-              outCanvas.height = outH;
-            }
-            oCtx.clearRect(0, 0, outW, outH);
-            oCtx.imageSmoothingEnabled = true;
-            oCtx.imageSmoothingQuality = 'high';
-            oCtx.drawImage(workCanvas, 0, 0, cw, ch, 0, 0, outW, outH);
           }
+          // Garantizar siempre salida HORIZONTAL 16:9 en clips enviados a TV
+          const layout = computeHorizontalOutputLayout(sw, sh, maxOutEdge, reg ? 1.5 : 1.0);
+          if (outCanvas.width !== layout.outW || outCanvas.height !== layout.outH) {
+            outCanvas.width = layout.outW;
+            outCanvas.height = layout.outH;
+          }
+          oCtx.fillStyle = '#000000';
+          oCtx.fillRect(0, 0, layout.outW, layout.outH);
+          oCtx.imageSmoothingEnabled = true;
+          oCtx.imageSmoothingQuality = 'high';
+          oCtx.drawImage(workCanvas, sx, sy, sw, sh, layout.dx, layout.dy, layout.dw, layout.dh);
           try {
             resolve(outCanvas.toDataURL('image/jpeg', jpegQuality));
           } catch {
@@ -1743,12 +1780,12 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         img.src = dataUrl;
       });
 
-    // Mantener nitidez original de cámara (<780 KB total para sincronización estable en Firestore / WS)
-    let frames = await Promise.all(rawSlice.map((f) => renderFrameUrl(f.dataUrl, 0.88, 1440)));
+    // Mantener nitidez original de cámara (<780 KB total para sincronización estable en WS / HTTP / TV)
+    let frames = await Promise.all(rawSlice.map((f) => renderFrameUrl(f.dataUrl, 0.85, 1280)));
     let totalBytes = frames.reduce((acc, s) => acc + s.length, 0);
     if (totalBytes > 780000) {
       const reducedSlice = rawSlice.filter((_, idx) => idx % 2 === 0 || idx === rawSlice.length - 1);
-      frames = await Promise.all(reducedSlice.map((f) => renderFrameUrl(f.dataUrl, 0.82, 1180)));
+      frames = await Promise.all(reducedSlice.map((f) => renderFrameUrl(f.dataUrl, 0.78, 1080)));
       totalBytes = frames.reduce((acc, s) => acc + s.length, 0);
       if (totalBytes > 820000 && frames.length > 10) {
         const step = Math.ceil(frames.length / 10);
@@ -1764,6 +1801,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     selectedRegion,
     zoomLevel,
     panOffset,
+    videoRotationDeg,
     showInspectionCircle,
     circlePos,
     circleRadius,
@@ -1803,8 +1841,11 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     img.src = targetFrame.dataUrl;
     img.onload = () => {
       if (cancelled) return;
-      const targetW = img.naturalWidth || 1280;
-      const targetH = img.naturalHeight || 720;
+      const rawW = img.naturalWidth || 1280;
+      const rawH = img.naturalHeight || 720;
+      const swapDims = videoRotationDeg === 90 || videoRotationDeg === 270;
+      const targetW = swapDims ? rawH : rawW;
+      const targetH = swapDims ? rawW : rawH;
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
@@ -1817,8 +1858,10 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       ctx.imageSmoothingQuality = 'high';
       ctx.translate(canvas.width / 2 + panOffset.x, canvas.height / 2 + panOffset.y);
       ctx.scale(zoomLevel, zoomLevel);
-      ctx.translate(-canvas.width / 2, -canvas.height / 2);
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      if (videoRotationDeg !== 0) {
+        ctx.rotate((videoRotationDeg * Math.PI) / 180);
+      }
+      ctx.drawImage(img, -rawW / 2, -rawH / 2, rawW, rawH);
       ctx.restore();
 
       const uiScale = Math.max(1, Math.min(2, canvas.width / 640));
@@ -1866,6 +1909,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     playheadIndex,
     zoomLevel,
     panOffset,
+    videoRotationDeg,
     showInspectionCircle,
     circlePos,
     circleRadius,
@@ -1897,6 +1941,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     playheadIndex,
     zoomLevel,
     panOffset,
+    videoRotationDeg,
     circlePos,
     circleRadius,
     buildSelectedPartDataUrl,
@@ -1914,7 +1959,10 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     const trimStart = Math.max(0, Math.min(rawA, rawB, total - 1));
     const trimEnd = Math.max(trimStart, Math.min(Math.max(rawA, rawB), total - 1));
 
-    const intervalMs = Math.max(20, Math.round(150 / Math.max(0.1, playbackSpeed)));
+    // Antes de cortar el video se reproduce siempre a velocidad original (1.0x).
+    // Una vez cortado (o en vista de corte), se aplica la velocidad elegida por el usuario.
+    const effectiveSpeed = previewClipOnly && hasTrim ? Math.max(0.1, playbackSpeed) : 1;
+    const intervalMs = Math.max(20, Math.round(150 / effectiveSpeed));
     const timer = setInterval(() => {
       setPlayheadIndex((prev) => {
         if (previewClipOnly && hasTrim) {
@@ -1961,6 +2009,10 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         frameDataUrl: frame,
         updatedAt: now,
       });
+      if (now - lastLiveHttpFrameTsRef.current >= 380) {
+        lastLiveHttpFrameTsRef.current = now;
+        publishVarChallengeLiveFrame(match.matchId, frame);
+      }
     };
 
     sendLiveChallengeFrame();
@@ -1980,6 +2032,337 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     return { label: preset ? `${preset.label} · Principal` : selectedCamId.toUpperCase(), peerId: undefined };
   };
 
+  const sanitizeFilenamePart = (raw: string) =>
+    String(raw || 'equipo')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .replace(/_+/g, '_')
+      .slice(0, 24);
+
+  const pickRecorderMimeType = () => {
+    const candidates = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+    for (const mime of candidates) {
+      if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported?.(mime)) {
+        return mime;
+      }
+    }
+    return '';
+  };
+
+  const saveBlobToPC = useCallback(async (blob: Blob, filename: string) => {
+    const dirHandle = pcDirHandleRef.current;
+    if (dirHandle && typeof dirHandle.getFileHandle === 'function') {
+      try {
+        const fh = await dirHandle.getFileHandle(filename, { create: true });
+        const writable = await fh.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        setPcSaveNotice(`✅ Guardado en carpeta PC "${dirHandle.name}": ${filename}`);
+        return;
+      } catch {
+        // Si el navegador revoca permiso o bloquea File System Access, usar descarga normal
+      }
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 6000);
+    setPcSaveNotice(`✅ Descargado en tu PC: ${filename} (${(blob.size / (1024 * 1024)).toFixed(1)} MB)`);
+  }, []);
+
+  const handleChoosePCFolder = async () => {
+    try {
+      const picker = (window as any).showDirectoryPicker;
+      if (typeof picker !== 'function') {
+        setPcSaveNotice('ℹ️ Tu navegador guardará los videos directamente en la carpeta Descargas de tu PC.');
+        return;
+      }
+      const handle = await picker({ mode: 'readwrite' });
+      pcDirHandleRef.current = handle;
+      setPcFolderName(handle?.name || 'Carpeta PC');
+      setPcSaveNotice(`📁 Carpeta PC seleccionada: ${handle?.name || 'Carpeta PC'}`);
+    } catch {
+      // Usuario canceló o el entorno restringió el selector; seguirá usando descarga estándar
+    }
+  };
+
+  const flushSetSegmentToPC = useCallback(async (chunks: BlobPart[], segmentNumber: number, mimeType: string) => {
+    if (!chunks || chunks.length === 0) return;
+    const blob = new Blob(chunks, { type: mimeType || 'video/webm' });
+    if (blob.size < 1024) return;
+    const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, '');
+    const nameA = sanitizeFilenamePart(teamA.name);
+    const nameB = sanitizeFilenamePart(teamB.name);
+    const filename = `Set${match.currentSet}_Parte${segmentNumber}_${nameA}_vs_${nameB}_${stamp}.webm`;
+    await saveBlobToPC(blob, filename);
+  }, [match.currentSet, teamA.name, teamB.name, saveBlobToPC]);
+
+  const stopSetRecordingInternal = useCallback((saveLast = true) => {
+    setRecordActiveRef.current = false;
+    setIsRecordingSet(false);
+    if (setRecordTimerRef.current) {
+      clearInterval(setRecordTimerRef.current);
+      setRecordTimerRef.current = null;
+    }
+    if (setRecordDrawTimerRef.current) {
+      clearInterval(setRecordDrawTimerRef.current);
+      setRecordDrawTimerRef.current = null;
+    }
+    const rec = setRecorderRef.current;
+    setRecorderRef.current = null;
+    if (rec && rec.state !== 'inactive') {
+      if (!saveLast) {
+        rec.ondataavailable = null;
+        rec.onstop = null;
+      }
+      try { rec.stop(); } catch {}
+    }
+    if (setRecordStreamRef.current) {
+      setRecordStreamRef.current.getTracks().forEach((t) => t.stop());
+      setRecordStreamRef.current = null;
+    }
+    if (setRecordVideoRef.current) {
+      try { setRecordVideoRef.current.pause(); } catch {}
+      setRecordVideoRef.current.srcObject = null;
+      setRecordVideoRef.current = null;
+    }
+    setRecordElapsedSec(0);
+  }, []);
+
+  const startSetRecording = useCallback(() => {
+    if (typeof MediaRecorder === 'undefined') {
+      setPcSaveNotice('⚠️ Tu navegador no soporta grabación directa de video.');
+      return;
+    }
+    stopSetRecordingInternal(false);
+
+    const outW = 1280;
+    const outH = 720;
+    const recCanvas = document.createElement('canvas');
+    recCanvas.width = outW;
+    recCanvas.height = outH;
+    const ctx = recCanvas.getContext('2d');
+    if (!ctx) return;
+
+    // Prepara fuente de video activa (stream directo de cámara o último frame inalámbrico)
+    const activeCamObj = addedCamerasRef.current.find((c) => c.id === selectedCamIdRef.current);
+    if (activeCamObj?.stream) {
+      const v = document.createElement('video');
+      v.muted = true;
+      v.playsInline = true;
+      v.autoplay = true;
+      v.srcObject = activeCamObj.stream;
+      v.play().catch(() => {});
+      setRecordVideoRef.current = v;
+    }
+
+    const drawSourceToHorizontal = (src: HTMLVideoElement | HTMLImageElement, sw: number, sh: number) => {
+      const rot = videoRotationDegRef.current;
+      const swap = rot === 90 || rot === 270;
+      const effW = swap ? sh : sw;
+      const effH = swap ? sw : sh;
+      const fit = Math.min(outW / Math.max(1, effW), outH / Math.max(1, effH));
+      const drawW = sw * fit;
+      const drawH = sh * fit;
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, outW, outH);
+      ctx.save();
+      ctx.translate(outW / 2, outH / 2);
+      if (rot !== 0) ctx.rotate((rot * Math.PI) / 180);
+      ctx.drawImage(src, -drawW / 2, -drawH / 2, drawW, drawH);
+      ctx.restore();
+    };
+
+    const drawCurrentTick = () => {
+      const liveCam = addedCamerasRef.current.find((c) => c.id === selectedCamIdRef.current);
+      if (liveCam?.stream) {
+        if (!setRecordVideoRef.current || setRecordVideoRef.current.srcObject !== liveCam.stream) {
+          const v = setRecordVideoRef.current || document.createElement('video');
+          v.muted = true;
+          v.playsInline = true;
+          v.autoplay = true;
+          v.srcObject = liveCam.stream;
+          v.play().catch(() => {});
+          setRecordVideoRef.current = v;
+        }
+        const v = setRecordVideoRef.current;
+        if (v && v.readyState >= 2 && v.videoWidth > 0) {
+          drawSourceToHorizontal(v, v.videoWidth, v.videoHeight);
+          return;
+        }
+      }
+      const list = buffersRef.current[selectedCamIdRef.current] || [];
+      const latest = list[list.length - 1];
+      if (latest?.dataUrl) {
+        if (latest.dataUrl !== setRecordLastImgSrcRef.current) {
+          setRecordLastImgSrcRef.current = latest.dataUrl;
+          const img = new Image();
+          img.onload = () => {
+            setRecordImgRef.current = img;
+          };
+          img.src = latest.dataUrl;
+        }
+        const img = setRecordImgRef.current;
+        if (img && img.complete && img.naturalWidth > 0) {
+          drawSourceToHorizontal(img, img.naturalWidth, img.naturalHeight);
+        }
+      }
+    };
+
+    drawCurrentTick();
+    setRecordDrawTimerRef.current = setInterval(drawCurrentTick, 67); // ~15 fps horizontal HD
+
+    const stream = recCanvas.captureStream(15);
+    setRecordStreamRef.current = stream;
+    const mimeType = pickRecorderMimeType();
+    setRecordMimeRef.current = mimeType || 'video/webm';
+
+    setRecordActiveRef.current = true;
+    setRecordSegmentRef.current = 1;
+    setRecordSegmentNum(1);
+    setRecordElapsedSec(0);
+    setIsRecordingSet(true);
+    setPcSaveNotice(`⏺️ Grabando Set ${match.currentSet} en tu PC (se guarda automáticamente cada 5 min).`);
+
+    const launchSegmentRecorder = (segNum: number) => {
+      if (!setRecordActiveRef.current || !setRecordStreamRef.current) return;
+      setRecordChunksRef.current = [];
+      const rec = mimeType
+        ? new MediaRecorder(setRecordStreamRef.current, { mimeType, videoBitsPerSecond: 1_800_000 })
+        : new MediaRecorder(setRecordStreamRef.current);
+      setRecorderRef.current = rec;
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          setRecordChunksRef.current.push(ev.data);
+        }
+      };
+      rec.onstop = () => {
+        const finishedChunks = setRecordChunksRef.current;
+        setRecordChunksRef.current = [];
+        flushSetSegmentToPC(finishedChunks, segNum, setRecordMimeRef.current).catch(() => {});
+      };
+      rec.start(1000);
+    };
+
+    launchSegmentRecorder(1);
+
+    const SEGMENT_SECONDS = 300; // 5 minutos por archivo
+    let elapsed = 0;
+    setRecordTimerRef.current = setInterval(() => {
+      if (!setRecordActiveRef.current) return;
+      elapsed += 1;
+      setRecordElapsedSec(elapsed);
+      if (elapsed >= SEGMENT_SECONDS) {
+        const oldRec = setRecorderRef.current;
+        if (oldRec && oldRec.state !== 'inactive') {
+          try { oldRec.stop(); } catch {}
+        }
+        elapsed = 0;
+        setRecordElapsedSec(0);
+        const nextSeg = setRecordSegmentRef.current + 1;
+        setRecordSegmentRef.current = nextSeg;
+        setRecordSegmentNum(nextSeg);
+        launchSegmentRecorder(nextSeg);
+      }
+    }, 1000);
+  }, [flushSetSegmentToPC, match.currentSet, stopSetRecordingInternal]);
+
+  useEffect(() => {
+    return () => {
+      stopSetRecordingInternal(true);
+    };
+  }, [stopSetRecordingInternal]);
+
+  const handleSaveCutClipToPC = async () => {
+    if (isExportingClip) return;
+    if (typeof MediaRecorder === 'undefined') {
+      setPcSaveNotice('⚠️ Tu navegador no soporta exportar video .webm.');
+      return;
+    }
+    setIsExportingClip(true);
+    setPcSaveNotice('⏳ Exportando clip horizontal 16:9 a tu PC...');
+    try {
+      const frames = await buildChallengeClipFrames();
+      if (!frames || frames.length === 0) {
+        throw new Error('No hay frames disponibles para guardar.');
+      }
+
+      const imgs = await Promise.all(
+        frames.map(
+          (src) =>
+            new Promise<HTMLImageElement | null>((resolve) => {
+              const im = new Image();
+              im.onload = () => resolve(im);
+              im.onerror = () => resolve(null);
+              im.src = src;
+            })
+        )
+      );
+      const validImgs = imgs.filter(Boolean) as HTMLImageElement[];
+      if (validImgs.length === 0) throw new Error('No se pudieron procesar las imágenes del corte.');
+
+      const outW = 1280;
+      const outH = 720;
+      const canvas = document.createElement('canvas');
+      canvas.width = outW;
+      canvas.height = outH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Error al crear el lienzo de exportación.');
+
+      const drawFrame = (im: HTMLImageElement) => {
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, outW, outH);
+        const scale = Math.min(outW / im.naturalWidth, outH / im.naturalHeight);
+        const dw = im.naturalWidth * scale;
+        const dh = im.naturalHeight * scale;
+        ctx.drawImage(im, (outW - dw) / 2, (outH - dh) / 2, dw, dh);
+      };
+
+      const hasCut = clipStartIndex !== null || clipEndIndex !== null;
+      const speed = hasCut ? Math.max(0.1, playbackSpeed) : 1;
+      const frameDurationMs = Math.max(40, Math.min(900, Math.round(150 / speed)));
+
+      drawFrame(validImgs[0]);
+      const stream = canvas.captureStream(25);
+      const mimeType = pickRecorderMimeType();
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 2_500_000 })
+        : new MediaRecorder(stream);
+      const chunks: BlobPart[] = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      const donePromise = new Promise<Blob>((resolve) => {
+        recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
+      });
+
+      recorder.start(100);
+      for (const im of validImgs) {
+        drawFrame(im);
+        await new Promise((r) => setTimeout(r, frameDurationMs));
+      }
+      await new Promise((r) => setTimeout(r, 120));
+      recorder.stop();
+      stream.getTracks().forEach((t) => t.stop());
+
+      const blob = await donePromise;
+      const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, '');
+      const nameA = sanitizeFilenamePart(teamA.name);
+      const nameB = sanitizeFilenamePart(teamB.name);
+      const filename = `VAR_Corte_Set${match.currentSet}_${nameA}_vs_${nameB}_${stamp}.webm`;
+      await saveBlobToPC(blob, filename);
+    } catch (err: any) {
+      setPcSaveNotice(`⚠️ ${err?.message || 'Error al guardar el corte en PC.'}`);
+    } finally {
+      setIsExportingClip(false);
+    }
+  };
+
   // Enviar VIDEO completo o recortado del desafío al EN VIVO (TV Overlay y Cloud)
   const handleBroadcastChallenge = async (activate: boolean, modeOverride?: 'replay' | 'live') => {
     const effectiveMode = modeOverride || liveStreamMode;
@@ -1994,6 +2377,9 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     const clipFrames = activate ? await buildChallengeClipFrames() : undefined;
     const camInfo = getSelectedCameraInfo();
 
+    const hasCut = clipStartIndex !== null || clipEndIndex !== null;
+    const effectiveSpeed = hasCut ? playbackSpeed : 1;
+    const nowTs = Date.now();
     const challengePayload: VarChallengeState = {
       isActive: activate,
       requestingTeamId: reqTeam.id,
@@ -2010,11 +2396,20 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       liveStreamMode: effectiveMode,
       selectedRegion: selectedRegion || null,
       verdict: activate ? verdict : null,
-      slowMoSpeed: playbackSpeed,
+      slowMoSpeed: effectiveSpeed,
       replayFrameIndex: playheadIndex,
       simulatedIn: hawkEyeIn,
-      updatedAt: Date.now(),
+      updatedAt: nowTs,
     };
+
+    const matchKey = normalizeVarMatchKey(match.matchId);
+    publishVarChallengeClip(match.matchId, activate ? challengePayload : { ...challengePayload, isActive: false, replayFrames: [] });
+    wsSendRef.current?.({
+      type: 'VAR_CHALLENGE_CLIP',
+      matchId: matchKey,
+      challenge: activate ? challengePayload : { ...challengePayload, isActive: false, replayFrames: [] },
+      updatedAt: nowTs,
+    });
 
     if (onUpdateMatch) {
       onUpdateMatch({
@@ -2033,29 +2428,42 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         ? existingCh.replayFrames
         : await buildChallengeClipFrames();
     const camInfo = getSelectedCameraInfo();
+    const hasCut = clipStartIndex !== null || clipEndIndex !== null;
+    const effectiveSpeed = hasCut ? playbackSpeed : (existingCh?.slowMoSpeed || 1);
+    const nowTs = Date.now();
+
+    const updatedChallenge: VarChallengeState = {
+      isActive: true,
+      requestingTeamId,
+      requestingTeamName: requestingTeamId === teamA.id ? teamA.name : teamB.name,
+      challengeType,
+      challengeLabel,
+      sectionId: activeSectionId,
+      cameraAngle: selectedCamId,
+      cameraLabel: camInfo.label,
+      assignedWirelessPeerId: camInfo.peerId,
+      replayDataUrl: currentFrame,
+      replayFrames: clipFrames,
+      replayFps: existingCh?.replayFps || 6.67,
+      liveStreamMode,
+      selectedRegion: selectedRegion || null,
+      verdict: newVerdict,
+      slowMoSpeed: effectiveSpeed,
+      replayFrameIndex: playheadIndex,
+      simulatedIn: hawkEyeIn,
+      updatedAt: nowTs,
+    };
+
+    publishVarChallengeClip(match.matchId, updatedChallenge);
+    wsSendRef.current?.({
+      type: 'VAR_CHALLENGE_CLIP',
+      matchId: normalizeVarMatchKey(match.matchId),
+      challenge: updatedChallenge,
+      updatedAt: nowTs,
+    });
 
     onUpdateMatch({
-      varChallenge: {
-        isActive: true,
-        requestingTeamId,
-        requestingTeamName: requestingTeamId === teamA.id ? teamA.name : teamB.name,
-        challengeType,
-        challengeLabel,
-        sectionId: activeSectionId,
-        cameraAngle: selectedCamId,
-        cameraLabel: camInfo.label,
-        assignedWirelessPeerId: camInfo.peerId,
-        replayDataUrl: currentFrame,
-        replayFrames: clipFrames,
-        replayFps: existingCh?.replayFps || 6.67,
-        liveStreamMode,
-        selectedRegion: selectedRegion || null,
-        verdict: newVerdict,
-        slowMoSpeed: playbackSpeed,
-        replayFrameIndex: playheadIndex,
-        simulatedIn: hawkEyeIn,
-        updatedAt: Date.now(),
-      },
+      varChallenge: updatedChallenge,
     });
   };
 
@@ -2229,6 +2637,23 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         </div>
 
         <div className="flex items-center gap-2 w-full sm:w-auto justify-end flex-wrap">
+          <button
+            type="button"
+            onClick={() => setShowHighlightModal(true)}
+            className={`px-3.5 py-2 rounded-xl font-black text-xs border transition min-h-[42px] whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+              match.highlightBroadcast?.isActive
+                ? 'bg-gradient-to-r from-orange-500 to-red-600 text-white border-amber-300 shadow-lg shadow-orange-500/30 animate-pulse'
+                : 'bg-gradient-to-r from-orange-600/30 to-red-600/30 hover:from-orange-500 hover:to-red-600 text-amber-200 hover:text-white border-orange-400/50'
+            }`}
+            title="Buscar video guardado en PC y enviar jugada buena o Monster Block en vivo a TV"
+          >
+            <span>🔥</span>
+            <span>
+              {match.highlightBroadcast?.isActive
+                ? `${match.highlightBroadcast.categoryLabel} EN VIVO`
+                : 'Jugadas Buenas / Monster Block'}
+            </span>
+          </button>
           {onUpdateMatch && (
             <>
               <button
@@ -2291,6 +2716,57 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
               className="bg-red-500/20 hover:bg-red-500 text-red-300 hover:text-white px-3.5 py-2 rounded-xl font-bold text-xs border border-red-500/30 transition min-h-[42px] whitespace-nowrap shrink-0"
             >
               ✕ Cerrar
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Barra de Grabación de Set (~5 min) directo a la PC (sin ocupar espacio en el sistema) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-900/75 border border-indigo-500/30 rounded-2xl px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${isRecordingSet ? 'bg-red-500 animate-ping' : 'bg-indigo-400'}`} />
+          <span className="text-xs font-black uppercase tracking-wide text-white">
+            {isRecordingSet
+              ? `Grabando Set ${match.currentSet} · Parte ${recordSegmentNum} · ${String(Math.floor(recordElapsedSec / 60)).padStart(2, '0')}:${String(recordElapsedSec % 60).padStart(2, '0')} / 05:00`
+              : `Grabación de Set ${match.currentSet} en tu PC (~5 min por archivo)`}
+          </span>
+          {pcFolderName && (
+            <span className="text-[10px] font-mono bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 px-2 py-0.5 rounded-lg">
+              📁 {pcFolderName}
+            </span>
+          )}
+          {!isRecordingSet && pcSaveNotice && (
+            <span className="text-[10px] font-bold text-cyan-200 truncate max-w-[340px]">
+              {pcSaveNotice}
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleChoosePCFolder}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-white/10 text-[11px] font-bold transition whitespace-nowrap"
+            title="Elegir una carpeta de tu PC para guardar los videos de 5 min y cortes (opcional)"
+          >
+            📁 {pcFolderName ? 'Cambiar Carpeta' : 'Carpeta PC'}
+          </button>
+          {!isRecordingSet ? (
+            <button
+              type="button"
+              onClick={startSetRecording}
+              className="px-3.5 py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white text-[11px] font-black uppercase tracking-wider transition whitespace-nowrap"
+              title="Graba la cámara activa en bloques de 5 minutos directo a tu PC sin ocupar espacio en la nube"
+            >
+              ⏺️ Grabar Set (5 min) en PC
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => stopSetRecordingInternal(true)}
+              className="px-3.5 py-1.5 rounded-xl bg-red-600 hover:bg-red-500 text-white text-[11px] font-black uppercase tracking-wider transition whitespace-nowrap"
+            >
+              ⏹️ Detener y Guardar en PC
             </button>
           )}
         </div>
@@ -2608,8 +3084,27 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  setVideoRotationDeg((prev) => (((prev + 90) % 360) as 0 | 90 | 180 | 270));
+                  setSelectedRegion(null);
+                  setShowInspectionCircle(false);
+                  setPanOffset({ x: 0, y: 0 });
+                }}
+                className={`text-[10px] font-black px-2.5 py-1.5 rounded-xl border uppercase transition whitespace-nowrap ${
+                  videoRotationDeg !== 0
+                    ? 'bg-amber-500 text-slate-950 border-amber-300'
+                    : 'bg-slate-800 hover:bg-slate-700 text-amber-300 border-white/10'
+                }`}
+                title="Girar video 90° para verlo en horizontal"
+              >
+                ↻ {videoRotationDeg === 0 ? 'Rotar 90°' : `Horizontal ${videoRotationDeg}°`}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
                   setZoomLevel(1);
                   setPanOffset({ x: 0, y: 0 });
+                  setVideoRotationDeg(0);
                   setShowInspectionCircle(false);
                   setSelectedRegion(null);
                   setSelectionConfirmed(false);
@@ -2627,6 +3122,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
             const activeCamObj = addedCameras.find((c) => c.id === selectedCamId);
             const isAtLiveEdge =
               isPlaying &&
+              videoRotationDeg === 0 &&
               playheadIndex >= Math.max(0, totalFrames - 2) &&
               !selectedRegion &&
               !showInspectionCircle &&
@@ -2906,10 +3402,20 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                     </button>
                     <button
                       type="button"
+                      onClick={handleSaveCutClipToPC}
+                      disabled={isExportingClip}
+                      className="px-2.5 py-1.5 min-h-[36px] rounded-lg text-[11px] font-black uppercase bg-indigo-500 hover:bg-indigo-400 text-white transition disabled:opacity-50"
+                      title="Guarda el clip cortado como video .webm horizontal directo en tu PC sin llenar el sistema"
+                    >
+                      {isExportingClip ? '⏳ Guardando...' : '💾 Guardar en PC'}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => {
                         setClipStartIndex(null);
                         setClipEndIndex(null);
                         setPreviewClipOnly(false);
+                        setPlaybackSpeed(1);
                       }}
                       className="px-2.5 py-1.5 min-h-[36px] rounded-lg text-[11px] font-bold bg-red-500/15 hover:bg-red-500/30 text-red-300"
                     >
@@ -2922,6 +3428,44 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                 <span className="text-[10px] text-slate-400">
                   Mueve la barra al inicio → <strong>Inicio Corte</strong> · avanza al final → <strong>Fin Corte</strong>
                 </span>
+              )}
+              {trimRange && (
+                <div className="w-full pt-2 mt-1 border-t border-white/10 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-amber-300">
+                    ⚡ Velocidad del Clip Cortado:
+                  </span>
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {[
+                      { val: 0.1, label: '0.1x' },
+                      { val: 0.25, label: '0.25x' },
+                      { val: 0.5, label: '0.5x' },
+                      { val: 0.75, label: '0.75x' },
+                      { val: 1.0, label: '1.0x Original' },
+                      { val: 1.5, label: '1.5x' },
+                      { val: 2.0, label: '2.0x' },
+                    ].map((spd) => (
+                      <button
+                        key={spd.val}
+                        type="button"
+                        onClick={() => {
+                          setPlaybackSpeed(spd.val);
+                          if (!previewClipOnly) {
+                            setPreviewClipOnly(true);
+                            setPlayheadIndex(trimRange.start);
+                            setIsPlaying(true);
+                          }
+                        }}
+                        className={`px-2.5 py-1.5 min-h-[34px] rounded-lg text-[10px] font-mono font-black transition ${
+                          playbackSpeed === spd.val
+                            ? 'bg-amber-400 text-slate-950'
+                            : 'bg-slate-800 text-slate-300 hover:text-white border border-white/10'
+                        }`}
+                      >
+                        {spd.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               )}
             </div>
 
@@ -2969,28 +3513,18 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                 </button>
               </div>
 
-              <div className="flex items-center gap-1 flex-wrap">
-                <span className="text-[10px] font-bold text-slate-400 uppercase mr-1">Velocidad:</span>
-                {[
-                  { val: 0.1, label: '0.1x' },
-                  { val: 0.25, label: '0.25x' },
-                  { val: 0.5, label: '0.5x' },
-                  { val: 0.75, label: '0.75x' },
-                  { val: 1.0, label: '1.0x' },
-                ].map((spd) => (
-                  <button
-                    key={spd.val}
-                    type="button"
-                    onClick={() => setPlaybackSpeed(spd.val)}
-                    className={`px-2.5 py-2 min-h-[38px] rounded-lg text-[10px] font-mono font-black ${
-                      playbackSpeed === spd.val
-                        ? 'bg-cyan-500 text-slate-950'
-                        : 'bg-slate-800 text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    {spd.label}
-                  </button>
-                ))}
+              <div className="flex items-center gap-1.5 text-[10px] font-mono bg-slate-900/80 border border-white/10 rounded-lg px-2.5 py-2 text-slate-300">
+                <span className="font-bold uppercase text-slate-400">Velocidad:</span>
+                {trimRange && previewClipOnly ? (
+                  <span className="font-black text-amber-300">
+                    {playbackSpeed === 1 ? 'Original 1.0x' : `${playbackSpeed}x`} (corte)
+                  </span>
+                ) : (
+                  <span className="font-black text-cyan-300">Original 1.0x</span>
+                )}
+                {!trimRange && (
+                  <span className="text-slate-500 hidden sm:inline">· corta el video para cambiar</span>
+                )}
               </div>
             </div>
           </div>
@@ -3206,6 +3740,26 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                     ⏹️ Finalizar Desafío y Volver al Partido
                   </button>
                 )}
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={totalFrames === 0 || isExportingClip}
+                    onClick={handleSaveCutClipToPC}
+                    className="bg-indigo-600/90 hover:bg-indigo-500 disabled:opacity-45 text-white font-black text-[11px] py-2.5 px-2 rounded-xl uppercase tracking-wide transition"
+                    title="Descarga el corte en formato .webm directo a tu PC para no ocupar espacio en la nube"
+                  >
+                    {isExportingClip ? '⏳ Exportando...' : '💾 Guardar Corte en PC'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowHighlightModal(true)}
+                    className="bg-gradient-to-r from-orange-600 to-red-600 hover:brightness-110 text-white font-black text-[11px] py-2.5 px-2 rounded-xl uppercase tracking-wide transition"
+                    title="Abrir buscador de PC para enviar Jugada Buena o Monster Block al en vivo"
+                  >
+                    🔥 Monster Block / Jugada
+                  </button>
+                </div>
 
                 {onUpdateMatch && (
                   <button
@@ -3506,6 +4060,17 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           </div>
         );
       })()}
+
+      {showHighlightModal && (
+        <HighlightPickerModal
+          match={match}
+          teamA={teamA}
+          teamB={teamB}
+          onUpdateMatch={onUpdateMatch}
+          onClose={() => setShowHighlightModal(false)}
+          onSaveBlobToPC={saveBlobToPC}
+        />
+      )}
     </div>
   );
 };

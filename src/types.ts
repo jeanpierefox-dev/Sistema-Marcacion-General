@@ -132,6 +132,7 @@ export interface LiveMatchState {
   statsSetIndex?: number;  // If defined, show stats for this set index (0-based). If undefined, show match total.
   adminPeerId?: string;    // PeerJS ID for live streaming
   varChallenge?: VarChallengeState;
+  highlightBroadcast?: HighlightBroadcastState;
   tvSettings?: {
     style: 'horizontal' | 'vertical';
     triggerInLogoTransition?: number;
@@ -233,6 +234,29 @@ export interface VarChallengeState {
   replayFrameIndex?: number;
   simulatedIn?: boolean;
   updatedAt?: number;
+}
+
+export type HighlightCategory =
+  | 'monster_block'
+  | 'jugada_buena'
+  | 'super_remate'
+  | 'defensa_epica'
+  | 'ace_imparable';
+
+export interface HighlightBroadcastState {
+  isActive: boolean;
+  highlightId: string;
+  category: HighlightCategory;
+  categoryLabel: string;
+  title?: string;
+  teamId?: string;
+  teamName?: string;
+  fileName?: string;
+  trimStartSec?: number;
+  trimEndSec?: number;
+  playbackSpeed: number;
+  loop?: boolean;
+  updatedAt: number;
 }
 
 export interface RequestItem {
