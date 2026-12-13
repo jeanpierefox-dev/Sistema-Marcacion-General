@@ -3042,21 +3042,27 @@ export const App: React.FC = () => {
                             )}
                             
                             {/* Courts - Desktop Only here, hidden on mobile */}
-                            <div className={`hidden lg:flex ${isVertical ? 'flex-row' : 'flex-col'} gap-1`}>
+                            <div className={`hidden lg:flex ${isVertical && currentUser.role !== 'REFEREE' && currentUser.role !== 'MAIN_REFEREE' ? 'flex-row' : 'flex-col'} gap-1`}>
                                 <Court 
                                     players={liveMatch.rotationA} 
                                     serving={liveMatch.servingTeamId === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId}
                                     teamName={activeTournament.teams.find(t => t.id === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId)?.name!}
                                     variant={(currentUser.role === 'REFEREE' || currentUser.role === 'MAIN_REFEREE') ? 'referee' : 'default'}
-                                    isVertical={isVertical}
+                                    isVertical={isVertical && currentUser.role !== 'REFEREE' && currentUser.role !== 'MAIN_REFEREE'}
+                                    courtSide="top"
                                 />
-                                <div className={`${isVertical ? 'w-1 h-full' : 'h-1 w-full'} bg-white/20 rounded-full`}></div>
+                                <div className={`${isVertical && currentUser.role !== 'REFEREE' && currentUser.role !== 'MAIN_REFEREE' ? 'w-1 h-full' : 'h-2 w-full'} bg-white/80 rounded-full flex items-center justify-center relative`}>
+                                  {(!isVertical || currentUser.role === 'REFEREE' || currentUser.role === 'MAIN_REFEREE') && (
+                                    <span className="bg-slate-950 text-white text-[8px] font-black tracking-widest px-2 py-0.5 rounded-full border border-white/40 uppercase">RED</span>
+                                  )}
+                                </div>
                                 <Court 
                                     players={liveMatch.rotationB} 
                                     serving={liveMatch.servingTeamId === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId}
                                     teamName={activeTournament.teams.find(t => t.id === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId)?.name!}
                                     variant={(currentUser.role === 'REFEREE' || currentUser.role === 'MAIN_REFEREE') ? 'referee' : 'default'}
-                                    isVertical={isVertical}
+                                    isVertical={isVertical && currentUser.role !== 'REFEREE' && currentUser.role !== 'MAIN_REFEREE'}
+                                    courtSide="bottom"
                                 />
                             </div>
                         </div>
@@ -3156,15 +3162,19 @@ export const App: React.FC = () => {
                                     serving={liveMatch.servingTeamId === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId}
                                     teamName={activeTournament.teams.find(t => t.id === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId)?.name!}
                                     variant={(currentUser.role === 'REFEREE' || currentUser.role === 'MAIN_REFEREE') ? 'referee' : 'default'}
-                                    isVertical={isVertical}
+                                    isVertical={false}
+                                    courtSide="top"
                                 />
-                                <div className={`${isVertical ? 'w-1 h-full' : 'h-1 w-full'} bg-white/20 rounded-full`}></div>
+                                <div className="h-2 w-full bg-white/80 rounded-full flex items-center justify-center relative">
+                                    <span className="bg-slate-950 text-white text-[8px] font-black tracking-widest px-2 py-0.5 rounded-full border border-white/40 uppercase">RED</span>
+                                </div>
                                 <Court 
                                     players={liveMatch.rotationB} 
                                     serving={liveMatch.servingTeamId === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId}
                                     teamName={activeTournament.teams.find(t => t.id === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId)?.name!}
                                     variant={(currentUser.role === 'REFEREE' || currentUser.role === 'MAIN_REFEREE') ? 'referee' : 'default'}
-                                    isVertical={isVertical}
+                                    isVertical={false}
+                                    courtSide="bottom"
                                 />
                             </div>
                         </div>
@@ -4016,6 +4026,7 @@ export const App: React.FC = () => {
               servingTeamId={srvId}
               initialTab={refereeRotationTab}
               onTabChange={setRefereeRotationTab}
+              refereeVerticalCourt={true}
               onClose={() => { setShowRefereeRotationModal(false); setRefereePreviewMatch(null); }}
             />
           );

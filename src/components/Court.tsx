@@ -10,9 +10,19 @@ interface CourtProps {
   rotationError?: boolean;
   variant?: 'default' | 'referee' | 'presentation'; // New prop to control sizing
   isVertical?: boolean; // New prop for vertical orientation
+  courtSide?: 'top' | 'bottom'; // For stacked full-court referee view (Team A top facing down, Team B bottom facing up)
 }
 
-export const Court: React.FC<CourtProps> = ({ players = [], serving, teamName, rotationError, variant = 'default', isVertical = false }) => {
+const TOP_COURT_POSITIONS = [
+  { pos: 1, label: '1 (ZD/Saque)', grid: 'row-start-1 col-start-1' },
+  { pos: 6, label: '6 (ZC)', grid: 'row-start-1 col-start-2' },
+  { pos: 5, label: '5 (ZI)', grid: 'row-start-1 col-start-3' },
+  { pos: 2, label: '2 (AD)', grid: 'row-start-2 col-start-1' },
+  { pos: 3, label: '3 (AC)', grid: 'row-start-2 col-start-2' },
+  { pos: 4, label: '4 (AI)', grid: 'row-start-2 col-start-3' },
+];
+
+export const Court: React.FC<CourtProps> = ({ players = [], serving, teamName, rotationError, variant = 'default', isVertical = false, courtSide = 'bottom' }) => {
   const safePlayers = Array.isArray(players) ? players : [];
   const isReferee = variant === 'referee';
 
@@ -29,36 +39,43 @@ export const Court: React.FC<CourtProps> = ({ players = [], serving, teamName, r
   };
 
   if (isReferee) {
+      const isTopHalf = courtSide === 'top';
+      const layoutPositions = isTopHalf ? TOP_COURT_POSITIONS : POSITIONS_LAYOUT;
+
       return (
           <div className={`p-2 rounded w-full bg-[#2a7df5] ring-2 ring-blue-400 ${rotationError ? 'animate-pulse ring-red-500' : ''}`}>
               <div className="flex justify-between items-center mb-2 px-1">
-                  <span className="font-black text-white italic text-lg tracking-wider">{teamName || 'Equipo'}</span>
+                  <span className="font-black text-white italic text-lg tracking-wider truncate">{teamName || 'Equipo'}</span>
                   {serving && (
-                      <div className="flex items-center gap-2 bg-[#ffd529] px-2 py-0.5 rounded shadow">
+                      <div className="flex items-center gap-2 bg-[#ffd529] px-2 py-0.5 rounded shadow shrink-0">
                           <span className="w-2.5 h-2.5 rounded-full bg-yellow-600"></span>
                           <span className="text-black font-black text-[10px] tracking-widest uppercase">Saque</span>
                       </div>
                   )}
               </div>
               <div className="bg-[#f28e46] border-[3px] border-white relative h-48 sm:h-64 shadow-inner">
-                  {/* Attack line */}
-                  <div className="absolute top-1/2 left-0 right-0 h-1 bg-white/60 -translate-y-1/2"></div>
-                  {/* Service line */}
-                  <div className="absolute bottom-0 left-0 right-0 h-1.5 border-b-[6px] border-dashed border-white/50 w-full mb-1"></div>
+                  {/* Attack line (3m) */}
+                  <div className="absolute top-1/2 left-0 right-0 h-1 bg-white/70 -translate-y-1/2"></div>
+                  {/* Service / baseline marker */}
+                  <div className={`absolute ${isTopHalf ? 'top-0 mt-1 border-t-[6px]' : 'bottom-0 mb-1 border-b-[6px]'} left-0 right-0 h-1.5 border-dashed border-white/50 w-full`}></div>
                   
-                  {/* Player Grid matching Image 1: Top = 4,3,2 | Bottom = 5,6,1 */}
+                  {/* Player Grid: Bottom half = Top(4,3,2) / Bottom(5,6,1) | Top half mirrored toward center net = Top(1,6,5) / Bottom(2,3,4) */}
                   <div className="grid h-full grid-cols-3 grid-rows-2">
-                       {POSITIONS_LAYOUT.map((layout) => {
+                       {layoutPositions.map((layout) => {
                            const playerByIndex = safePlayers[layout.pos - 1];
+                           const isLibero = Boolean(playerByIndex && ((playerByIndex.role || '').toLowerCase().includes('libero') || playerByIndex.name.toLowerCase().includes('libero')));
+                           const isServerNow = serving && layout.pos === 1;
                            return (
                                <div key={layout.pos} className={`${layout.grid} relative flex flex-col items-center justify-center p-1 border border-white/10`}>
-                                   <span className="absolute top-1 right-2 font-black text-black/20 text-[10px]">{layout.pos}</span>
+                                   <span className="absolute top-1 right-2 font-black text-black/25 text-[10px]">{layout.pos}</span>
                                    {playerByIndex ? (
                                        <div className="flex flex-col items-center mt-2">
-                                           <div className={`w-8 sm:w-10 h-8 sm:h-10 rounded-full flex items-center justify-center text-white font-black border-2 border-white text-sm sm:text-base shadow-md ${playerByIndex.name === 'Libero' ? 'bg-[#18233f] ring-2 ring-yellow-400' : 'bg-[#18233f]'}`}>
+                                           <div className={`w-8 sm:w-10 h-8 sm:h-10 rounded-full flex items-center justify-center text-white font-black border-2 text-sm sm:text-base shadow-md bg-[#18233f] ${
+                                               isServerNow ? 'border-yellow-300 ring-2 ring-yellow-400 shadow-[0_0_12px_rgba(250,204,21,0.7)]' : isLibero ? 'border-white ring-2 ring-yellow-400' : 'border-white'
+                                           }`}>
                                                {playerByIndex.number}
                                            </div>
-                                           <div className="-mt-1 px-3 py-0.5 bg-[#6b5036] rounded-sm text-white font-black uppercase text-[8px] sm:text-[9px] tracking-widest shadow-md">
+                                           <div className="-mt-1 px-2.5 sm:px-3 py-0.5 bg-[#6b5036] rounded-sm text-white font-black uppercase text-[8px] sm:text-[9px] tracking-widest shadow-md max-w-[82px] truncate">
                                                {playerByIndex.name.split(' ')[0]}
                                            </div>
                                        </div>
