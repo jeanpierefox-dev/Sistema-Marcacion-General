@@ -29,6 +29,15 @@ const apiKey = getApiKey();
 
 const ai = apiKey ? new GoogleGenAI({ apiKey }) : null;
 
+const shuffleArray = <T,>(items: T[]): T[] => {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+};
+
 export const computeGroupSizes = (totalTeams: number): number[] => {
   if (totalTeams <= 0) return [];
   if (totalTeams <= 3) return [totalTeams];
@@ -77,11 +86,12 @@ export const generateSmartFixture = async (
       return generateBasicFixture(teams, startDate, endDate, matchDays, config);
     }
 
-    const teamNames = teams.map(t => ({ id: t.id, name: t.name }));
+    const shuffledInputTeams = shuffleArray(teams);
+    const teamNames = shuffledInputTeams.map(t => ({ id: t.id, name: t.name }));
     const daysString = matchDays.length > 0 ? matchDays.join(', ') : "any day";
     
     const prompt = `
-      Create a volleyball tournament fixture for these teams: ${JSON.stringify(teamNames)}.
+      Create a volleyball tournament fixture for these teams (already randomly shuffled): ${JSON.stringify(teamNames)}.
       The tournament runs from ${startDate} to ${endDate}.
       
       CONFIGURATION:
@@ -90,7 +100,7 @@ export const generateSmartFixture = async (
 
       IMPORTANT RULES:
       1. ${config.format === 'LEAGUE' ? 'Put ALL teams in a single group called "Fase Regular".' : 'No group phase. Direct knockout.'}
-      2. Generate a match schedule ensuring teams play according to the format.
+      2. Generate a RANDOMIZED match schedule ensuring teams play according to the format. Do NOT keep teams in alphabetical or input order.
       3. **CRITICAL**: Matches MUST ONLY be scheduled on the following days of the week: ${daysString}.
       4. Distribute matches evenly across the available dates.
 
@@ -273,13 +283,11 @@ export const generateBasicFixture = (
   // If no matching dates found (e.g. range too short or no match), fallback to start date to ensure fixture isn't empty
   if (dates.length === 0) dates.push(startDate);
 
-  // 2. Generate Matches
+  // 2. Generate Randomized Matches
   if (config.format === 'KNOCKOUT_4' && teams.length >= 4) {
       // KNOCKOUT_4 LOGIC
-      groups["Eliminatoria"] = teams.map(t => t.id);
-      
-      // Shuffle teams for random matchups
-      const shuffledTeams = [...teams].sort(() => Math.random() - 0.5);
+      const shuffledTeams = shuffleArray(teams);
+      groups["Eliminatoria"] = shuffledTeams.map(t => t.id);
 
       // Semifinals
       const semiDate = dates[0];
@@ -309,81 +317,100 @@ export const generateBasicFixture = (
   } else {
       // ROUND ROBIN / GROUPS LOGIC
       const generateRoundRobinFixtures = (groupTeams: Team[], groupName: string) => {
-          let dateIndex = 0;
-          for (let i = 0; i < groupTeams.length; i++) {
-            for (let j = i + 1; j < groupTeams.length; j++) {
-              fixtures.push({
-                date: dates[dateIndex % dates.length],
-                teamAId: groupTeams[i].id,
-                teamBId: groupTeams[j].id,
+          const randomizedTeams = shuffleArray(groupTeams);
+          const pairings: Array<{ teamAId: string; teamBId: string; group: string }> = [];
+          for (let i = 0; i < randomizedTeams.length; i++) {
+            for (let j = i + 1; j < randomizedTeams.length; j++) {
+              const flip = Math.random() < 0.5;
+              pairings.push({
+                teamAId: flip ? randomizedTeams[j].id : randomizedTeams[i].id,
+                teamBId: flip ? randomizedTeams[i].id : randomizedTeams[j].id,
                 group: groupName
               });
-              dateIndex++;
             }
           }
+          const shuffledPairings = shuffleArray(pairings);
+          shuffledPairings.forEach((pairing, idx) => {
+            fixtures.push({
+              ...pairing,
+              date: dates[idx % dates.length]
+            });
+          });
       };
 
       const buildTwoMatchGroupQueue = (groupTeams: Team[], groupName: string) => {
-          const queue: Array<{ teamAId: string; teamBId: string; group: string }> = [];
-          const count = groupTeams.length;
-          if (count < 2) return queue;
+          const randomizedTeams = shuffleArray(groupTeams);
+          const count = randomizedTeams.length;
+          if (count < 2) return [];
 
           if (count === 2) {
-              // Ida y vuelta: cada equipo juega exactamente 2 partidos
-              queue.push({ teamAId: groupTeams[0].id, teamBId: groupTeams[1].id, group: groupName });
-              queue.push({ teamAId: groupTeams[1].id, teamBId: groupTeams[0].id, group: groupName });
-              return queue;
+              // Ida y vuelta en orden aleatorio: cada equipo juega exactamente 2 partidos
+              const firstLocal = Math.random() < 0.5 ? 0 : 1;
+              const secondLocal = firstLocal === 0 ? 1 : 0;
+              return [
+                { teamAId: randomizedTeams[firstLocal].id, teamBId: randomizedTeams[secondLocal].id, group: groupName },
+                { teamAId: randomizedTeams[secondLocal].id, teamBId: randomizedTeams[firstLocal].id, group: groupName }
+              ];
           }
 
-          // Ciclo regular: cada equipo i juega contra (i+1)%count y (i-1+count)%count -> exactamente 2 partidos por equipo.
-          // Emitir primero índices pares y luego impares para evitar partidos consecutivos cuando sea posible.
-          for (let i = 0; i < count; i += 2) {
-              queue.push({
-                  teamAId: groupTeams[i].id,
-                  teamBId: groupTeams[(i + 1) % count].id,
+          // Ciclo regular sobre orden aleatorio: exactamente 2 partidos por equipo.
+          // Separar índices pares e impares, mezclar cada tanda y sortear cuál sale primero
+          // para que el orden sea aleatorio minimizando partidos consecutivos.
+          const evenMatches: Array<{ teamAId: string; teamBId: string; group: string }> = [];
+          const oddMatches: Array<{ teamAId: string; teamBId: string; group: string }> = [];
+
+          for (let i = 0; i < count; i++) {
+              const a = randomizedTeams[i].id;
+              const b = randomizedTeams[(i + 1) % count].id;
+              const flip = Math.random() < 0.5;
+              const match = {
+                  teamAId: flip ? b : a,
+                  teamBId: flip ? a : b,
                   group: groupName
-              });
+              };
+              if (i % 2 === 0) evenMatches.push(match);
+              else oddMatches.push(match);
           }
-          for (let i = 1; i < count; i += 2) {
-              queue.push({
-                  teamAId: groupTeams[i].id,
-                  teamBId: groupTeams[(i + 1) % count].id,
-                  group: groupName
-              });
-          }
-          return queue;
+
+          const shuffledEven = shuffleArray(evenMatches);
+          const shuffledOdd = shuffleArray(oddMatches);
+          return Math.random() < 0.5
+            ? [...shuffledEven, ...shuffledOdd]
+            : [...shuffledOdd, ...shuffledEven];
       };
 
       if (config.format === 'GROUPS' && teams.length >= 2) {
-          const sizes = computeGroupSizes(teams.length);
+          // Sorteo aleatorio de equipos antes de repartirlos en Grupo A, Grupo B, ...
+          const randomizedAllTeams = shuffleArray(teams);
+          const sizes = computeGroupSizes(randomizedAllTeams.length);
           const groupQueues: Array<Array<{ teamAId: string; teamBId: string; group: string }>> = [];
           let cursor = 0;
 
           sizes.forEach((size, gIdx) => {
               const groupName = `Grupo ${String.fromCharCode(65 + gIdx)}`;
-              const groupTeams = teams.slice(cursor, cursor + size);
+              const groupTeams = randomizedAllTeams.slice(cursor, cursor + size);
               cursor += size;
               groups[groupName] = groupTeams.map(t => t.id);
               groupQueues.push(buildTwoMatchGroupQueue(groupTeams, groupName));
           });
 
-          // Interleave matches round-by-round across groups so dates are evenly distributed
+          // Interleave matches round-by-round across groups in shuffled group order per round
           const maxQueueLen = groupQueues.reduce((max, q) => Math.max(max, q.length), 0);
           let globalDateIndex = 0;
           for (let round = 0; round < maxQueueLen; round++) {
-              for (const q of groupQueues) {
-                  if (round < q.length) {
-                      fixtures.push({
-                          ...q[round],
-                          date: dates[globalDateIndex % dates.length]
-                      });
-                      globalDateIndex++;
-                  }
+              const activeQueues = shuffleArray(groupQueues.filter(q => round < q.length));
+              for (const q of activeQueues) {
+                  fixtures.push({
+                      ...q[round],
+                      date: dates[globalDateIndex % dates.length]
+                  });
+                  globalDateIndex++;
               }
           }
       } else {
-          groups["Fase Regular"] = teams.map(t => t.id);
-          generateRoundRobinFixtures(teams, "Fase Regular");
+          const randomizedLeagueTeams = shuffleArray(teams);
+          groups["Fase Regular"] = randomizedLeagueTeams.map(t => t.id);
+          generateRoundRobinFixtures(randomizedLeagueTeams, "Fase Regular");
       }
 
       // 3. Add Knockout Phase Placeholders (Only for League/Groups)

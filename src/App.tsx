@@ -3826,48 +3826,68 @@ export const App: React.FC = () => {
                              {showBracket ? '✓ Bracket / Llaves' : 'Bracket / Llaves'}
                          </button>
                      </div>
-                     {isAdmin && activeTournament.teams.length >= 4 && (() => {
+                     {isAdmin && activeTournament.teams.length >= 2 && (() => {
                          const sizes = computeGroupSizes(activeTournament.teams.length);
                          const allEqual = sizes.every(s => s === sizes[0]);
                          const currentGroupCount = Object.keys(activeTournament.groups || {}).filter(g => !isKnockoutGroupName(g)).length;
-                         const label = allEqual
-                           ? `Dividir en ${sizes.length} Grupos de ${sizes[0]}`
-                           : `Regenerar ${sizes.length} Grupos`;
-                         if (currentGroupCount === sizes.length && activeTournament.format === 'GROUPS') return null;
+                         const needsGroupSplit =
+                           activeTournament.teams.length >= 4 &&
+                           (currentGroupCount !== sizes.length || activeTournament.format !== 'GROUPS');
+                         const splitLabel = allEqual
+                           ? `Sortear en ${sizes.length} Grupos de ${sizes[0]}`
+                           : `Sortear en ${sizes.length} Grupos`;
+
+                         const runRandomDraw = (targetFormat: 'GROUPS' | 'LEAGUE') => {
+                           const previewText =
+                             targetFormat === 'GROUPS'
+                               ? formatGroupPreview(activeTournament.teams.length)
+                               : `${activeTournament.teams.length} equipos en orden aleatorio`;
+                           if (!window.confirm(`¿Realizar nuevo sorteo aleatorio para "${activeTournament.name}" (${previewText})? Se reiniciarán los resultados actuales.`)) return;
+                           const newData = generateBasicFixture(
+                             activeTournament.teams,
+                             activeTournament.startDate,
+                             activeTournament.endDate,
+                             [],
+                             { format: targetFormat, knockout: activeTournament.knockout || 'SEMIS' }
+                           );
+                           const updatedTournament: Tournament = {
+                             ...activeTournament,
+                             format: targetFormat,
+                             knockout: activeTournament.knockout || 'SEMIS',
+                             groups: newData.groups,
+                             fixtures: newData.fixtures.map((f, i) => ({
+                               ...f,
+                               id: `${activeTournament.id}_fix_${Date.now()}_${i}`,
+                               status: 'scheduled' as const
+                             }))
+                           };
+                           const updatedList = tournaments.map(t => t.id === updatedTournament.id ? updatedTournament : t);
+                           setTournaments(updatedList);
+                           setActiveTournamentId(updatedTournament.id);
+                           setFixtureGroupFilter('ALL');
+                           setShowBracket(false);
+                           pushData('tournaments', updatedList);
+                         };
+
                          return (
-                           <button
-                             type="button"
-                             onClick={() => {
-                               if (!window.confirm(`¿Regenerar "${activeTournament.name}" en fase de grupos (${formatGroupPreview(activeTournament.teams.length)})? Se reiniciarán los resultados actuales.`)) return;
-                               const newData = generateBasicFixture(
-                                 activeTournament.teams,
-                                 activeTournament.startDate,
-                                 activeTournament.endDate,
-                                 [],
-                                 { format: 'GROUPS', knockout: activeTournament.knockout || 'SEMIS' }
-                               );
-                               const updatedTournament: Tournament = {
-                                 ...activeTournament,
-                                 format: 'GROUPS',
-                                 knockout: activeTournament.knockout || 'SEMIS',
-                                 groups: newData.groups,
-                                 fixtures: newData.fixtures.map((f, i) => ({
-                                   ...f,
-                                   id: `${activeTournament.id}_fix_${Date.now()}_${i}`,
-                                   status: 'scheduled' as const
-                                 }))
-                               };
-                               const updatedList = tournaments.map(t => t.id === updatedTournament.id ? updatedTournament : t);
-                               setTournaments(updatedList);
-                               setActiveTournamentId(updatedTournament.id);
-                               setFixtureGroupFilter('ALL');
-                               setShowBracket(false);
-                               pushData('tournaments', updatedList);
-                             }}
-                             className="px-3.5 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider bg-cyan-950/60 hover:bg-vnl-accent text-vnl-accent hover:text-black border border-vnl-accent/40 transition"
-                           >
-                             {label}
-                           </button>
+                           <div className="flex flex-wrap items-center gap-2">
+                             {needsGroupSplit && (
+                               <button
+                                 type="button"
+                                 onClick={() => runRandomDraw('GROUPS')}
+                                 className="px-3.5 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider bg-cyan-950/60 hover:bg-vnl-accent text-vnl-accent hover:text-black border border-vnl-accent/40 transition"
+                               >
+                                 🎲 {splitLabel}
+                               </button>
+                             )}
+                             <button
+                               type="button"
+                               onClick={() => runRandomDraw(activeTournament.format === 'GROUPS' ? 'GROUPS' : 'LEAGUE')}
+                               className="px-3.5 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider bg-white/10 hover:bg-white/20 text-white border border-white/20 transition"
+                             >
+                               🎲 Sortear de Nuevo
+                             </button>
+                           </div>
                          );
                      })()}
                  </div>
