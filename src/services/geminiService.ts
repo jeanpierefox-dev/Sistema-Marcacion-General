@@ -29,6 +29,33 @@ const apiKey = getApiKey();
 
 const ai = apiKey ? new GoogleGenAI({ apiKey }) : null;
 
+export const computeGroupSizes = (totalTeams: number): number[] => {
+  if (totalTeams <= 0) return [];
+  if (totalTeams <= 3) return [totalTeams];
+  if (totalTeams === 4) return [2, 2];
+  if (totalTeams === 5) return [3, 2];
+
+  const numGroups = Math.max(2, Math.floor(totalTeams / 3));
+  const base = Math.floor(totalTeams / numGroups);
+  const remainder = totalTeams % numGroups;
+  return Array.from({ length: numGroups }, (_, idx) => (idx < remainder ? base + 1 : base));
+};
+
+export const formatGroupPreview = (totalTeams: number): string => {
+  if (totalTeams < 2) return 'Selecciona al menos 2 equipos para formar grupos.';
+  const sizes = computeGroupSizes(totalTeams);
+  const parityLabel = totalTeams % 2 === 1 ? 'impar' : 'par';
+  const allEqual = sizes.every((s) => s === sizes[0]);
+  const groupSummary =
+    sizes.length === 1
+      ? `1 grupo (${sizes[0]} equipos)`
+      : allEqual
+        ? `${sizes.length} grupos de ${sizes[0]} equipos`
+        : `${sizes.length} grupos`;
+  const breakdown = sizes.map((s, i) => `Grupo ${String.fromCharCode(65 + i)}: ${s}`).join(', ');
+  return `${totalTeams} equipos (${parityLabel}) → ${groupSummary} (${breakdown}) · 2 partidos por equipo`;
+};
+
 export const generateSmartFixture = async (
   teams: Team[],
   startDate: string,
@@ -38,6 +65,12 @@ export const generateSmartFixture = async (
 ): Promise<{ groups: any, fixtures: any[] }> => {
   
   try {
+    // Always use the deterministic scheduler for GROUPS so even/odd team counts
+    // form balanced groups with exactly 2 matches per team.
+    if (config.format === 'GROUPS') {
+      return generateBasicFixture(teams, startDate, endDate, matchDays, config);
+    }
+
     // Use Mock if no API key is present
     if (!ai || !apiKey) {
       console.warn("No API Key or AI client, returning mock fixture");
@@ -52,11 +85,11 @@ export const generateSmartFixture = async (
       The tournament runs from ${startDate} to ${endDate}.
       
       CONFIGURATION:
-      - Format: ${config.format === 'LEAGUE' ? 'SINGLE LEAGUE (Round Robin - Everyone plays everyone)' : config.format === 'GROUPS' ? 'GROUPS (Split into balanced groups)' : 'KNOCKOUT_4 (Direct Semifinals and Final)'}.
+      - Format: ${config.format === 'LEAGUE' ? 'SINGLE LEAGUE (Round Robin - Everyone plays everyone)' : 'KNOCKOUT_4 (Direct Semifinals and Final)'}.
       - Knockout Phase: ${config.knockout}.
 
       IMPORTANT RULES:
-      1. ${config.format === 'LEAGUE' ? 'Put ALL teams in a single group called "Fase Regular".' : config.format === 'GROUPS' ? 'Divide teams into balanced groups (Group A, Group B) if more than 6 teams.' : 'No group phase. Direct knockout.'}
+      1. ${config.format === 'LEAGUE' ? 'Put ALL teams in a single group called "Fase Regular".' : 'No group phase. Direct knockout.'}
       2. Generate a match schedule ensuring teams play according to the format.
       3. **CRITICAL**: Matches MUST ONLY be scheduled on the following days of the week: ${daysString}.
       4. Distribute matches evenly across the available dates.
@@ -275,7 +308,7 @@ export const generateBasicFixture = (
 
   } else {
       // ROUND ROBIN / GROUPS LOGIC
-      const generateGroupFixtures = (groupTeams: Team[], groupName: string) => {
+      const generateRoundRobinFixtures = (groupTeams: Team[], groupName: string) => {
           let dateIndex = 0;
           for (let i = 0; i < groupTeams.length; i++) {
             for (let j = i + 1; j < groupTeams.length; j++) {
@@ -290,20 +323,67 @@ export const generateBasicFixture = (
           }
       };
 
-      // Logic: Split into groups if too many teams for a single round robin AND format is GROUPS
-      if (config.format === 'GROUPS' && teams.length > 8) {
-          const half = Math.ceil(teams.length / 2);
-          const groupA = teams.slice(0, half);
-          const groupB = teams.slice(half);
-          
-          groups["Grupo A"] = groupA.map(t => t.id);
-          groups["Grupo B"] = groupB.map(t => t.id);
-          
-          generateGroupFixtures(groupA, "Grupo A");
-          generateGroupFixtures(groupB, "Grupo B");
+      const buildTwoMatchGroupQueue = (groupTeams: Team[], groupName: string) => {
+          const queue: Array<{ teamAId: string; teamBId: string; group: string }> = [];
+          const count = groupTeams.length;
+          if (count < 2) return queue;
+
+          if (count === 2) {
+              // Ida y vuelta: cada equipo juega exactamente 2 partidos
+              queue.push({ teamAId: groupTeams[0].id, teamBId: groupTeams[1].id, group: groupName });
+              queue.push({ teamAId: groupTeams[1].id, teamBId: groupTeams[0].id, group: groupName });
+              return queue;
+          }
+
+          // Ciclo regular: cada equipo i juega contra (i+1)%count y (i-1+count)%count -> exactamente 2 partidos por equipo.
+          // Emitir primero índices pares y luego impares para evitar partidos consecutivos cuando sea posible.
+          for (let i = 0; i < count; i += 2) {
+              queue.push({
+                  teamAId: groupTeams[i].id,
+                  teamBId: groupTeams[(i + 1) % count].id,
+                  group: groupName
+              });
+          }
+          for (let i = 1; i < count; i += 2) {
+              queue.push({
+                  teamAId: groupTeams[i].id,
+                  teamBId: groupTeams[(i + 1) % count].id,
+                  group: groupName
+              });
+          }
+          return queue;
+      };
+
+      if (config.format === 'GROUPS' && teams.length >= 2) {
+          const sizes = computeGroupSizes(teams.length);
+          const groupQueues: Array<Array<{ teamAId: string; teamBId: string; group: string }>> = [];
+          let cursor = 0;
+
+          sizes.forEach((size, gIdx) => {
+              const groupName = `Grupo ${String.fromCharCode(65 + gIdx)}`;
+              const groupTeams = teams.slice(cursor, cursor + size);
+              cursor += size;
+              groups[groupName] = groupTeams.map(t => t.id);
+              groupQueues.push(buildTwoMatchGroupQueue(groupTeams, groupName));
+          });
+
+          // Interleave matches round-by-round across groups so dates are evenly distributed
+          const maxQueueLen = groupQueues.reduce((max, q) => Math.max(max, q.length), 0);
+          let globalDateIndex = 0;
+          for (let round = 0; round < maxQueueLen; round++) {
+              for (const q of groupQueues) {
+                  if (round < q.length) {
+                      fixtures.push({
+                          ...q[round],
+                          date: dates[globalDateIndex % dates.length]
+                      });
+                      globalDateIndex++;
+                  }
+              }
+          }
       } else {
           groups["Fase Regular"] = teams.map(t => t.id);
-          generateGroupFixtures(teams, "Fase Regular");
+          generateRoundRobinFixtures(teams, "Fase Regular");
       }
 
       // 3. Add Knockout Phase Placeholders (Only for League/Groups)

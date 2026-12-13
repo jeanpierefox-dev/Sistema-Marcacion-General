@@ -21,7 +21,7 @@ import {
   Player, PlayerRole, MatchSet, RequestItem, User, MatchConfig,
   RouletteState
 } from './types';
-import { generateSmartFixture, generateBasicFixture } from './services/geminiService';
+import { generateSmartFixture, generateBasicFixture, computeGroupSizes, formatGroupPreview } from './services/geminiService';
 import { 
   initCloud, syncData, pushData, loadConfig, checkForSyncLink, resetCloudData,
   sanitizeSyncCode, extractSyncCodeFromUrl, isHttpUrl, getShareableOrigins,
@@ -60,6 +60,30 @@ const getAssignedRole = (index: number): PlayerRole => {
 const DEFAULT_ADMIN: User = { id: 'admin', username: 'admin', password: '1234', role: 'ADMIN' };
 
 const DAYS_OF_WEEK = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo'];
+
+const parseFixtureDate = (dateStr?: string): Date => {
+  if (!dateStr) return new Date();
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateStr);
+  if (match) {
+    return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  }
+  const parsed = new Date(dateStr);
+  return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+};
+
+const isKnockoutGroupName = (groupName?: string): boolean => {
+  const normalized = (groupName || '').toLowerCase();
+  return (
+    normalized.includes('semifinal') ||
+    normalized.includes('final') ||
+    normalized.includes('cuarto') ||
+    normalized.includes('tercer') ||
+    normalized.includes('3er') ||
+    normalized.includes('qf') ||
+    normalized.includes('sf') ||
+    normalized.includes('eliminatoria')
+  );
+};
 
 export const App: React.FC = () => {
   // --- STATE ---
@@ -134,7 +158,8 @@ export const App: React.FC = () => {
   const [tvMode, setTvMode] = useState(false);
   const [isTransmitterMode, setIsTransmitterMode] = useState(false);
   const [showVarConsole, setShowVarConsole] = useState(false);
-  const [showBracket, setShowBracket] = useState(true);
+  const [showBracket, setShowBracket] = useState(false);
+  const [fixtureGroupFilter, setFixtureGroupFilter] = useState<string>('ALL');
   const [showStreamGuide, setShowStreamGuide] = useState(false);
   const [editingPlayer, setEditingPlayer] = useState<Player | null>(null);
   const [isVertical, setIsVertical] = useState(false);
@@ -812,10 +837,16 @@ export const App: React.FC = () => {
               endDate: newTourneyData.endDate,
               teams: tournamentTeams,
               groups,
+              format: newTourneyData.format === 'GROUPS' ? 'GROUPS' : 'LEAGUE',
+              knockout: newTourneyData.knockout,
               fixtures: fixtures.map((f: any, i: number) => ({ ...f, id: `fix-${i}-${Date.now()}`, status: 'scheduled' }))
             };
             updateTournaments([...tournaments, newTournament]);
             setActiveTournamentId(newTournament.id);
+            setFixtureGroupFilter('ALL');
+            if (newTourneyData.format === 'GROUPS') {
+              setShowBracket(false);
+            }
             
             setShowCreateTourneyModal(false);
             setCurrentView('dashboard');
@@ -1543,17 +1574,22 @@ export const App: React.FC = () => {
       setShowEditTourneyModal(true);
   };
 
-  const handleUpdateTournament = async () => {
+  const handleUpdateTournament = async (forceRegenerate = false) => {
       if (!activeTournament || !editTourneyData.name) return;
       
       const oldFormat = activeTournament.format || 'LEAGUE';
       const oldKnockout = activeTournament.knockout || 'SEMIS';
       
-      // Check if critical structure changed (Format or Knockout type)
-      const structureChanged = editTourneyData.format !== oldFormat || editTourneyData.knockout !== oldKnockout;
+      // Check if critical structure changed (Format or Knockout type) or explicit regeneration requested
+      const structureChanged =
+        forceRegenerate ||
+        editTourneyData.format !== oldFormat ||
+        editTourneyData.knockout !== oldKnockout;
       
       if (structureChanged) {
-          const confirmMsg = "⚠️ ATENCIÓN: Has cambiado el FORMATO del torneo. Esto REGENERARÁ EL FIXTURE y se perderán los resultados actuales. ¿Deseas continuar?";
+          const confirmMsg = forceRegenerate
+            ? `⚠️ ATENCIÓN: Se regenerará el fixture de "${activeTournament.name}" (${formatGroupPreview(activeTournament.teams.length)}) y se reiniciarán los resultados actuales. ¿Deseas continuar?`
+            : "⚠️ ATENCIÓN: Has cambiado el FORMATO del torneo. Esto REGENERARÁ EL FIXTURE y se perderán los resultados actuales. ¿Deseas continuar?";
           if (!window.confirm(confirmMsg)) return;
       }
 
@@ -1604,6 +1640,12 @@ export const App: React.FC = () => {
       const updatedList = tournaments.map(t => t.id === updatedTournament.id ? updatedTournament : t);
       setTournaments(updatedList);
       setActiveTournamentId(updatedTournament.id); // Refresh active
+      if (structureChanged) {
+        setFixtureGroupFilter('ALL');
+        if (editTourneyData.format === 'GROUPS') {
+          setShowBracket(false);
+        }
+      }
       pushData('tournaments', updatedList);
       
       setShowEditTourneyModal(false);
@@ -1611,6 +1653,430 @@ export const App: React.FC = () => {
   };
 
   // --- RENDER HELPERS ---
+  const renderGroupedFixtureView = (tournament: Tournament, mode: 'dashboard' | 'fixture') => {
+    const allFixtures = tournament.fixtures || [];
+    const groupMap = tournament.groups || {};
+
+    const orderedGroupNames: string[] = [];
+    Object.keys(groupMap).forEach((name) => {
+      if (name && !isKnockoutGroupName(name) && !orderedGroupNames.includes(name)) {
+        orderedGroupNames.push(name);
+      }
+    });
+    allFixtures.forEach((fix) => {
+      const g = (fix.group || '').trim();
+      if (g && !isKnockoutGroupName(g) && !orderedGroupNames.includes(g)) {
+        orderedGroupNames.push(g);
+      }
+    });
+
+    const matchesByGroup: Record<string, typeof allFixtures> = {};
+    orderedGroupNames.forEach((name) => {
+      matchesByGroup[name] = [];
+    });
+    const knockoutFixtures: typeof allFixtures = [];
+
+    allFixtures.forEach((fix) => {
+      const g = (fix.group || '').trim();
+      if (!g || isKnockoutGroupName(g)) {
+        knockoutFixtures.push(fix);
+      } else {
+        if (!matchesByGroup[g]) matchesByGroup[g] = [];
+        matchesByGroup[g].push(fix);
+      }
+    });
+
+    const getGroupTeamIds = (groupName: string): string[] => {
+      const configured = groupMap[groupName];
+      if (Array.isArray(configured) && configured.length > 0) return configured;
+      const derived = new Set<string>();
+      (matchesByGroup[groupName] || []).forEach((f) => {
+        if (f.teamAId && !f.teamAId.startsWith('PLACEHOLDER')) derived.add(f.teamAId);
+        if (f.teamBId && !f.teamBId.startsWith('PLACEHOLDER')) derived.add(f.teamBId);
+      });
+      return Array.from(derived);
+    };
+
+    const getScheduledCountForTeam = (groupName: string, teamId: string): number =>
+      (matchesByGroup[groupName] || []).filter((f) => f.teamAId === teamId || f.teamBId === teamId).length;
+
+    const isGroupsFormat = tournament.format === 'GROUPS' || orderedGroupNames.length > 1;
+    const validFilter =
+      fixtureGroupFilter === 'ALL'
+        ? 'ALL'
+        : fixtureGroupFilter === 'KNOCKOUT' && knockoutFixtures.length > 0
+          ? 'KNOCKOUT'
+          : orderedGroupNames.includes(fixtureGroupFilter)
+            ? fixtureGroupFilter
+            : 'ALL';
+
+    const visibleGroups =
+      validFilter === 'ALL'
+        ? orderedGroupNames
+        : validFilter === 'KNOCKOUT'
+          ? []
+          : [validFilter];
+    const showKnockout =
+      knockoutFixtures.length > 0 && (validFilter === 'ALL' || validFilter === 'KNOCKOUT');
+
+    const renderMatchCard = (fix: (typeof allFixtures)[number]) => {
+      const teamA = resolveTeam(fix.teamAId, tournament.teams);
+      const teamB = resolveTeam(fix.teamBId, tournament.teams);
+      if (!teamA || !teamB) return null;
+
+      const isLive = fix.status === 'live';
+      const isFinished = fix.status === 'finished';
+      const isPlaceholder = fix.teamAId.startsWith('PLACEHOLDER') || fix.teamBId.startsWith('PLACEHOLDER');
+      const localDate = parseFixtureDate(fix.date);
+
+      if (mode === 'fixture') {
+        return (
+          <div
+            key={fix.id}
+            className={`bg-black/30 border ${isLive ? 'border-red-500/50 shadow-[0_0_20px_rgba(239,68,68,0.2)]' : 'border-white/10'} rounded-lg p-3.5 sm:p-4 flex flex-col md:flex-row items-center justify-between gap-3 sm:gap-4 group transition hover:bg-white/5`}
+          >
+            <div className="flex items-center justify-between md:justify-start gap-3 w-full md:w-1/4">
+              <div className="flex items-center gap-3">
+                <div className="text-center w-11 shrink-0 bg-black/40 py-1 rounded">
+                  <div className="text-xs font-bold text-slate-300 uppercase">{localDate.getDate()}</div>
+                  <div className="text-[9px] font-black text-slate-500 uppercase">
+                    {localDate.toLocaleString('es-ES', { month: 'short' })}
+                  </div>
+                </div>
+                <span className="text-[10px] font-bold text-vnl-accent/90 uppercase tracking-widest">
+                  {fix.group}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {isLive && (
+                  <span className="bg-red-600 text-white text-[9px] px-1.5 py-0.5 rounded font-black uppercase animate-pulse">
+                    EN VIVO
+                  </span>
+                )}
+                {isFinished && (
+                  <span className="bg-slate-700 text-white text-[9px] px-1.5 py-0.5 rounded font-black uppercase">
+                    FINAL
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-center gap-2 sm:gap-4 w-full md:w-1/2">
+              <div className={`flex-1 flex items-center justify-end gap-2 min-w-0 ${fix.winnerId === teamA.id ? 'text-yellow-400' : 'text-white'}`}>
+                <span className="font-bold uppercase text-xs sm:text-base text-right truncate">{teamA.name}</span>
+                {teamA.logoUrl && <img src={teamA.logoUrl} className="w-7 h-7 sm:w-8 sm:h-8 object-contain shrink-0" />}
+              </div>
+              <span className="text-white/50 font-black italic text-xs sm:text-sm shrink-0">VS</span>
+              <div className={`flex-1 flex items-center justify-start gap-2 min-w-0 ${fix.winnerId === teamB.id ? 'text-yellow-400' : 'text-white'}`}>
+                {teamB.logoUrl && <img src={teamB.logoUrl} className="w-7 h-7 sm:w-8 sm:h-8 object-contain shrink-0" />}
+                <span className="font-bold uppercase text-xs sm:text-base truncate">{teamB.name}</span>
+              </div>
+            </div>
+
+            <div className="w-full md:w-1/4 flex justify-center md:justify-end gap-2">
+              <span className="bg-black/40 px-3 py-1 rounded text-base sm:text-xl font-black font-mono text-white tracking-widest">
+                {isLive || isFinished ? fix.resultString || '0-0' : '-'}
+              </span>
+            </div>
+          </div>
+        );
+      }
+
+      return (
+        <div
+          key={fix.id}
+          className={`bg-corp-panel border ${isLive ? 'border-red-500/50 shadow-[0_0_20px_rgba(239,68,68,0.2)]' : 'border-white/10'} rounded-xl p-3.5 sm:p-4 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 sm:gap-4 group transition hover:bg-white/5`}
+        >
+          <div className="flex items-center justify-between md:justify-start gap-3 w-full md:w-1/4">
+            <div className="flex items-center gap-3">
+              <div className="text-center w-10 shrink-0 bg-black/30 py-1 rounded">
+                <div className="text-xs font-bold text-slate-400 uppercase">{localDate.getDate()}</div>
+                <div className="text-[9px] font-black text-slate-500 uppercase">
+                  {localDate.toLocaleString('es-ES', { month: 'short' })}
+                </div>
+              </div>
+              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{fix.group}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              {isLive && <span className="bg-red-600 text-white text-[9px] px-2 py-0.5 rounded font-black uppercase animate-pulse">EN VIVO</span>}
+              {isFinished && <span className="bg-slate-700 text-white text-[9px] px-2 py-0.5 rounded font-black uppercase">FINAL</span>}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-center gap-2 sm:gap-4 w-full md:w-1/2">
+            <div className={`flex-1 flex items-center justify-end gap-1.5 sm:gap-2 min-w-0 ${fix.winnerId === teamA.id ? 'text-yellow-400' : 'text-white'}`}>
+              <span className="font-bold uppercase text-xs sm:text-base text-right truncate">{teamA.name}</span>
+              {teamA.logoUrl && <img src={teamA.logoUrl} className="w-7 h-7 sm:w-8 sm:h-8 object-contain shrink-0" />}
+            </div>
+            <div className="bg-black/40 px-2.5 sm:px-3 py-1 rounded text-base sm:text-xl font-black text-white font-mono tracking-widest shrink-0">
+              {isFinished ? fix.resultString : isLive ? 'VS' : '-'}
+            </div>
+            <div className={`flex-1 flex items-center justify-start gap-1.5 sm:gap-2 min-w-0 ${fix.winnerId === teamB.id ? 'text-yellow-400' : 'text-white'}`}>
+              {teamB.logoUrl && <img src={teamB.logoUrl} className="w-7 h-7 sm:w-8 sm:h-8 object-contain shrink-0" />}
+              <span className="font-bold uppercase text-xs sm:text-base truncate">{teamB.name}</span>
+            </div>
+          </div>
+
+          <div className="w-full md:w-1/4 flex justify-end gap-2">
+            {canControlMatch && (
+              <>
+                {isLive ? (
+                  <button
+                    onClick={() => handleInitiateMatch(fix.id, 'control')}
+                    className="w-full md:w-auto bg-green-600 hover:bg-green-500 text-white px-4 py-2.5 rounded-lg text-xs font-black uppercase tracking-widest shadow-lg transition animate-pulse min-h-[42px]"
+                  >
+                    Continuar
+                  </button>
+                ) : isFinished ? (
+                  <button
+                    onClick={() => handleResetMatch(fix.id)}
+                    className="w-full md:w-auto text-xs font-bold text-slate-400 hover:text-red-400 uppercase tracking-wider px-3 py-2 border border-white/10 hover:border-red-500/30 rounded-lg transition min-h-[40px]"
+                  >
+                    Reiniciar
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => handleInitiateMatch(fix.id, 'control')}
+                    disabled={isPlaceholder}
+                    className={`w-full md:w-auto px-4 py-2.5 rounded-lg text-xs font-black uppercase tracking-widest shadow transition min-h-[42px] ${isPlaceholder ? 'bg-slate-700 text-slate-500 cursor-not-allowed' : 'bg-vnl-accent hover:bg-cyan-400 text-black'}`}
+                    title={isPlaceholder ? 'Esperando clasificación de equipos' : 'Iniciar Partido'}
+                  >
+                    {isPlaceholder ? 'Por Definir' : 'Iniciar'}
+                  </button>
+                )}
+              </>
+            )}
+
+            {currentUser?.role === 'REFEREE' && !isPlaceholder && (
+              <button
+                onClick={() => {
+                  setRefereeRotationTab('both');
+                  if (liveMatch && liveMatch.matchId === fix.id) {
+                    setRefereePreviewMatch(null);
+                    setCurrentView('match');
+                    setTvMode(false);
+                    setShowRefereeRotationModal(true);
+                  } else {
+                    setRefereePreviewMatch({
+                      teamA: teamA as Team,
+                      teamB: teamB as Team,
+                      rotationA: ('players' in teamA && Array.isArray(teamA.players) ? teamA.players : []).slice(0, 6),
+                      rotationB: ('players' in teamB && Array.isArray(teamB.players) ? teamB.players : []).slice(0, 6),
+                      servingTeamId: teamA.id,
+                    });
+                    setShowRefereeRotationModal(true);
+                  }
+                }}
+                className="bg-yellow-500 hover:bg-yellow-400 text-black px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-widest shadow-lg transition flex items-center gap-2 min-h-[42px]"
+              >
+                <span>⚖️</span> Ver Rotación
+              </button>
+            )}
+
+            {(isLive || isFinished) && !canControlMatch && currentUser?.role !== 'REFEREE' && (
+              <button
+                onClick={() => {
+                  setLiveMatch(liveMatch);
+                  setCurrentView('match');
+                  setTvMode(true);
+                }}
+                className="bg-white/10 hover:bg-white/20 text-white px-4 py-2 rounded text-xs font-black uppercase tracking-widest border border-white/10 transition"
+              >
+                {isLive ? '🔴 Ver en Vivo' : 'Ver Resultado'}
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    };
+
+    return (
+      <div className="space-y-5">
+        {/* Resumen de Equipos por Grupo */}
+        {orderedGroupNames.length > 0 && (
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-black uppercase tracking-widest text-slate-300">
+                {isGroupsFormat ? 'Grupos Formados' : 'Equipos Participantes'}
+              </h3>
+              {isGroupsFormat && (
+                <span className="text-[10px] font-bold uppercase tracking-widest text-vnl-accent">
+                  2 partidos por equipo en fase de grupos
+                </span>
+              )}
+            </div>
+
+            <div className={`grid gap-3 ${orderedGroupNames.length === 1 ? 'grid-cols-1' : orderedGroupNames.length === 2 ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3'}`}>
+              {orderedGroupNames.map((groupName) => {
+                const teamIds = getGroupTeamIds(groupName);
+                const isSelected = validFilter === groupName;
+                const groupMatchCount = (matchesByGroup[groupName] || []).length;
+
+                return (
+                  <button
+                    key={groupName}
+                    type="button"
+                    onClick={() => setFixtureGroupFilter(isSelected ? 'ALL' : groupName)}
+                    className={`text-left rounded-xl p-3.5 border transition ${
+                      isSelected
+                        ? 'bg-vnl-accent/10 border-vnl-accent shadow-[0_0_20px_rgba(6,182,212,0.18)]'
+                        : 'bg-black/30 border-white/10 hover:border-white/25'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-2.5 pb-2 border-b border-white/10">
+                      <span className="text-sm font-black uppercase italic tracking-tight text-white">
+                        {groupName}
+                      </span>
+                      <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                        <span>{teamIds.length} eq.</span>
+                        <span className="text-slate-600">·</span>
+                        <span>{groupMatchCount} part.</span>
+                      </div>
+                    </div>
+                    <div className="space-y-1.5">
+                      {teamIds.map((tId) => {
+                        const team = resolveTeam(tId, tournament.teams);
+                        if (!team) return null;
+                        const pj = getScheduledCountForTeam(groupName, tId);
+                        return (
+                          <div
+                            key={tId}
+                            className="flex items-center justify-between gap-2 bg-white/5 rounded-lg px-2.5 py-1.5"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              {team.logoUrl ? (
+                                <img src={team.logoUrl} className="w-5 h-5 object-contain shrink-0" />
+                              ) : (
+                                <span className="w-5 h-5 rounded-full bg-white/10 flex items-center justify-center text-[9px] font-black text-slate-300 shrink-0">
+                                  {team.name.slice(0, 1).toUpperCase()}
+                                </span>
+                              )}
+                              <span className="text-xs font-bold uppercase text-white truncate">
+                                {team.name}
+                              </span>
+                            </div>
+                            <span className="text-[10px] font-mono font-bold text-vnl-accent shrink-0">
+                              {pj} PJ
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Filtros por Grupo */}
+        {(orderedGroupNames.length > 1 || knockoutFixtures.length > 0) && (
+          <div className="flex flex-wrap gap-2 border-b border-white/10 pb-3">
+            <button
+              type="button"
+              onClick={() => setFixtureGroupFilter('ALL')}
+              className={`px-3 py-1.5 rounded-lg text-[11px] font-bold uppercase tracking-wider transition border ${
+                validFilter === 'ALL'
+                  ? 'bg-vnl-accent text-black border-vnl-accent'
+                  : 'bg-black/40 text-slate-300 border-white/10 hover:border-white/30'
+              }`}
+            >
+              Todos ({allFixtures.length})
+            </button>
+            {orderedGroupNames.map((groupName) => (
+              <button
+                key={groupName}
+                type="button"
+                onClick={() => setFixtureGroupFilter(groupName)}
+                className={`px-3 py-1.5 rounded-lg text-[11px] font-bold uppercase tracking-wider transition border ${
+                  validFilter === groupName
+                    ? 'bg-vnl-accent text-black border-vnl-accent'
+                    : 'bg-black/40 text-slate-300 border-white/10 hover:border-white/30'
+                }`}
+              >
+                {groupName} ({(matchesByGroup[groupName] || []).length})
+              </button>
+            ))}
+            {knockoutFixtures.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setFixtureGroupFilter('KNOCKOUT')}
+                className={`px-3 py-1.5 rounded-lg text-[11px] font-bold uppercase tracking-wider transition border ${
+                  validFilter === 'KNOCKOUT'
+                    ? 'bg-yellow-400 text-black border-yellow-400'
+                    : 'bg-black/40 text-yellow-300 border-yellow-500/30 hover:border-yellow-400'
+                }`}
+              >
+                Fase Final ({knockoutFixtures.length})
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Partidos Agrupados */}
+        <div className="space-y-6">
+          {visibleGroups.map((groupName) => {
+            const groupMatches = matchesByGroup[groupName] || [];
+            const teamNames = getGroupTeamIds(groupName)
+              .map((tId) => resolveTeam(tId, tournament.teams)?.name)
+              .filter(Boolean)
+              .join(' · ');
+
+            return (
+              <div key={groupName} className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-l-4 border-vnl-accent pl-3 py-0.5">
+                  <div className="min-w-0">
+                    <h4 className="text-sm sm:text-base font-black uppercase italic tracking-tight text-white">
+                      {groupName}
+                    </h4>
+                    {teamNames && (
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 truncate">
+                        {teamNames}
+                      </p>
+                    )}
+                  </div>
+                  <span className="text-[10px] font-bold uppercase tracking-widest text-slate-400 shrink-0">
+                    {groupMatches.length} partidos
+                  </span>
+                </div>
+                {groupMatches.length > 0 ? (
+                  <div className="grid gap-3">
+                    {groupMatches.map((fix) => renderMatchCard(fix))}
+                  </div>
+                ) : (
+                  <div className="text-xs text-slate-500 bg-black/20 border border-white/5 rounded-lg p-4 text-center">
+                    No hay partidos programados en {groupName}.
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          {showKnockout && (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 border-l-4 border-yellow-400 pl-3 py-0.5">
+                <h4 className="text-sm sm:text-base font-black uppercase italic tracking-tight text-yellow-300">
+                  Fase Final / Eliminatorias
+                </h4>
+                <span className="text-[10px] font-bold uppercase tracking-widest text-slate-400 shrink-0">
+                  {knockoutFixtures.length} partidos
+                </span>
+              </div>
+              <div className="grid gap-3">
+                {knockoutFixtures.map((fix) => renderMatchCard(fix))}
+              </div>
+            </div>
+          )}
+
+          {allFixtures.length === 0 && (
+            <div className="text-xs text-slate-400 bg-black/20 border border-white/10 rounded-xl p-6 text-center">
+              Aún no hay partidos en este torneo.
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
 
   if (isTransmitterMode) {
       return (
@@ -1937,8 +2403,13 @@ export const App: React.FC = () => {
                        <div className="min-w-0 flex-1">
                            <h1 className="text-2xl sm:text-4xl font-black text-white uppercase italic tracking-tighter leading-tight truncate">{activeTournament.name}</h1>
                            <div className="flex flex-wrap gap-3 mt-1.5 text-[11px] sm:text-xs font-bold text-slate-400 uppercase tracking-widest">
-                               <span>📅 {new Date(activeTournament.startDate).toLocaleDateString()}</span>
+                               <span>📅 {parseFixtureDate(activeTournament.startDate).toLocaleDateString()}</span>
                                <span>👥 {activeTournament.teams.length} Equipos</span>
+                               {activeTournament.format === 'GROUPS' && (
+                                   <span className="text-vnl-accent">
+                                       🗂 {Object.keys(activeTournament.groups || {}).length} Grupos
+                                   </span>
+                               )}
                            </div>
                        </div>
                    </div>
@@ -1956,109 +2427,8 @@ export const App: React.FC = () => {
                    </div>
                </div>
 
-               {/* Fixture / Matches List */}
-               <div className="grid gap-3 sm:gap-4">
-                   {activeTournament.fixtures?.map((fix) => {
-                       const teamA = resolveTeam(fix.teamAId, activeTournament.teams);
-                       const teamB = resolveTeam(fix.teamBId, activeTournament.teams);
-                       if (!teamA || !teamB) return null;
-
-                       const isLive = fix.status === 'live';
-                       const isFinished = fix.status === 'finished';
-                       const isPlaceholder = fix.teamAId.startsWith('PLACEHOLDER') || fix.teamBId.startsWith('PLACEHOLDER');
-
-                       return (
-                           <div key={fix.id} className={`bg-corp-panel border ${isLive ? 'border-red-500/50 shadow-[0_0_20px_rgba(239,68,68,0.2)]' : 'border-white/10'} rounded-xl p-3.5 sm:p-4 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 sm:gap-4 group transition hover:bg-white/5`}>
-                               <div className="flex items-center justify-between md:justify-start gap-3 w-full md:w-1/4">
-                                   <div className="flex items-center gap-3">
-                                       <div className="text-center w-10 shrink-0 bg-black/30 py-1 rounded">
-                                           <div className="text-xs font-bold text-slate-400 uppercase">{new Date(fix.date).getDate()}</div>
-                                           <div className="text-[9px] font-black text-slate-500 uppercase">{new Date(fix.date).toLocaleString('es-ES', { month: 'short' })}</div>
-                                       </div>
-                                       <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{fix.group}</span>
-                                   </div>
-                                   <div className="flex items-center gap-2">
-                                       {isLive && <span className="bg-red-600 text-white text-[9px] px-2 py-0.5 rounded font-black uppercase animate-pulse">EN VIVO</span>}
-                                       {isFinished && <span className="bg-slate-700 text-white text-[9px] px-2 py-0.5 rounded font-black uppercase">FINAL</span>}
-                                   </div>
-                               </div>
-
-                               <div className="flex items-center justify-center gap-2 sm:gap-4 w-full md:w-1/2">
-                                   <div className={`flex-1 flex items-center justify-end gap-1.5 sm:gap-2 min-w-0 ${fix.winnerId === teamA.id ? 'text-yellow-400' : 'text-white'}`}>
-                                       <span className="font-bold uppercase text-xs sm:text-base text-right truncate">{teamA.name}</span>
-                                       {teamA.logoUrl && <img src={teamA.logoUrl} className="w-7 h-7 sm:w-8 sm:h-8 object-contain shrink-0" />}
-                                   </div>
-                                   <div className="bg-black/40 px-2.5 sm:px-3 py-1 rounded text-base sm:text-xl font-black text-white font-mono tracking-widest shrink-0">
-                                       {isFinished ? fix.resultString : isLive ? 'VS' : '-'}
-                                   </div>
-                                   <div className={`flex-1 flex items-center justify-start gap-1.5 sm:gap-2 min-w-0 ${fix.winnerId === teamB.id ? 'text-yellow-400' : 'text-white'}`}>
-                                       {teamB.logoUrl && <img src={teamB.logoUrl} className="w-7 h-7 sm:w-8 sm:h-8 object-contain shrink-0" />}
-                                       <span className="font-bold uppercase text-xs sm:text-base truncate">{teamB.name}</span>
-                                   </div>
-                               </div>
-
-                               <div className="w-full md:w-1/4 flex justify-end gap-2">
-                                   {canControlMatch && (
-                                       <>
-                                         {isLive ? (
-                                             <button onClick={() => handleInitiateMatch(fix.id, 'control')} className="w-full md:w-auto bg-green-600 hover:bg-green-500 text-white px-4 py-2.5 rounded-lg text-xs font-black uppercase tracking-widest shadow-lg transition animate-pulse min-h-[42px]">
-                                                 Continuar
-                                             </button>
-                                         ) : isFinished ? (
-                                              <button onClick={() => handleResetMatch(fix.id)} className="w-full md:w-auto text-xs font-bold text-slate-400 hover:text-red-400 uppercase tracking-wider px-3 py-2 border border-white/10 hover:border-red-500/30 rounded-lg transition min-h-[40px]">
-                                                  Reiniciar
-                                              </button>
-                                         ) : (
-                                              <button 
-                                                onClick={() => handleInitiateMatch(fix.id, 'control')} 
-                                                disabled={isPlaceholder}
-                                                className={`w-full md:w-auto px-4 py-2.5 rounded-lg text-xs font-black uppercase tracking-widest shadow transition min-h-[42px] ${isPlaceholder ? 'bg-slate-700 text-slate-500 cursor-not-allowed' : 'bg-vnl-accent hover:bg-cyan-400 text-black'}`}
-                                                title={isPlaceholder ? "Esperando clasificación de equipos" : "Iniciar Partido"}
-                                              >
-                                                  {isPlaceholder ? 'Por Definir' : 'Iniciar'}
-                                              </button>
-                                         )}
-                                       </>
-                                   )}
-                                   
-                                   {/* Referee Specific Button */}
-                                   {currentUser?.role === 'REFEREE' && !isPlaceholder && (
-                                       <button 
-                                            onClick={() => {
-                                                setRefereeRotationTab('both');
-                                                if (liveMatch && liveMatch.matchId === fix.id) {
-                                                    setRefereePreviewMatch(null);
-                                                    setCurrentView('match'); 
-                                                    setTvMode(false);
-                                                    setShowRefereeRotationModal(true);
-                                                } else {
-                                                    setRefereePreviewMatch({
-                                                        teamA: teamA as Team,
-                                                        teamB: teamB as Team,
-                                                        rotationA: ('players' in teamA && Array.isArray(teamA.players) ? teamA.players : []).slice(0, 6),
-                                                        rotationB: ('players' in teamB && Array.isArray(teamB.players) ? teamB.players : []).slice(0, 6),
-                                                        servingTeamId: teamA.id,
-                                                    });
-                                                    setShowRefereeRotationModal(true);
-                                                }
-                                            }}
-                                            className="bg-yellow-500 hover:bg-yellow-400 text-black px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-widest shadow-lg transition flex items-center gap-2 min-h-[42px]"
-                                       >
-                                           <span>⚖️</span> Ver Rotación
-                                       </button>
-                                   )}
-
-                                   {/* Viewers/Others can watch live */}
-                                   {(isLive || isFinished) && !canControlMatch && currentUser?.role !== 'REFEREE' && (
-                                        <button onClick={() => { setLiveMatch(liveMatch); setCurrentView('match'); setTvMode(true); }} className="bg-white/10 hover:bg-white/20 text-white px-4 py-2 rounded text-xs font-black uppercase tracking-widest border border-white/10 transition">
-                                            {isLive ? '🔴 Ver en Vivo' : 'Ver Resultado'}
-                                        </button>
-                                   )}
-                               </div>
-                           </div>
-                       );
-                   })}
-               </div>
+               {/* Fixture / Matches List grouped by formed groups */}
+               {renderGroupedFixtureView(activeTournament, 'dashboard')}
           </div>
       )}
 
@@ -3447,61 +3817,65 @@ export const App: React.FC = () => {
               </div>
               <div className="bg-corp-panel border border-white/10 rounded-xl p-4 flex flex-col gap-6">
                  {/* Top Actions */}
-                 <div className="flex items-center gap-4 border-b border-white/10 pb-4">
-                     <button onClick={() => setShowBracket(!showBracket)} className={`px-4 py-2 rounded text-xs font-bold uppercase tracking-widest transition ${!showBracket ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 border border-slate-700'}`}>
-                         {!showBracket ? '✓ Modo Lista' : 'Modo Lista'}
-                     </button>
-                      <button onClick={() => setShowBracket(!showBracket)} className={`px-4 py-2 rounded text-xs font-bold uppercase tracking-widest transition ${showBracket ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 border border-slate-700'}`}>
-                         {showBracket ? '✓ Bracket / Llaves' : 'Bracket / Llaves'}
-                     </button>
+                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4">
+                     <div className="flex items-center gap-2 sm:gap-3">
+                         <button onClick={() => setShowBracket(false)} className={`px-4 py-2 rounded text-xs font-bold uppercase tracking-widest transition ${!showBracket ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 border border-slate-700'}`}>
+                             {!showBracket ? '✓ Modo Lista' : 'Modo Lista'}
+                         </button>
+                         <button onClick={() => setShowBracket(true)} className={`px-4 py-2 rounded text-xs font-bold uppercase tracking-widest transition ${showBracket ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 border border-slate-700'}`}>
+                             {showBracket ? '✓ Bracket / Llaves' : 'Bracket / Llaves'}
+                         </button>
+                     </div>
+                     {isAdmin && activeTournament.teams.length >= 4 && (() => {
+                         const sizes = computeGroupSizes(activeTournament.teams.length);
+                         const allEqual = sizes.every(s => s === sizes[0]);
+                         const currentGroupCount = Object.keys(activeTournament.groups || {}).filter(g => !isKnockoutGroupName(g)).length;
+                         const label = allEqual
+                           ? `Dividir en ${sizes.length} Grupos de ${sizes[0]}`
+                           : `Regenerar ${sizes.length} Grupos`;
+                         if (currentGroupCount === sizes.length && activeTournament.format === 'GROUPS') return null;
+                         return (
+                           <button
+                             type="button"
+                             onClick={() => {
+                               if (!window.confirm(`¿Regenerar "${activeTournament.name}" en fase de grupos (${formatGroupPreview(activeTournament.teams.length)})? Se reiniciarán los resultados actuales.`)) return;
+                               const newData = generateBasicFixture(
+                                 activeTournament.teams,
+                                 activeTournament.startDate,
+                                 activeTournament.endDate,
+                                 [],
+                                 { format: 'GROUPS', knockout: activeTournament.knockout || 'SEMIS' }
+                               );
+                               const updatedTournament: Tournament = {
+                                 ...activeTournament,
+                                 format: 'GROUPS',
+                                 knockout: activeTournament.knockout || 'SEMIS',
+                                 groups: newData.groups,
+                                 fixtures: newData.fixtures.map((f, i) => ({
+                                   ...f,
+                                   id: `${activeTournament.id}_fix_${Date.now()}_${i}`,
+                                   status: 'scheduled' as const
+                                 }))
+                               };
+                               const updatedList = tournaments.map(t => t.id === updatedTournament.id ? updatedTournament : t);
+                               setTournaments(updatedList);
+                               setActiveTournamentId(updatedTournament.id);
+                               setFixtureGroupFilter('ALL');
+                               setShowBracket(false);
+                               pushData('tournaments', updatedList);
+                             }}
+                             className="px-3.5 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider bg-cyan-950/60 hover:bg-vnl-accent text-vnl-accent hover:text-black border border-vnl-accent/40 transition"
+                           >
+                             {label}
+                           </button>
+                         );
+                     })()}
                  </div>
                  
                  {showBracket ? (
                      <TournamentBracket tournament={activeTournament} resolveTeam={resolveTeam} />
                  ) : (
-                     <div className="grid gap-4">
-                       {activeTournament.fixtures?.map((fix) => {
-                           const teamA = resolveTeam(fix.teamAId, activeTournament.teams);
-                           const teamB = resolveTeam(fix.teamBId, activeTournament.teams);
-                           if (!teamA || !teamB) return null;
-
-                           const isLive = fix.status === 'live';
-                           const isFinished = fix.status === 'finished';
-
-                           return (
-                               <div key={fix.id} className={`bg-black/30 border ${isLive ? 'border-red-500/50 shadow-[0_0_20px_rgba(239,68,68,0.2)]' : 'border-white/10'} rounded-lg p-4 flex flex-col md:flex-row items-center justify-between gap-4 group transition hover:bg-white/5`}>
-                                   <div className="flex items-center gap-4 w-full md:w-1/3">
-                                       <div className="text-center w-12 shrink-0">
-                                           <div className="text-xs font-bold text-slate-500 uppercase">{new Date(fix.date).getDate()}</div>
-                                           <div className="text-[10px] font-black text-slate-600 uppercase">{new Date(fix.date).toLocaleString('es-ES', { month: 'short' })}</div>
-                                       </div>
-                                       <div className="flex flex-col">
-                                           <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">{fix.group}</span>
-                                           <div className="flex items-center gap-2">
-                                               {isLive && <span className="bg-red-600 text-white text-[9px] px-1.5 py-0.5 rounded font-black uppercase inline-block animate-pulse mt-1">EN VIVO</span>}
-                                               {isFinished && <span className="bg-slate-700 text-white text-[9px] px-1.5 py-0.5 rounded font-black uppercase inline-block mt-1">FINAL</span>}
-                                           </div>
-                                       </div>
-                                   </div>
-
-                                   <div className="flex items-center justify-center gap-4 w-full md:w-1/3">
-                                       <div className={`flex items-center justify-end w-1/3 gap-2 ${fix.winnerId === teamA.id ? 'text-yellow-400' : 'text-white'}`}>
-                                           <span className="font-bold uppercase text-sm md:text-base text-right max-w-[100px] truncate">{teamA.name}</span>
-                                           {teamA.logoUrl && <img src={teamA.logoUrl} className="w-8 h-8 object-contain shrink-0" />}
-                                       </div>
-                                       <span className="text-white/50 font-black italic">VS</span>
-                                       <div className={`flex items-center justify-start w-1/3 gap-2 ${fix.winnerId === teamB.id ? 'text-yellow-400' : 'text-white'}`}>
-                                           {teamB.logoUrl && <img src={teamB.logoUrl} className="w-8 h-8 object-contain shrink-0" />}
-                                           <span className="font-bold uppercase text-sm md:text-base max-w-[100px] truncate">{teamB.name}</span>
-                                       </div>
-                                   </div>
-                                    <div className="w-full md:w-1/3 flex justify-end gap-2 text-right">
-                                        <span className="text-xl font-black font-mono">{isLive || isFinished ? fix.resultString || '0-0' : '-'}</span>
-                                    </div>
-                               </div>
-                           );
-                       })}
-                     </div>
+                     renderGroupedFixtureView(activeTournament, 'fixture')
                  )}
               </div>
           </div>
@@ -3713,6 +4087,12 @@ export const App: React.FC = () => {
                           </div>
                       </div>
 
+                      {editTourneyData.format === 'GROUPS' && (
+                          <div className="bg-cyan-950/40 border border-vnl-accent/30 rounded-lg px-3 py-2.5 text-xs text-cyan-200 font-bold">
+                              {formatGroupPreview(activeTournament?.teams.length || 0)}
+                          </div>
+                      )}
+
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                           <div className="min-w-0">
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Inicio</label>
@@ -3728,9 +4108,19 @@ export const App: React.FC = () => {
                           ⚠️ Advertencia: Cambiar el formato o las fechas regenerará todo el fixture y borrará los resultados existentes.
                       </div>
 
-                      <button onClick={handleUpdateTournament} disabled={loading} className="w-full bg-vnl-accent hover:bg-cyan-400 text-black font-black py-3.5 rounded-xl uppercase tracking-widest text-xs shadow-lg transition mt-4 flex items-center justify-center gap-2 min-h-[44px]">
+                      <button onClick={() => handleUpdateTournament(false)} disabled={loading} className="w-full bg-vnl-accent hover:bg-cyan-400 text-black font-black py-3.5 rounded-xl uppercase tracking-widest text-xs shadow-lg transition mt-4 flex items-center justify-center gap-2 min-h-[44px]">
                           {loading ? 'Actualizando...' : 'Guardar Cambios'}
                       </button>
+                      {editTourneyData.format === 'GROUPS' && (
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateTournament(true)}
+                            disabled={loading}
+                            className="w-full bg-cyan-950/60 hover:bg-cyan-900/70 text-cyan-200 border border-vnl-accent/40 font-black py-3 rounded-xl uppercase tracking-widest text-[11px] transition min-h-[42px]"
+                          >
+                            Regenerar Fixture por Grupos
+                          </button>
+                      )}
                       <button onClick={() => setShowEditTourneyModal(false)} className="w-full text-slate-400 text-xs font-bold uppercase tracking-widest hover:text-white transition py-2.5 min-h-[40px]">Cancelar</button>
                   </div>
               </div>
@@ -3821,6 +4211,11 @@ export const App: React.FC = () => {
                               </select>
                           </div>
                       </div>
+                      {newTourneyData.format === 'GROUPS' && (
+                          <div className="bg-cyan-950/40 border border-vnl-accent/30 rounded-lg px-3 py-2.5 text-xs text-cyan-200 font-bold">
+                              {formatGroupPreview(selectedTeamIds.length)}
+                          </div>
+                      )}
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                           <div className="min-w-0">
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Inicio</label>
