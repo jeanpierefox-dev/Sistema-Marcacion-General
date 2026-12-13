@@ -145,10 +145,12 @@ async function startServer() {
 
   // Persistent disk backup for server restarts + in-memory appStateRooms
   const STATE_CACHE_FILE = path.join("/tmp", "jsport_app_state_cache.json");
-  const appStateRooms: Record<string, { data: any; updatedAt: number; clientId?: string }> = {};
+  const appStateRooms: Record<string, { data: any; updatedAt: number; seq: number; clientId?: string }> = {};
+  const appStateSeq: Record<string, number> = {};
+  const lastLocalRoomWriteAt: Record<string, number> = {};
   const appStateSse: Record<string, Set<express.Response>> = {};
   const lastHydrateCheck: Record<string, number> = {};
-  const hydratingRooms = new Map<string, Promise<{ data: any; updatedAt: number; clientId?: string } | null>>();
+  const hydratingRooms = new Map<string, Promise<{ data: any; updatedAt: number; seq: number; clientId?: string } | null>>();
   const varChallengeClips: Record<string, { challenge: any; updatedAt: number }> = {};
   const varChallengeLiveFrames: Record<string, { frameDataUrl: string; updatedAt: number }> = {};
   const varHighlightVideos: Record<
@@ -170,9 +172,12 @@ async function startServer() {
       if (parsedCache && typeof parsedCache === "object") {
         for (const [k, v] of Object.entries<any>(parsedCache)) {
           if (v && typeof v === "object" && "data" in v) {
+            const loadedSeq = Number(v.seq) || 1;
+            appStateSeq[k] = loadedSeq;
             appStateRooms[k] = {
               data: v.data,
               updatedAt: Number(v.updatedAt) || Date.now(),
+              seq: loadedSeq,
               clientId: v.clientId,
             };
             state[k] = v.data;
@@ -196,11 +201,16 @@ async function startServer() {
   const hydrateAppStateRoom = async (
     key: string,
     allowRefresh = false
-  ): Promise<{ data: any; updatedAt: number; clientId?: string } | null> => {
+  ): Promise<{ data: any; updatedAt: number; seq: number; clientId?: string } | null> => {
     if (!key) return null;
     const existing = appStateRooms[key];
     const now = Date.now();
     const lastCheck = lastHydrateCheck[key] || 0;
+    const lastWrite = lastLocalRoomWriteAt[key] || 0;
+    // Never overwrite a very recent live button press with an in-flight/older Firestore read
+    if (existing && now - lastWrite < 4500) {
+      return existing;
+    }
     if (existing && (!allowRefresh || now - lastCheck < 15000)) {
       return existing;
     }
@@ -213,8 +223,13 @@ async function startServer() {
         const remote = await readFirestoreAppStateWithMeta(key);
         if (remote && remote.data !== undefined) {
           const current = appStateRooms[key];
+          if (Date.now() - (lastLocalRoomWriteAt[key] || 0) < 4500 && current) {
+            return current;
+          }
           if (!current || remote.updatedAtMs > current.updatedAt) {
-            const entry = { data: remote.data, updatedAt: remote.updatedAtMs };
+            const seq = (appStateSeq[key] || 0) + 1;
+            appStateSeq[key] = seq;
+            const entry = { data: remote.data, updatedAt: remote.updatedAtMs, seq };
             appStateRooms[key] = entry;
             state[key] = entry.data;
             schedulePersistCache();
@@ -236,6 +251,7 @@ async function startServer() {
               path: key,
               data: entry.data,
               updatedAt: entry.updatedAt,
+              seq,
             });
             wss.clients.forEach((client) => {
               if (client.readyState === WebSocket.OPEN) {
@@ -266,15 +282,20 @@ async function startServer() {
     const key = String(rawKey || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
     if (!key) return null;
     const prevTs = appStateRooms[key]?.updatedAt || 0;
-    const updatedAt = Math.max(Date.now(), prevTs + 1);
+    const nowWall = Date.now();
+    const updatedAt = Math.max(nowWall, prevTs + 1);
+    const seq = (appStateSeq[key] || 0) + 1;
+    appStateSeq[key] = seq;
     const entry = {
       data: data ?? null,
       updatedAt,
+      seq,
       ...(clientId ? { clientId: String(clientId).slice(0, 48) } : {}),
     };
     appStateRooms[key] = entry;
     state[key] = entry.data;
-    lastHydrateCheck[key] = Date.now();
+    lastHydrateCheck[key] = nowWall;
+    lastLocalRoomWriteAt[key] = nowWall;
     schedulePersistCache();
 
     const clients = appStateSse[key];
@@ -294,6 +315,7 @@ async function startServer() {
       path: key,
       data: entry.data,
       updatedAt,
+      seq,
       clientId: entry.clientId,
     });
     wss.clients.forEach((client) => {
@@ -347,7 +369,7 @@ async function startServer() {
         } else if ((parsed.type === 'UPDATE' || parsed.type === 'STATE_SYNC') && parsed.path) {
           const updated = updateAppStateRoom(parsed.path, parsed.data, parsed.clientId, ws);
           if (updated && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'STATE_ACK', path: parsed.path, updatedAt: updated.updatedAt }));
+            ws.send(JSON.stringify({ type: 'STATE_ACK', path: parsed.path, updatedAt: updated.updatedAt, seq: updated.seq }));
           }
         } else if (parsed.type === 'SYNC_SCORE' && parsed.code && parsed.data) {
           const cleanCode = normalizeRoomCode(parsed.code);
@@ -680,7 +702,7 @@ async function startServer() {
     const key = String(req.params.path || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
     if (!key) return res.status(400).json({ error: "Invalid path" });
     const entry = updateAppStateRoom(key, req.body?.data ?? null, req.body?.clientId);
-    res.json({ ok: true, updatedAt: entry?.updatedAt || Date.now() });
+    res.json({ ok: true, updatedAt: entry?.updatedAt || Date.now(), seq: entry?.seq || 0 });
   });
 
   app.get("/api/sync/score", async (req, res) => {

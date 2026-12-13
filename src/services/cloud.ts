@@ -230,6 +230,8 @@ type AppStateEvent = {
   path: string;
   data: any;
   updatedAt: number;
+  seq?: number;
+  origin?: string;
   clientId?: string;
   source: 'ws' | 'sse' | 'poll' | 'broadcast';
 };
@@ -240,7 +242,20 @@ let appWsConnected = false;
 let appWsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let appWsPingTimer: ReturnType<typeof setInterval> | null = null;
 let appWsIntentional = false;
+let sharedWs: WebSocket | null = null;
+let sharedWsConnected = false;
+let sharedWsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let sharedWsPingTimer: ReturnType<typeof setInterval> | null = null;
 let sharedBridgeReachable: boolean | null = null;
+
+const getLocalOriginKey = (): string =>
+  typeof window !== 'undefined' ? window.location.origin : 'local';
+
+const getSharedOriginUrl = (): string => {
+  if (typeof window === 'undefined') return '';
+  if (!window.location.hostname.startsWith('ais-dev-')) return '';
+  return window.location.origin.replace('://ais-dev-', '://ais-pre-');
+};
 
 export const getRelayOriginsForAppState = (): string[] => {
   if (typeof window === 'undefined') return [];
@@ -353,10 +368,13 @@ export const getHighlightVideoUrl = (matchId: string, highlightId?: string): str
 };
 
 if (typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-')) {
-  const shared = window.location.origin.replace('://ais-dev-', '://ais-pre-');
+  const shared = getSharedOriginUrl();
   fetch(`${shared}/api/health`, { cache: 'no-store' })
     .then((r) => {
       sharedBridgeReachable = Boolean(r.ok);
+      if (sharedBridgeReachable && wsStateListeners.size > 0) {
+        ensureSharedBridgeWebSocket();
+      }
     })
     .catch(() => {
       sharedBridgeReachable = false;
@@ -373,71 +391,80 @@ const dispatchWsStateEvent = (ev: AppStateEvent) => {
   });
 };
 
-const ensureAppStateWebSocket = () => {
-  if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
-  if (appWs && (appWs.readyState === WebSocket.OPEN || appWs.readyState === WebSocket.CONNECTING)) return;
-
-  try {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-    appWs = ws;
-
-    ws.onopen = () => {
-      appWsConnected = true;
-      try {
-        ws.send(JSON.stringify({ type: 'SYNC_REQUEST' }));
-      } catch {}
+const attachAppStateSocketHandlers = (
+  ws: WebSocket,
+  originKey: string,
+  isPrimary: boolean
+) => {
+  ws.onopen = () => {
+    if (isPrimary) appWsConnected = true;
+    else sharedWsConnected = true;
+    try {
+      ws.send(JSON.stringify({ type: 'SYNC_REQUEST' }));
+    } catch {}
+    const ping = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'PING' }));
+        } catch {}
+      }
+    }, 20000);
+    if (isPrimary) {
       if (appWsPingTimer) clearInterval(appWsPingTimer);
-      appWsPingTimer = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          try {
-            ws.send(JSON.stringify({ type: 'PING' }));
-          } catch {}
-        }
-      }, 20000);
-    };
+      appWsPingTimer = ping;
+    } else {
+      if (sharedWsPingTimer) clearInterval(sharedWsPingTimer);
+      sharedWsPingTimer = ping;
+    }
+  };
 
-    ws.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(String(event.data));
-        if (msg?.type === 'INIT') {
-          if (msg.rooms && typeof msg.rooms === 'object') {
-            Object.entries<any>(msg.rooms).forEach(([k, entry]) => {
-              if (entry && 'data' in entry) {
-                dispatchWsStateEvent({
-                  path: k,
-                  data: entry.data ?? null,
-                  updatedAt: Number(entry.updatedAt) || Date.now(),
-                  clientId: entry.clientId,
-                  source: 'ws',
-                });
-              }
-            });
-          } else if (msg.data && typeof msg.data === 'object') {
-            Object.entries<any>(msg.data).forEach(([k, val]) => {
-              if (val !== undefined && !(Array.isArray(val) && val.length === 0)) {
-                dispatchWsStateEvent({
-                  path: k,
-                  data: val ?? null,
-                  updatedAt: Date.now(),
-                  source: 'ws',
-                });
-              }
-            });
-          }
-        } else if ((msg?.type === 'STATE_SYNC' || msg?.type === 'UPDATE') && msg.path) {
-          dispatchWsStateEvent({
-            path: String(msg.path),
-            data: msg.data ?? null,
-            updatedAt: Number(msg.updatedAt) || Date.now(),
-            clientId: msg.clientId,
-            source: 'ws',
+  ws.onmessage = (event) => {
+    try {
+      const msg = JSON.parse(String(event.data));
+      if (msg?.type === 'INIT') {
+        if (msg.rooms && typeof msg.rooms === 'object') {
+          Object.entries<any>(msg.rooms).forEach(([k, entry]) => {
+            if (entry && 'data' in entry) {
+              dispatchWsStateEvent({
+                path: k,
+                data: entry.data ?? null,
+                updatedAt: Number(entry.updatedAt) || 0,
+                seq: Number(entry.seq) || 0,
+                origin: originKey,
+                clientId: entry.clientId,
+                source: 'ws',
+              });
+            }
+          });
+        } else if (msg.data && typeof msg.data === 'object') {
+          Object.entries<any>(msg.data).forEach(([k, val]) => {
+            if (val !== undefined && !(Array.isArray(val) && val.length === 0)) {
+              dispatchWsStateEvent({
+                path: k,
+                data: val ?? null,
+                updatedAt: Date.now(),
+                origin: originKey,
+                source: 'ws',
+              });
+            }
           });
         }
-      } catch {}
-    };
+      } else if ((msg?.type === 'STATE_SYNC' || msg?.type === 'UPDATE') && msg.path) {
+        dispatchWsStateEvent({
+          path: String(msg.path),
+          data: msg.data ?? null,
+          updatedAt: Number(msg.updatedAt) || 0,
+          seq: Number(msg.seq) || 0,
+          origin: originKey,
+          clientId: msg.clientId,
+          source: 'ws',
+        });
+      }
+    } catch {}
+  };
 
-    ws.onclose = () => {
+  ws.onclose = () => {
+    if (isPrimary) {
       appWsConnected = false;
       if (appWs === ws) appWs = null;
       if (appWsPingTimer) {
@@ -446,25 +473,67 @@ const ensureAppStateWebSocket = () => {
       }
       if (!appWsIntentional && wsStateListeners.size > 0) {
         if (appWsReconnectTimer) clearTimeout(appWsReconnectTimer);
-        appWsReconnectTimer = setTimeout(ensureAppStateWebSocket, 1800);
+        appWsReconnectTimer = setTimeout(ensureAppStateWebSocket, 1400);
       }
-    };
+    } else {
+      sharedWsConnected = false;
+      if (sharedWs === ws) sharedWs = null;
+      if (sharedWsPingTimer) {
+        clearInterval(sharedWsPingTimer);
+        sharedWsPingTimer = null;
+      }
+      if (!appWsIntentional && wsStateListeners.size > 0 && sharedBridgeReachable === true) {
+        if (sharedWsReconnectTimer) clearTimeout(sharedWsReconnectTimer);
+        sharedWsReconnectTimer = setTimeout(ensureSharedBridgeWebSocket, 2200);
+      }
+    }
+  };
 
-    ws.onerror = () => {
-      appWsConnected = false;
-    };
+  ws.onerror = () => {
+    if (isPrimary) appWsConnected = false;
+    else sharedWsConnected = false;
+  };
+};
+
+const ensureSharedBridgeWebSocket = () => {
+  if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+  const sharedOrigin = getSharedOriginUrl();
+  if (!sharedOrigin || sharedBridgeReachable !== true) return;
+  if (sharedWs && (sharedWs.readyState === WebSocket.OPEN || sharedWs.readyState === WebSocket.CONNECTING)) return;
+  try {
+    const wsUrl = sharedOrigin.replace(/^http/, 'ws') + '/ws';
+    const ws = new WebSocket(wsUrl);
+    sharedWs = ws;
+    attachAppStateSocketHandlers(ws, sharedOrigin, false);
   } catch {}
+};
+
+const ensureAppStateWebSocket = () => {
+  if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+  if (!appWs || (appWs.readyState !== WebSocket.OPEN && appWs.readyState !== WebSocket.CONNECTING)) {
+    try {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      appWs = ws;
+      attachAppStateSocketHandlers(ws, getLocalOriginKey(), true);
+    } catch {}
+  }
+  if (sharedBridgeReachable === true) {
+    ensureSharedBridgeWebSocket();
+  }
 };
 
 if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && wsStateListeners.size > 0) {
       ensureAppStateWebSocket();
-      if (appWs && appWs.readyState === WebSocket.OPEN) {
-        try {
-          appWs.send(JSON.stringify({ type: 'SYNC_REQUEST' }));
-        } catch {}
-      }
+      [appWs, sharedWs].forEach((ws) => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'SYNC_REQUEST' }));
+          } catch {}
+        }
+      });
     }
   });
 }
@@ -475,14 +544,21 @@ const lastLocalPushWallTs: Record<string, number> = {};
 export const syncData = <T>(path: string, onData: (data: T | null) => void): (() => void) => {
   let active = true;
   let lastAcceptedTs = 0;
+  let lastFirestoreTs = 0;
+  let lastLiveWsWallTs = 0;
+  const lastSeqByOrigin: Record<string, number> = {};
+  const lastTsByOrigin: Record<string, number> = {};
   let lastDeliveredSerialized = '';
   const safePath = path.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  const localOriginKey = getLocalOriginKey();
 
   const deliverValue = (
     data: any,
     opts: {
       source: 'cache' | 'ws' | 'sse' | 'poll' | 'broadcast' | 'firestore';
       serverTs?: number;
+      serverSeq?: number;
+      origin?: string;
       firestoreMs?: number;
       clientId?: string;
     }
@@ -494,13 +570,33 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
     const serialized = JSON.stringify(normalized);
 
     if (opts.source === 'ws' || opts.source === 'sse' || opts.source === 'poll') {
+      const originKey = opts.origin || localOriginKey;
+      const isCrossOrigin = originKey !== localOriginKey;
+      const incomingSeq = Number(opts.serverSeq || 0);
       const incomingTs = Number(opts.serverTs || 0);
-      // Reject snapshots strictly older than the latest accepted state from ANY source (including Firestore)
-      if (incomingTs > 0 && lastAcceptedTs > 0 && incomingTs < lastAcceptedTs - 1500) return;
+      const prevOriginSeq = lastSeqByOrigin[originKey] || 0;
+      const prevOriginTs = lastTsByOrigin[originKey] || 0;
+
+      // Within the same server origin, rely on monotonic seq (immune to device clock skew)
+      if (incomingSeq > 0 && prevOriginSeq > 0 && incomingSeq < prevOriginSeq) return;
+      if (incomingSeq === 0 && incomingTs > 0 && prevOriginTs > 0 && incomingTs < prevOriginTs) return;
+
+      // Avoid a slightly delayed cross-origin poll reverting a button pressed just moments ago on this tab
+      if (isCrossOrigin && opts.source === 'poll' && Date.now() - (lastLocalPushWallTs[path] || 0) < 2000) {
+        return;
+      }
+
+      if (incomingSeq > prevOriginSeq) lastSeqByOrigin[originKey] = incomingSeq;
+      if (incomingTs > prevOriginTs) lastTsByOrigin[originKey] = incomingTs;
       if (incomingTs > lastAcceptedTs) lastAcceptedTs = incomingTs;
+      if (opts.source === 'ws' || opts.source === 'sse') {
+        lastLiveWsWallTs = Date.now();
+      }
+
       if (serialized === lastDeliveredSerialized) return;
       lastDeliveredSerialized = serialized;
-      lastPushedSerialized[path] = serialized;
+      // Clear local push dedup so if this tab later clicks back to a prior state, it always pushes
+      delete lastPushedSerialized[path];
       saveLocalAppState(path, normalized, incomingTs || Date.now());
       onData(normalized as T | null);
       return;
@@ -508,25 +604,29 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
 
     if (opts.source === 'broadcast') {
       if (serialized === lastDeliveredSerialized) return;
-      const now = Date.now();
-      if (now > lastAcceptedTs) lastAcceptedTs = now;
+      // Do NOT mix local client Date.now() into server timestamp trackers
       lastDeliveredSerialized = serialized;
-      lastPushedSerialized[path] = serialized;
-      saveLocalAppState(path, normalized, now);
+      delete lastPushedSerialized[path];
+      saveLocalAppState(path, normalized, Date.now());
       onData(normalized as T | null);
       return;
     }
 
     if (opts.source === 'firestore') {
       const docMs = Number(opts.firestoreMs || 0);
-      // Reject Firestore snapshots strictly older than the latest accepted state from WS/server
-      if (docMs > 0 && lastAcceptedTs > 0 && docMs < lastAcceptedTs - 1500) return;
       // Avoid overwriting an immediate local mutation before our debounced write finishes
-      if (Date.now() - (lastLocalPushWallTs[path] || 0) < 2500) return;
+      if (Date.now() - (lastLocalPushWallTs[path] || 0) < 3000) return;
+      // Reject strictly older Firestore snapshots
+      if (docMs > 0 && lastFirestoreTs > 0 && docMs < lastFirestoreTs) return;
+      // When live WebSocket/SSE sync is actively delivering, only accept strictly newer Firestore docs
+      if (Date.now() - lastLiveWsWallTs < 8000 && docMs > 0 && lastAcceptedTs > 0 && docMs < lastAcceptedTs - 500) {
+        return;
+      }
+      if (docMs > lastFirestoreTs) lastFirestoreTs = docMs;
       if (docMs > lastAcceptedTs) lastAcceptedTs = docMs;
       if (serialized === lastDeliveredSerialized) return;
       lastDeliveredSerialized = serialized;
-      lastPushedSerialized[path] = serialized;
+      delete lastPushedSerialized[path];
       saveLocalAppState(path, normalized, docMs || Date.now());
       onData(normalized as T | null);
     }
@@ -560,6 +660,8 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
     deliverValue(ev.data, {
       source: ev.source,
       serverTs: ev.updatedAt,
+      serverSeq: ev.seq,
+      origin: ev.origin,
       clientId: ev.clientId,
     });
   };
@@ -582,6 +684,8 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
           deliverValue(parsed?.data ?? null, {
             source: 'sse',
             serverTs: Number(parsed?.updatedAt) || 0,
+            serverSeq: Number(parsed?.seq) || 0,
+            origin: localOriginKey,
             clientId: parsed?.clientId,
           });
         } catch {}
@@ -589,7 +693,7 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
     }
   } catch {}
 
-  // 4. Initial HTTP pull + smart backup poll only if WebSocket is closed or cross-origin bridge is active
+  // 4. Initial HTTP pull + smart backup poll if WebSocket is closed or cross-origin bridge WS isn't open
   const fetchRelayState = () => {
     if (!active || !safePath || typeof fetch === 'undefined') return;
     getRelayOriginsForAppState().forEach((origin) => {
@@ -600,6 +704,8 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
             deliverValue(entry.data ?? null, {
               source: 'poll',
               serverTs: Number(entry.updatedAt) || 0,
+              serverSeq: Number(entry.seq) || 0,
+              origin,
               clientId: entry.clientId,
             });
           }
@@ -610,10 +716,10 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
   fetchRelayState();
   const backupPollTimer = setInterval(() => {
     const isDevPreview = typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-');
-    if (!appWsConnected || (isDevPreview && sharedBridgeReachable === true)) {
+    if (!appWsConnected || (isDevPreview && sharedBridgeReachable === true && !sharedWsConnected)) {
       fetchRelayState();
     }
-  }, 2500);
+  }, 1200);
 
   // 5. Cloud Firestore live snapshot listener
   try {
@@ -788,21 +894,22 @@ export const pushData = async (path: string, data: any): Promise<void> => {
 
   const safePath = path.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
 
-  // 2. Instant WebSocket push (<50ms) across connected devices
+  // 2. Instant WebSocket push (<50ms) across connected devices (local + shared ais-pre bridge)
   if (safePath) {
     ensureAppStateWebSocket();
-    if (appWs && appWs.readyState === WebSocket.OPEN) {
-      try {
-        appWs.send(
-          JSON.stringify({
-            type: 'UPDATE',
-            path: safePath,
-            data: cleanData,
-            clientId: TAB_CLIENT_ID,
-          })
-        );
-      } catch {}
-    }
+    const wsMsg = JSON.stringify({
+      type: 'UPDATE',
+      path: safePath,
+      data: cleanData,
+      clientId: TAB_CLIENT_ID,
+    });
+    [appWs, sharedWs].forEach((ws) => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(wsMsg);
+        } catch {}
+      }
+    });
   }
 
   // 3. HTTP server relay push (ensures persistence on server + SSE + cross-origin ais-pre bridge)

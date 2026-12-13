@@ -316,6 +316,7 @@ export const App: React.FC = () => {
       });
       const unsubLive = syncData<LiveMatchState | null>('liveMatch', (val) => {
           if (!val) {
+              liveMatchRef.current = null;
               setLiveMatch(null);
               return;
           }
@@ -340,7 +341,7 @@ export const App: React.FC = () => {
                   },
               };
           }
-          setLiveMatch({
+          const nextState: LiveMatchState = {
               ...val,
               ...(resolvedTvSettings ? { tvSettings: resolvedTvSettings } : {}),
               rotationA: normalizeArray<Player>(val.rotationA),
@@ -348,7 +349,9 @@ export const App: React.FC = () => {
               benchA: normalizeArray<Player>(val.benchA),
               benchB: normalizeArray<Player>(val.benchB),
               sets: normalizeArray<MatchSet>(val.sets),
-          });
+          };
+          liveMatchRef.current = nextState;
+          setLiveMatch(nextState);
       });
       return () => { unsubUsers(); unsubTeams(); unsubTourneys(); unsubLive(); };
   }, [isCloudConnected]);
@@ -1000,8 +1003,7 @@ export const App: React.FC = () => {
   };
 
   const handleSetServe = (teamId: string) => {
-      if (!liveMatch) return;
-      updateLiveMatch({ ...liveMatch, servingTeamId: teamId });
+      updateLiveMatch(prev => prev ? { ...prev, servingTeamId: teamId } : null);
   };
 
   // --- NEW SET MANAGEMENT SYSTEM ---
@@ -1486,17 +1488,18 @@ export const App: React.FC = () => {
           nextMode = nextState ? (liveMatch.tvSettings?.showRotationMode || 'both') : null;
       }
 
-      const updated = { 
-        ...liveMatch, 
-        showRotation: nextState,
-        tvSettings: {
-          ...(liveMatch.tvSettings || { style: 'horizontal' }),
-          showRotationMode: nextMode,
-          showFormations: nextState
-        }
-      };
-      setLiveMatch(updated);
-      pushData('liveMatch', updated);
+      updateLiveMatch(prev => {
+        if (!prev) return null;
+        return {
+          ...prev,
+          showRotation: nextState,
+          tvSettings: {
+            ...(prev.tvSettings || { style: 'horizontal' }),
+            showRotationMode: nextMode,
+            showFormations: nextState
+          }
+        };
+      });
   };
 
 
