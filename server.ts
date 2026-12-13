@@ -485,7 +485,7 @@ async function startServer() {
           };
           varCameraRooms[matchKey][parsed.camId] = camEntry;
           wss.clients.forEach((client) => {
-            if (client !== ws && client.readyState === WebSocket.OPEN) {
+            if (client !== ws && client.readyState === WebSocket.OPEN && client.bufferedAmount < 512 * 1024) {
               client.send(JSON.stringify({ type: 'VAR_FRAME', matchId: matchKey, ...camEntry, camera: camEntry }));
             }
           });
@@ -1139,6 +1139,14 @@ async function startServer() {
       updatedAt: Date.now(),
     };
     varCameraRooms[matchKey][camId] = camEntry;
+    if (camEntry.frameDataUrl) {
+      const wsMsg = JSON.stringify({ type: 'VAR_FRAME', matchId: matchKey, ...camEntry, camera: camEntry });
+      wss.clients.forEach((client) => {
+        if (client.readyState === WebSocket.OPEN && client.bufferedAmount < 512 * 1024) {
+          try { client.send(wsMsg); } catch {}
+        }
+      });
+    }
     const cameras = pruneVarRoom(matchKey);
     res.json({ ok: true, matchId: matchKey, count: cameras.length });
   });

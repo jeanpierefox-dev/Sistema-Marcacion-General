@@ -291,9 +291,9 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       {
         video: {
           facingMode: preferredFacing,
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-          frameRate: { ideal: 30 },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 30, max: 30 },
         },
         audio: false,
       },
@@ -485,7 +485,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         }
         ctx.clearRect(0, 0, cw, ch);
         ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
+        ctx.imageSmoothingQuality = 'medium';
         ctx.drawImage(videoEl, 0, 0, vw, vh, 0, 0, cw, ch);
         return canvas.toDataURL('image/jpeg', quality);
       } catch {
@@ -493,9 +493,10 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       }
     };
 
-    const captureFrame = (): string => captureNativeFrame(captureCanvas, captureCtx, 1920, 0.92);
+    // Frames rápidos para tiempo real (<55 KB por cuadro, ~10x más rápido desde celular)
+    const captureFrame = (): string => captureNativeFrame(captureCanvas, captureCtx, 854, 0.68);
 
-    const captureRelayThumbFrame = (): string => captureNativeFrame(cloudCanvas, cloudCtx, 1080, 0.8);
+    const captureRelayThumbFrame = (): string => captureNativeFrame(cloudCanvas, cloudCtx, 640, 0.56);
 
     const applyResolvedInfo = (info: ResolvedCodeInfo) => {
       if (!info.found) return;
@@ -587,7 +588,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         ws.onclose = () => {
           if (!stoppedRef.current) {
             if (wsRetryTimerRef.current) clearTimeout(wsRetryTimerRef.current);
-            wsRetryTimerRef.current = setTimeout(openWebSocket, 2500);
+            wsRetryTimerRef.current = setTimeout(openWebSocket, 900);
           }
         };
       } catch {}
@@ -644,82 +645,104 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       return Array.from(targets);
     };
 
-    // CANAL 1 y 2: WebSocket /ws + PeerJS DataChannel + HTTP Relay + BroadcastChannel
+    // CANAL 1 y 2: WebRTC MediaCall (30fps) > WebSocket /ws & DataChannel (~11fps sin bloqueo) > HTTP Relay respaldo
+    let lastHttpKeepAliveAt = 0;
     const sendRelayFrame = async () => {
-      if (stoppedRef.current || postInFlight) return;
-      postInFlight = true;
-      try {
-        // Si aún no resolvemos o no tenemos canal P2P activo, reconsultar periódicamente código y hostPeerIds
-        const now = Date.now();
-        if (
-          cleanCode &&
-          (!codeConfirmed || resolvedHostPeerIdsRef.current.length === 0 || !p2pConnectedRef.current) &&
-          now - lastResolveCheck > 2800
-        ) {
-          lastResolveCheck = now;
-          resolveCodeFromServer(cleanCode)
-            .then((info) => {
-              if (!stoppedRef.current && info.found) {
-                applyResolvedInfo(info);
-              }
-            })
-            .catch(() => {});
-        }
+      if (stoppedRef.current) return;
+      const now = Date.now();
+      const wsOpen = Boolean(wsRef.current && wsRef.current.readyState === WebSocket.OPEN);
+      const openConns = dataConnsRef.current.filter((conn) => conn && conn.open);
+      const hasActiveMediaCall = mediaCallsRef.current.some((mc) => {
+        const ice = mc?.peerConnection?.iceConnectionState;
+        return ice === 'connected' || ice === 'completed';
+      });
+      p2pConnectedRef.current = openConns.length > 0 || hasActiveMediaCall;
 
-        const frameDataUrl = captureFrame();
-        const bodyPayload = {
-          camId,
-          camCode: cleanCode || undefined,
-          sectionId: resolvedSection || 'attack',
-          label: resolvedLabel || 'Cámara Celular VAR',
-          frameDataUrl,
-          updatedAt: now,
-        };
+      // Si WebRTC video directo (30fps) ya está activo, solo enviar latido ligero cada 2.5s para no saturar subida del celular
+      if (hasActiveMediaCall && now - lastHttpKeepAliveAt < 2500) {
+        return;
+      }
 
-        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          try {
-            wsRef.current.send(JSON.stringify({ type: 'VAR_FRAME', matchId: matchKey, ...bodyPayload }));
-            relayConnectedRef.current = true;
-            if (statusRef.current !== 'streaming') {
-              setStatusSafe('streaming');
-              setErrorMessage('');
+      // Evitar acumulación de frames viejos si el WebSocket está temporalmente congestionado
+      if (wsOpen && wsRef.current && wsRef.current.bufferedAmount > 256 * 1024) {
+        return;
+      }
+
+      if (
+        cleanCode &&
+        (!codeConfirmed || resolvedHostPeerIdsRef.current.length === 0 || !p2pConnectedRef.current) &&
+        now - lastResolveCheck > 2800
+      ) {
+        lastResolveCheck = now;
+        resolveCodeFromServer(cleanCode)
+          .then((info) => {
+            if (!stoppedRef.current && info.found) {
+              applyResolvedInfo(info);
             }
-          } catch {}
-        }
+          })
+          .catch(() => {});
+      }
 
-        const openConns = dataConnsRef.current.filter((conn) => conn && conn.open);
-        const hasActiveMediaCall = mediaCallsRef.current.some((mc) => {
-          const ice = mc?.peerConnection?.iceConnectionState;
-          return ice === 'connected' || ice === 'completed';
-        });
-        p2pConnectedRef.current = openConns.length > 0 || hasActiveMediaCall;
-        openConns.forEach((conn) => {
-          try {
-            conn.send({ type: 'VAR_FRAME', ...bodyPayload });
-          } catch {}
-        });
-        if (p2pConnectedRef.current && statusRef.current !== 'streaming') {
-          setStatusSafe('streaming');
-          setErrorMessage('');
-        }
+      const frameDataUrl = hasActiveMediaCall ? captureRelayThumbFrame() : captureFrame();
+      if (!frameDataUrl) return;
 
+      const bodyPayload = {
+        camId,
+        camCode: cleanCode || undefined,
+        sectionId: resolvedSection || 'attack',
+        label: resolvedLabel || 'Cámara Celular VAR',
+        frameDataUrl,
+        updatedAt: now,
+      };
+
+      if (wsOpen && wsRef.current) {
         try {
-          if (typeof BroadcastChannel !== 'undefined') {
-            const ch = new BroadcastChannel(`jsport_var_${matchKey}`);
-            ch.postMessage({ type: 'VAR_FRAME', ...bodyPayload });
-            ch.close();
-            if (cleanCode) {
-              const chCodes = new BroadcastChannel('jsport_var_codes');
-              chCodes.postMessage({ type: 'VAR_FRAME', ...bodyPayload });
-              chCodes.close();
-            }
+          wsRef.current.send(JSON.stringify({ type: 'VAR_FRAME', matchId: matchKey, ...bodyPayload }));
+          relayConnectedRef.current = true;
+          if (statusRef.current !== 'streaming') {
+            setStatusSafe('streaming');
+            setErrorMessage('');
           }
         } catch {}
+      }
 
+      openConns.forEach((conn) => {
+        try {
+          conn.send({ type: 'VAR_FRAME', ...bodyPayload });
+        } catch {}
+      });
+      if (p2pConnectedRef.current && statusRef.current !== 'streaming') {
+        setStatusSafe('streaming');
+        setErrorMessage('');
+      }
+
+      try {
+        if (typeof BroadcastChannel !== 'undefined') {
+          const ch = new BroadcastChannel(`jsport_var_${matchKey}`);
+          ch.postMessage({ type: 'VAR_FRAME', ...bodyPayload });
+          ch.close();
+          if (cleanCode) {
+            const chCodes = new BroadcastChannel('jsport_var_codes');
+            chCodes.postMessage({ type: 'VAR_FRAME', ...bodyPayload });
+            chCodes.close();
+          }
+        }
+      } catch {}
+
+      // Cuando WS o P2P ya están abiertos, no bloquear cada cuadro con HTTP POST; solo enviar respaldo cada 1.8s
+      const hasFastLiveChannel = wsOpen || openConns.length > 0 || hasActiveMediaCall;
+      if (hasFastLiveChannel && now - lastHttpKeepAliveAt < 1800) {
+        return;
+      }
+      if (postInFlight) return;
+      postInFlight = true;
+      lastHttpKeepAliveAt = now;
+
+      try {
         const results = await Promise.all(
           relayOrigins.map((origin) => {
             const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-            const timer = controller ? setTimeout(() => controller.abort(), 2400) : null;
+            const timer = controller ? setTimeout(() => controller.abort(), 1400) : null;
             return fetch(`${origin}/api/var/cameras/${encodeURIComponent(matchKey)}`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -748,7 +771,6 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         } else {
           relayFailures++;
 
-          // Reintentar marcación P2P cada ~4s si aún no conecta directo
           if (!p2pConnectedRef.current && now - lastPeerRedialAt > 4000) {
             lastPeerRedialAt = now;
             const retryTargets = [...resolvedHostPeerIdsRef.current, ...getCandidateFallbackPeerIds()];
@@ -757,13 +779,12 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
             }
           }
 
-          // CANAL 4 (Respaldo Universal en Nube Firestore): Si HTTP, WS y P2P directo están bloqueados entre redes/celulares
           if (
             !p2pConnectedRef.current &&
             !relayConnectedRef.current &&
             now - connectStartedAt > 4000 &&
             (codeConfirmed || Boolean(cleanId)) &&
-            now - lastCloudRelayAt >= 1350
+            now - lastCloudRelayAt >= 1200
           ) {
             lastCloudRelayAt = now;
             const cloudFrame = captureRelayThumbFrame() || frameDataUrl;
@@ -785,7 +806,6 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
             }
           }
 
-          // Dar ~21 segundos antes de mostrar aviso solo si ningún canal pudo enlazar
           const wsStillConnecting = wsRef.current && wsRef.current.readyState === WebSocket.CONNECTING;
           if (
             relayFailures >= 75 &&
@@ -808,7 +828,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
     };
 
     sendRelayFrame();
-    relayTimerRef.current = setInterval(sendRelayFrame, 280);
+    relayTimerRef.current = setInterval(sendRelayFrame, 90);
 
     // CANAL 3: PeerJS WebRTC (MediaCall 30fps + DataChannel directo al código / hostPeerIds sin tumbar llamadas vivas)
     let peerRetries = 0;

@@ -277,14 +277,23 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       if (mounted) setSharedOriginAvailable(ok);
     });
 
+    let lastInstantPaintAt = 0;
+    let lastWsFrameAt = 0;
     const pushFrameToBuffer = (camId: string, frameDataUrl: string) => {
       if (!frameDataUrl || !frameDataUrl.startsWith('data:image/')) return;
       if (!buffersRef.current[camId]) buffersRef.current[camId] = [];
       const list = buffersRef.current[camId];
       const last = list[list.length - 1];
       if (last && last.dataUrl === frameDataUrl) return;
-      list.push({ timestamp: Date.now(), dataUrl: frameDataUrl });
+      const now = Date.now();
+      list.push({ timestamp: now, dataUrl: frameDataUrl });
       if (list.length > MAX_BUFFER_FRAMES) list.shift();
+      // Pintar de inmediato en consola cuando llega un frame del celular (sin esperar al timer de 150ms)
+      if (mounted && now - lastInstantPaintAt >= 45) {
+        lastInstantPaintAt = now;
+        const nextLen = list.length;
+        setBufferLengths((prev) => ({ ...prev, [camId]: nextLen }));
+      }
     };
 
     const upsertWirelessRelayCam = (
@@ -693,6 +702,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                 const reg =
                   (msgCode ? registeredCodesRef.current.get(msgCode) : undefined) ||
                   (msgMatchAsCode ? registeredCodesRef.current.get(msgMatchAsCode) : undefined);
+                lastWsFrameAt = Date.now();
                 upsertWirelessRelayCam(
                   payload.camId,
                   payload.sectionId || reg?.sectionId,
@@ -706,17 +716,22 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         socket.onclose = () => {
           if (mounted) {
             if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
-            wsReconnectTimer = setTimeout(connectWs, 2500);
+            wsReconnectTimer = setTimeout(connectWs, 900);
           }
         };
       } catch {}
     };
     connectWs();
 
-    // Canal Relay HTTP cross-origin
+    // Canal Relay HTTP cross-origin (rápido si WS no entrega cuadros; ligero como respaldo cuando WS ya está en vivo)
     let pollInFlight = false;
+    let lastHttpPollAt = 0;
     const pollRelay = async () => {
       if (!mounted || pollInFlight) return;
+      const nowPoll = Date.now();
+      const wsHealthy = nowPoll - lastWsFrameAt < 1200;
+      if (wsHealthy && nowPoll - lastHttpPollAt < 1200) return;
+      lastHttpPollAt = nowPoll;
       pollInFlight = true;
       try {
         const responses = await Promise.all(
@@ -765,7 +780,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     };
 
     pollRelay();
-    const relayPollTimer = setInterval(pollRelay, 350);
+    const relayPollTimer = setInterval(pollRelay, 220);
 
     // Canal 4: Lectura de respaldo en Firestore REST para celulares conectados desde redes externas sin P2P/HTTP local
     let cloudPollInFlight = false;
@@ -1295,19 +1310,20 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
           const vw = videoEl.videoWidth;
           const vh = videoEl.videoHeight;
-          // Capturar en el tamaño normal/nativo de la cámara sin recortar bordes
-          const cw = vw;
-          const ch = vh;
+          // Escala rápida a max 1080px para que el búfer de 5 min no trabe la fluidez en vivo
+          const scale = Math.min(1, 1080 / Math.max(vw, vh));
+          const cw = Math.max(2, Math.round(vw * scale));
+          const ch = Math.max(2, Math.round(vh * scale));
           if (renderCanvas.width !== cw || renderCanvas.height !== ch) {
             renderCanvas.width = cw;
             renderCanvas.height = ch;
           }
           rCtx.clearRect(0, 0, cw, ch);
           rCtx.imageSmoothingEnabled = true;
-          rCtx.imageSmoothingQuality = 'high';
+          rCtx.imageSmoothingQuality = 'medium';
           try {
             rCtx.drawImage(videoEl, 0, 0, vw, vh, 0, 0, cw, ch);
-            const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.93);
+            const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.72);
             const list = buffersRef.current[cam.id];
             list.push({ timestamp: now, dataUrl });
             if (list.length > MAX_BUFFER_FRAMES) list.shift();
