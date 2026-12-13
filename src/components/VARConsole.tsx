@@ -208,6 +208,12 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   const attachPeerListenersRef = useRef<((p: Peer) => void) | null>(null);
   const wsSendRef = useRef<((msg: any) => void) | null>(null);
   const selectionStartRef = useRef<{ x: number; y: number } | null>(null);
+  const pinchRef = useRef<{ active: boolean; startDist: number; startZoom: number }>({
+    active: false,
+    startDist: 0,
+    startZoom: 1,
+  });
+  const lastTapRef = useRef<number>(0);
 
   // Búfer Continuo de ~3.75-5 Minutos por cada cámara/ángulo (Máx 1500 frames a ~6.7 fps)
   const MAX_BUFFER_FRAMES = 1500;
@@ -2095,6 +2101,25 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     }
   };
 
+  const clampCanvasPan = (nx: number, ny: number, z: number) => {
+    if (z <= 1) return { x: 0, y: 0 };
+    const canvasEl = previewCanvasRef.current;
+    const cw = canvasEl?.width || 960;
+    const ch = canvasEl?.height || 540;
+    const maxX = (cw * (z - 1)) / 2;
+    const maxY = (ch * (z - 1)) / 2;
+    return {
+      x: Math.max(-maxX, Math.min(maxX, nx)),
+      y: Math.max(-maxY, Math.min(maxY, ny)),
+    };
+  };
+
+  const applyConsoleZoom = (nextRaw: number) => {
+    const nextZoom = Math.max(1, Math.min(6, Math.round(nextRaw * 100) / 100));
+    setZoomLevel(nextZoom);
+    setPanOffset((prev) => clampCanvasPan(prev.x, prev.y, nextZoom));
+  };
+
   const handleCanvasPointerMove = (clientX: number, clientY: number) => {
     if (!isDragging) return;
     if (interactionMode === 'select' && selectionStartRef.current) {
@@ -2108,7 +2133,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         w: Math.abs(pt.x - sx),
         h: Math.abs(pt.y - sy),
       });
-    } else if (interactionMode === 'pan') {
+    } else if (interactionMode === 'pan' && zoomLevel > 1) {
       const canvasEl = previewCanvasRef.current;
       const rect = canvasEl?.getBoundingClientRect();
       const cw = canvasEl?.width || 960;
@@ -2120,13 +2145,14 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       }
       const dx = (clientX - dragStart.x) * scale;
       const dy = (clientY - dragStart.y) * scale;
-      setPanOffset((prev) => ({ x: prev.x + dx, y: prev.y + dy }));
+      setPanOffset((prev) => clampCanvasPan(prev.x + dx, prev.y + dy, zoomLevel));
       setDragStart({ x: clientX, y: clientY });
     }
   };
 
   const handleCanvasPointerUp = () => {
     setIsDragging(false);
+    pinchRef.current.active = false;
     if (interactionMode === 'select') {
       selectionStartRef.current = null;
       setSelectedRegion((prev) => {
@@ -2545,20 +2571,38 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
               </div>
             )}
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <div className="flex items-center gap-1 bg-black/60 p-1 rounded-xl border border-white/10">
-                {[1, 1.5, 2, 3, 4].map((z) => (
+                <button
+                  type="button"
+                  onClick={() => applyConsoleZoom(zoomLevel - 0.5)}
+                  disabled={zoomLevel <= 1}
+                  className="px-2 py-1 rounded text-xs font-black text-slate-200 hover:bg-white/10 disabled:opacity-40 transition"
+                  title="Alejar"
+                >
+                  −
+                </button>
+                {[1, 2, 3, 4, 6].map((z) => (
                   <button
                     key={z}
                     type="button"
-                    onClick={() => setZoomLevel(z)}
+                    onClick={() => applyConsoleZoom(z)}
                     className={`px-2 py-1 rounded text-[10px] font-black transition ${
-                      zoomLevel === z ? 'bg-cyan-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                      Math.abs(zoomLevel - z) < 0.05 ? 'bg-cyan-500 text-slate-950' : 'text-slate-400 hover:text-white'
                     }`}
                   >
                     {z}x
                   </button>
                 ))}
+                <button
+                  type="button"
+                  onClick={() => applyConsoleZoom(zoomLevel + 0.5)}
+                  disabled={zoomLevel >= 6}
+                  className="px-2 py-1 rounded text-xs font-black text-slate-200 hover:bg-white/10 disabled:opacity-40 transition"
+                  title="Acercar"
+                >
+                  +
+                </button>
               </div>
 
               <button
@@ -2591,26 +2635,67 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
             return (
               <div
-                className={`relative w-full aspect-video rounded-2xl overflow-hidden border-2 border-white/15 bg-black max-h-[76vh] mx-auto shadow-2xl flex items-center justify-center select-none ${
+                className={`relative w-full aspect-video rounded-2xl overflow-hidden border-2 border-cyan-500/35 bg-black max-h-[76vh] mx-auto shadow-2xl flex items-center justify-center select-none touch-none ${
                   interactionMode === 'circle' || interactionMode === 'select'
                     ? 'cursor-crosshair'
-                    : isDragging
-                      ? 'cursor-grabbing'
-                      : 'cursor-grab'
+                    : zoomLevel > 1
+                      ? isDragging
+                        ? 'cursor-grabbing'
+                        : 'cursor-grab'
+                      : 'cursor-zoom-in'
                 }`}
+                onWheel={(e) => {
+                  e.preventDefault();
+                  const factor = e.deltaY < 0 ? 1.25 : 1 / 1.25;
+                  applyConsoleZoom(zoomLevel * factor);
+                }}
+                onDoubleClick={() => {
+                  if (interactionMode === 'pan') {
+                    applyConsoleZoom(zoomLevel > 1.05 ? 1 : 2.5);
+                  }
+                }}
                 onMouseDown={(e) => handleCanvasPointerDown(e.clientX, e.clientY)}
                 onMouseMove={(e) => handleCanvasPointerMove(e.clientX, e.clientY)}
                 onMouseUp={handleCanvasPointerUp}
                 onMouseLeave={handleCanvasPointerUp}
                 onTouchStart={(e) => {
+                  if (e.touches.length === 2) {
+                    const dx = e.touches[0].clientX - e.touches[1].clientX;
+                    const dy = e.touches[0].clientY - e.touches[1].clientY;
+                    pinchRef.current = {
+                      active: true,
+                      startDist: Math.max(1, Math.hypot(dx, dy)),
+                      startZoom: zoomLevel,
+                    };
+                    setIsDragging(false);
+                    return;
+                  }
                   const t = e.touches[0];
-                  if (t) handleCanvasPointerDown(t.clientX, t.clientY);
+                  if (!t) return;
+                  if (interactionMode === 'pan') {
+                    const now = Date.now();
+                    if (now - lastTapRef.current < 280) {
+                      lastTapRef.current = 0;
+                      applyConsoleZoom(zoomLevel > 1.05 ? 1 : 2.5);
+                      return;
+                    }
+                    lastTapRef.current = now;
+                  }
+                  handleCanvasPointerDown(t.clientX, t.clientY);
                 }}
                 onTouchMove={(e) => {
+                  if (e.touches.length === 2 && pinchRef.current.active) {
+                    e.preventDefault();
+                    const dx = e.touches[0].clientX - e.touches[1].clientX;
+                    const dy = e.touches[0].clientY - e.touches[1].clientY;
+                    applyConsoleZoom(pinchRef.current.startZoom * (Math.hypot(dx, dy) / pinchRef.current.startDist));
+                    return;
+                  }
                   const t = e.touches[0];
                   if (t) handleCanvasPointerMove(t.clientX, t.clientY);
                 }}
                 onTouchEnd={handleCanvasPointerUp}
+                onTouchCancel={handleCanvasPointerUp}
               >
                 <canvas
                   ref={previewCanvasRef}
@@ -2690,7 +2775,9 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                 ? 'Arrastra para seleccionar la parte del error'
                 : interactionMode === 'circle'
                   ? 'Toca donde ocurrió el error'
-                  : `Zoom ${zoomLevel}x · Arrastra para mover`}
+                  : zoomLevel > 1
+                    ? `Zoom ${zoomLevel.toFixed(1)}x · Arrastra para mover`
+                    : 'Zoom 1x · Rueda, pellizca o doble clic para acercar'}
             </div>
           </div>
             );

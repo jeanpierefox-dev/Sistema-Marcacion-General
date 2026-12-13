@@ -174,10 +174,243 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
     };
   }, [isLiveStreamMode, liveFrameUrl, drawImageToCanvas]);
 
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{ active: boolean; startX: number; startY: number; baseX: number; baseY: number }>({
+    active: false,
+    startX: 0,
+    startY: 0,
+    baseX: 0,
+    baseY: 0,
+  });
+  const pinchRef = useRef<{ active: boolean; startDist: number; startZoom: number }>({
+    active: false,
+    startDist: 0,
+    startZoom: 1,
+  });
+  const lastTapRef = useRef<number>(0);
+
+  const [zoom, setZoom] = useState<number>(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState<boolean>(false);
+
+  const clampPan = React.useCallback((nx: number, ny: number, z: number) => {
+    if (z <= 1) return { x: 0, y: 0 };
+    const rect = viewportRef.current?.getBoundingClientRect();
+    const maxX = rect ? (rect.width * (z - 1)) / 2 : 0;
+    const maxY = rect ? (rect.height * (z - 1)) / 2 : 0;
+    return {
+      x: Math.max(-maxX, Math.min(maxX, nx)),
+      y: Math.max(-maxY, Math.min(maxY, ny)),
+    };
+  }, []);
+
+  const applyZoom = React.useCallback(
+    (nextZoomRaw: number, focalClientX?: number, focalClientY?: number) => {
+      const nextZoom = Math.max(1, Math.min(6, Math.round(nextZoomRaw * 100) / 100));
+      setZoom((prevZoom) => {
+        setPan((prevPan) => {
+          if (nextZoom <= 1) return { x: 0, y: 0 };
+          if (
+            focalClientX !== undefined &&
+            focalClientY !== undefined &&
+            viewportRef.current &&
+            prevZoom > 0
+          ) {
+            const rect = viewportRef.current.getBoundingClientRect();
+            const relX = focalClientX - (rect.left + rect.width / 2);
+            const relY = focalClientY - (rect.top + rect.height / 2);
+            const ratio = nextZoom / prevZoom;
+            const targetX = relX - (relX - prevPan.x) * ratio;
+            const targetY = relY - (relY - prevPan.y) * ratio;
+            return clampPan(targetX, targetY, nextZoom);
+          }
+          const scaleRatio = prevZoom > 0 ? nextZoom / prevZoom : 1;
+          return clampPan(prevPan.x * scaleRatio, prevPan.y * scaleRatio, nextZoom);
+        });
+        return nextZoom;
+      });
+    },
+    [clampPan]
+  );
+
+  // Reset zoom/pan when switching challenge or closing/opening a new one
+  useEffect(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, [challenge.updatedAt, challenge.cameraAngle, challenge.isActive]);
+
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
+    applyZoom(zoom * factor, e.clientX, e.clientY);
+  };
+
+  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (zoom <= 1) return;
+    e.preventDefault();
+    dragRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      baseX: pan.x,
+      baseY: pan.y,
+    };
+    setIsDragging(true);
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!dragRef.current.active || zoom <= 1) return;
+    const dx = e.clientX - dragRef.current.startX;
+    const dy = e.clientY - dragRef.current.startY;
+    setPan(clampPan(dragRef.current.baseX + dx, dragRef.current.baseY + dy, zoom));
+  };
+
+  const stopDrag = () => {
+    dragRef.current.active = false;
+    pinchRef.current.active = false;
+    setIsDragging(false);
+  };
+
+  const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (zoom > 1.05) {
+      applyZoom(1);
+    } else {
+      applyZoom(2.5, e.clientX, e.clientY);
+    }
+  };
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchRef.current = {
+        active: true,
+        startDist: Math.max(1, Math.hypot(dx, dy)),
+        startZoom: zoom,
+      };
+      dragRef.current.active = false;
+      setIsDragging(false);
+      return;
+    }
+    if (e.touches.length === 1) {
+      const t = e.touches[0];
+      const now = Date.now();
+      if (now - lastTapRef.current < 280) {
+        lastTapRef.current = 0;
+        if (zoom > 1.05) applyZoom(1);
+        else applyZoom(2.5, t.clientX, t.clientY);
+        return;
+      }
+      lastTapRef.current = now;
+      if (zoom > 1) {
+        dragRef.current = {
+          active: true,
+          startX: t.clientX,
+          startY: t.clientY,
+          baseX: pan.x,
+          baseY: pan.y,
+        };
+        setIsDragging(true);
+      }
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2 && pinchRef.current.active) {
+      e.preventDefault();
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy);
+      const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      applyZoom(pinchRef.current.startZoom * (dist / pinchRef.current.startDist), midX, midY);
+      return;
+    }
+    if (e.touches.length === 1 && dragRef.current.active && zoom > 1) {
+      e.preventDefault();
+      const t = e.touches[0];
+      setPan(
+        clampPan(
+          dragRef.current.baseX + (t.clientX - dragRef.current.startX),
+          dragRef.current.baseY + (t.clientY - dragRef.current.startY),
+          zoom
+        )
+      );
+    }
+  };
+
+  const mediaTransformStyle: React.CSSProperties = {
+    transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+    transformOrigin: 'center center',
+    transition: isDragging || pinchRef.current.active ? 'none' : 'transform 120ms ease-out',
+  };
+
+  const frameBoxClass = `relative w-full max-w-[min(100%,calc((100vh-170px)*16/9))] aspect-video max-h-[calc(100%-150px)] min-h-[190px] bg-black overflow-hidden flex items-center justify-center rounded-xl border border-cyan-500/40 shadow-[0_0_40px_rgba(6,182,212,0.18)] select-none touch-none ${
+    zoom > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-zoom-in'
+  }`;
+
+  const renderZoomControls = () => (
+    <div className="flex items-center gap-1 pl-1.5 border-l border-white/15">
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          applyZoom(zoom - 0.5);
+        }}
+        disabled={zoom <= 1}
+        className="w-6 h-6 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white font-black text-xs flex items-center justify-center cursor-pointer transition"
+        title="Alejar (Zoom -)"
+      >
+        −
+      </button>
+      <span className="text-[10px] font-mono font-black text-cyan-300 min-w-[34px] text-center tabular-nums">
+        {zoom.toFixed(zoom % 1 === 0 ? 0 : 1)}x
+      </span>
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          applyZoom(zoom + 0.5);
+        }}
+        disabled={zoom >= 6}
+        className="w-6 h-6 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white font-black text-xs flex items-center justify-center cursor-pointer transition"
+        title="Acercar (Zoom +)"
+      >
+        +
+      </button>
+      {zoom > 1 && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            applyZoom(1);
+          }}
+          className="px-2 h-6 rounded-full bg-cyan-500/20 hover:bg-cyan-500/35 border border-cyan-400/40 text-cyan-200 font-black text-[9px] uppercase cursor-pointer transition"
+          title="Restablecer zoom"
+        >
+          1x
+        </button>
+      )}
+    </div>
+  );
+
   if (isLiveStreamMode && fallbackStream) {
     return (
-      <div className="relative w-full h-full flex items-center justify-center bg-black p-0 sm:p-2">
-        <div className="w-full max-w-full max-h-full aspect-video bg-black overflow-hidden flex items-center justify-center">
+      <div className="relative w-full h-full flex items-center justify-center bg-black px-2 sm:px-4 pt-16 pb-20 sm:py-16">
+        <div
+          ref={viewportRef}
+          className={frameBoxClass}
+          onWheel={handleWheel}
+          onMouseDown={handleMouseDown}
+          onMouseMove={handleMouseMove}
+          onMouseUp={stopDrag}
+          onMouseLeave={stopDrag}
+          onDoubleClick={handleDoubleClick}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={stopDrag}
+          onTouchCancel={stopDrag}
+        >
           <video
             autoPlay
             playsInline
@@ -187,14 +420,21 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
                 el.srcObject = fallbackStream;
               }
             }}
-            className="w-full h-full object-contain bg-black"
+            style={mediaTransformStyle}
+            className="w-full h-full object-contain bg-black pointer-events-none"
           />
+          {zoom > 1 && (
+            <div className="absolute top-2.5 right-2.5 z-20 pointer-events-none bg-black/75 border border-cyan-400/40 rounded-lg px-2 py-0.5 text-[10px] font-mono font-bold text-cyan-300">
+              ZOOM {zoom.toFixed(1)}x · Arrastra
+            </div>
+          )}
         </div>
-        <div className="absolute bottom-20 md:bottom-24 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 bg-slate-950/80 backdrop-blur-md border border-emerald-500/40 rounded-full px-3.5 py-1.5 shadow-xl">
+        <div className="absolute bottom-20 md:bottom-24 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 bg-slate-950/85 backdrop-blur-md border border-emerald-500/40 rounded-full px-3.5 py-1.5 shadow-xl pointer-events-auto">
           <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-          <span className="text-[10px] font-black uppercase tracking-widest text-emerald-300 font-mono">
-            VIDEO EN VIVO DIRECTO
+          <span className="text-[10px] font-black uppercase tracking-widest text-emerald-300 font-mono whitespace-nowrap">
+            EN VIVO
           </span>
+          {renderZoomControls()}
         </div>
       </div>
     );
@@ -203,20 +443,39 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
   if (hasReplaySequence || (isLiveStreamMode && liveFrameUrl)) {
     const speedPct = Math.round((challenge.slowMoSpeed || 0.25) * 100);
     return (
-      <div className="relative w-full h-full flex items-center justify-center bg-black p-0 sm:p-2">
-        <div className="w-full max-w-full max-h-full aspect-video bg-black overflow-hidden flex items-center justify-center">
+      <div className="relative w-full h-full flex items-center justify-center bg-black px-2 sm:px-4 pt-16 pb-20 sm:py-16">
+        <div
+          ref={viewportRef}
+          className={frameBoxClass}
+          onWheel={handleWheel}
+          onMouseDown={handleMouseDown}
+          onMouseMove={handleMouseMove}
+          onMouseUp={stopDrag}
+          onMouseLeave={stopDrag}
+          onDoubleClick={handleDoubleClick}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={stopDrag}
+          onTouchCancel={stopDrag}
+        >
           <canvas
             ref={canvasRef}
-            className="w-full h-full object-contain bg-black select-none"
+            style={mediaTransformStyle}
+            className="w-full h-full object-contain bg-black select-none pointer-events-none"
           />
+          {zoom > 1 && (
+            <div className="absolute top-2.5 right-2.5 z-20 pointer-events-none bg-black/75 border border-cyan-400/40 rounded-lg px-2 py-0.5 text-[10px] font-mono font-bold text-cyan-300">
+              ZOOM {zoom.toFixed(1)}x · Arrastra
+            </div>
+          )}
         </div>
 
-        <div className="absolute bottom-20 md:bottom-24 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 bg-slate-950/85 backdrop-blur-md border border-cyan-500/35 rounded-full px-3 py-1.5 shadow-2xl pointer-events-auto">
+        <div className="absolute bottom-20 md:bottom-24 left-1/2 -translate-x-1/2 z-30 flex flex-wrap justify-center items-center gap-2 bg-slate-950/90 backdrop-blur-md border border-cyan-500/35 rounded-full px-3 py-1.5 shadow-2xl pointer-events-auto max-w-[95%]">
           {isLiveStreamMode && liveFrameUrl ? (
             <>
               <span className="w-2 h-2 rounded-full bg-red-500 animate-ping" />
-              <span className="text-[10px] font-black uppercase tracking-widest text-emerald-300 font-mono">
-                VIDEO EN VIVO · TIEMPO REAL
+              <span className="text-[10px] font-black uppercase tracking-widest text-emerald-300 font-mono whitespace-nowrap">
+                EN VIVO
               </span>
             </>
           ) : (
@@ -244,7 +503,7 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
                 ↺
               </button>
               <span className="text-[10px] font-black uppercase tracking-wider text-cyan-300 font-mono whitespace-nowrap">
-                VIDEO CÁMARA LENTA {speedPct}%
+                LENTA {speedPct}%
               </span>
               {replayFrames.length > 1 && (
                 <span className="text-[10px] font-mono text-slate-400 pl-1 border-l border-white/15">
@@ -253,6 +512,7 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
               )}
             </>
           )}
+          {renderZoomControls()}
         </div>
       </div>
     );
@@ -260,13 +520,38 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
 
   if (challenge.replayDataUrl) {
     return (
-      <div className="relative w-full h-full flex items-center justify-center bg-black p-0 sm:p-2">
-        <div className="w-full max-w-full max-h-full aspect-video bg-black overflow-hidden flex items-center justify-center">
+      <div className="relative w-full h-full flex items-center justify-center bg-black px-2 sm:px-4 pt-16 pb-20 sm:py-16">
+        <div
+          ref={viewportRef}
+          className={frameBoxClass}
+          onWheel={handleWheel}
+          onMouseDown={handleMouseDown}
+          onMouseMove={handleMouseMove}
+          onMouseUp={stopDrag}
+          onMouseLeave={stopDrag}
+          onDoubleClick={handleDoubleClick}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={stopDrag}
+          onTouchCancel={stopDrag}
+        >
           <img
             src={challenge.replayDataUrl}
             alt="Revisión VAR"
-            className="w-full h-full object-contain select-none"
+            style={mediaTransformStyle}
+            className="w-full h-full object-contain select-none pointer-events-none"
           />
+          {zoom > 1 && (
+            <div className="absolute top-2.5 right-2.5 z-20 pointer-events-none bg-black/75 border border-cyan-400/40 rounded-lg px-2 py-0.5 text-[10px] font-mono font-bold text-cyan-300">
+              ZOOM {zoom.toFixed(1)}x · Arrastra
+            </div>
+          )}
+        </div>
+        <div className="absolute bottom-20 md:bottom-24 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 bg-slate-950/90 backdrop-blur-md border border-cyan-500/35 rounded-full px-3 py-1.5 shadow-2xl pointer-events-auto">
+          <span className="text-[10px] font-black uppercase tracking-wider text-cyan-300 font-mono whitespace-nowrap">
+            CAPTURA VAR
+          </span>
+          {renderZoomControls()}
         </div>
       </div>
     );
@@ -298,8 +583,21 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
 
   if ((challenge.cameraAngle === 'wireless' || Boolean(challenge.assignedWirelessPeerId)) && fallbackStream) {
     return (
-      <div className="relative w-full h-full flex items-center justify-center bg-black p-0 sm:p-2">
-        <div className="w-full max-w-full max-h-full aspect-video bg-black overflow-hidden flex items-center justify-center">
+      <div className="relative w-full h-full flex items-center justify-center bg-black px-2 sm:px-4 pt-16 pb-20 sm:py-16">
+        <div
+          ref={viewportRef}
+          className={frameBoxClass}
+          onWheel={handleWheel}
+          onMouseDown={handleMouseDown}
+          onMouseMove={handleMouseMove}
+          onMouseUp={stopDrag}
+          onMouseLeave={stopDrag}
+          onDoubleClick={handleDoubleClick}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={stopDrag}
+          onTouchCancel={stopDrag}
+        >
           <video
             autoPlay
             playsInline
@@ -309,8 +607,20 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
                 el.srcObject = fallbackStream;
               }
             }}
-            className="w-full h-full object-contain bg-black"
+            style={mediaTransformStyle}
+            className="w-full h-full object-contain bg-black pointer-events-none"
           />
+          {zoom > 1 && (
+            <div className="absolute top-2.5 right-2.5 z-20 pointer-events-none bg-black/75 border border-cyan-400/40 rounded-lg px-2 py-0.5 text-[10px] font-mono font-bold text-cyan-300">
+              ZOOM {zoom.toFixed(1)}x · Arrastra
+            </div>
+          )}
+        </div>
+        <div className="absolute bottom-20 md:bottom-24 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 bg-slate-950/90 backdrop-blur-md border border-cyan-500/35 rounded-full px-3 py-1.5 shadow-2xl pointer-events-auto">
+          <span className="text-[10px] font-black uppercase tracking-wider text-cyan-300 font-mono whitespace-nowrap">
+            CÁMARA VAR
+          </span>
+          {renderZoomControls()}
         </div>
       </div>
     );
