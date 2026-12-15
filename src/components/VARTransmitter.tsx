@@ -872,6 +872,30 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
           if (!force && Date.now() - lastDial < 5500) return;
           dialedTargetsAt.set(targetId, Date.now());
 
+          // Close stale unopened connections/calls to the same host before re-dialing
+          dataConnsRef.current = dataConnsRef.current.filter((c) => {
+            if (c.peer === targetId && !c.open) {
+              try { c.close(); } catch {}
+              try {
+                const pc = (c as any).peerConnection as RTCPeerConnection | undefined;
+                if (pc && pc.signalingState !== 'closed') pc.close();
+              } catch {}
+              return false;
+            }
+            return true;
+          });
+          mediaCallsRef.current = mediaCallsRef.current.filter((m) => {
+            if (m.peer === targetId && !m.open) {
+              try { m.close(); } catch {}
+              try {
+                const pc = (m as any).peerConnection as RTCPeerConnection | undefined;
+                if (pc && pc.signalingState !== 'closed') pc.close();
+              } catch {}
+              return false;
+            }
+            return true;
+          });
+
           const currentStream = streamRef.current || activeStream;
 
           // 3A. DataChannel fiable
@@ -907,14 +931,16 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
                 }
               }
             });
-            conn.on('close', () => {
+            const cleanupConn = () => {
+              try {
+                const pc = (conn as any).peerConnection as RTCPeerConnection | undefined;
+                if (pc && pc.signalingState !== 'closed') pc.close();
+              } catch {}
               dataConnsRef.current = dataConnsRef.current.filter((c) => c !== conn);
               p2pConnectedRef.current = dataConnsRef.current.some((c) => c.open);
-            });
-            conn.on('error', () => {
-              dataConnsRef.current = dataConnsRef.current.filter((c) => c !== conn);
-              p2pConnectedRef.current = dataConnsRef.current.some((c) => c.open);
-            });
+            };
+            conn.on('close', cleanupConn);
+            conn.on('error', cleanupConn);
           } catch {}
 
           // 3B. MediaCall 30fps
@@ -929,8 +955,16 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
             });
             if (call) {
               mediaCallsRef.current.push(call);
-              call.on('close', () => {
+              const cleanupCall = () => {
+                try {
+                  const pc = (call as any).peerConnection as RTCPeerConnection | undefined;
+                  if (pc && pc.signalingState !== 'closed') pc.close();
+                } catch {}
                 mediaCallsRef.current = mediaCallsRef.current.filter((m) => m !== call);
+              };
+              call.on('error', cleanupCall);
+              call.on('close', () => {
+                cleanupCall();
                 if (!stoppedRef.current && !relayConnectedRef.current && dataConnsRef.current.every((c) => !c.open)) {
                   p2pConnectedRef.current = false;
                   if (peerRetries < 15) {

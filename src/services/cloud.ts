@@ -258,8 +258,50 @@ let meshStarting = false;
 let meshReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let meshDiscoverTimer: ReturnType<typeof setInterval> | null = null;
 const meshConns = new Map<string, DataConnection>();
+const meshConnStartedAt = new Map<string, number>();
+const meshUnavailableBackoff = new Map<string, number>();
 const meshSeenMsgIds = new Set<string>();
 const meshLatestByPath: Record<string, { data: any; ts: number }> = {};
+
+const safeCloseDataConn = (conn?: DataConnection | null) => {
+  if (!conn) return;
+  try {
+    conn.close();
+  } catch {}
+  try {
+    const pc = (conn as any).peerConnection as RTCPeerConnection | undefined;
+    if (pc && pc.signalingState !== 'closed') {
+      pc.close();
+    }
+  } catch {}
+};
+
+const closeMeshSlot = (slotId: string, expectedConn?: DataConnection) => {
+  const existing = meshConns.get(slotId);
+  if (expectedConn && existing && existing !== expectedConn) {
+    safeCloseDataConn(expectedConn);
+    return;
+  }
+  if (existing) {
+    meshConns.delete(slotId);
+    meshConnStartedAt.delete(slotId);
+    safeCloseDataConn(existing);
+  } else if (expectedConn) {
+    safeCloseDataConn(expectedConn);
+  }
+};
+
+const destroyAllMeshConns = () => {
+  meshConns.forEach((conn) => safeCloseDataConn(conn));
+  meshConns.clear();
+  meshConnStartedAt.clear();
+};
+
+const extractUnavailablePeerId = (err: any): string => {
+  const msg = String(err?.message || '');
+  const match = msg.match(/Could not connect to peer\s+(\S+)/i);
+  return match ? match[1] : '';
+};
 
 const recordMeshSeen = (msgId: string): boolean => {
   if (!msgId) return false;
@@ -307,12 +349,32 @@ const broadcastMeshUpdate = (path: string, data: any, ts: number) => {
   });
 };
 
-const setupMeshConnection = (conn: DataConnection) => {
+const setupMeshConnection = (conn: DataConnection, isOutbound = false) => {
   const remoteId = conn.peer;
-  if (!remoteId || remoteId === meshMyPeerId) return;
+  if (!remoteId || remoteId === meshMyPeerId) {
+    safeCloseDataConn(conn);
+    return;
+  }
   const existing = meshConns.get(remoteId);
-  if (existing && existing.open && existing !== conn) return;
+  if (existing === conn) return;
+  if (existing) {
+    if (existing.open) {
+      // Already have a healthy open link to this peer; immediately close the duplicate
+      safeCloseDataConn(conn);
+      return;
+    }
+    const startedAt = meshConnStartedAt.get(remoteId) || 0;
+    const isFresh = Date.now() - startedAt < 12000;
+    // Prevent simultaneous dual-dial glare: keep existing fresh attempt when our ID wins tie-break
+    if (isFresh && (!isOutbound || meshMyPeerId < remoteId)) {
+      safeCloseDataConn(conn);
+      return;
+    }
+    safeCloseDataConn(existing);
+  }
+
   meshConns.set(remoteId, conn);
+  meshConnStartedAt.set(remoteId, Date.now());
 
   const sendHello = () => {
     if (!conn.open) return;
@@ -327,6 +389,7 @@ const setupMeshConnection = (conn: DataConnection) => {
   };
 
   conn.on('open', () => {
+    meshUnavailableBackoff.delete(remoteId);
     sendHello();
   });
 
@@ -378,30 +441,56 @@ const setupMeshConnection = (conn: DataConnection) => {
   });
 
   const cleanup = () => {
-    if (meshConns.get(remoteId) === conn) {
-      meshConns.delete(remoteId);
-    }
+    closeMeshSlot(remoteId, conn);
   };
   conn.on('close', cleanup);
   conn.on('error', cleanup);
+  try {
+    const pc = (conn as any).peerConnection as RTCPeerConnection | undefined;
+    if (pc) {
+      pc.addEventListener('iceconnectionstatechange', () => {
+        if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
+          cleanup();
+        }
+      });
+    }
+  } catch {}
 };
 
 const meshConnectingAt = new Map<string, number>();
 
 const connectToMeshSlots = () => {
   if (!meshPeer || meshPeer.destroyed || !meshPeer.open) return;
+  if (meshConns.size >= MESH_SLOT_COUNT - 1) return;
   const now = Date.now();
-  MESH_SLOT_IDS.forEach((slotId) => {
+  const mySlotIdx = MESH_SLOT_IDS.indexOf(meshMyPeerId);
+
+  MESH_SLOT_IDS.forEach((slotId, targetIdx) => {
     if (slotId === meshMyPeerId) return;
+    // Glare-free topology: slotted peers only initiate outbound to higher slot indices
+    // (lower-indexed newcomers dial higher ones; overflow random-ID peers dial all slots)
+    if (mySlotIdx >= 0 && targetIdx <= mySlotIdx) return;
+
     const existing = meshConns.get(slotId);
-    if (existing && existing.open) return;
+    if (existing) {
+      if (existing.open) return;
+      const startedAt = meshConnStartedAt.get(slotId) || 0;
+      if (now - startedAt < 14000) return;
+      // Stale unopened connection — explicitly close its RTCPeerConnection before retrying
+      closeMeshSlot(slotId, existing);
+    }
+
+    const backoffMs = meshUnavailableBackoff.get(slotId) || 20000;
     const lastAttempt = meshConnectingAt.get(slotId) || 0;
-    if (now - lastAttempt < 8000) return;
+    if (now - lastAttempt < backoffMs) return;
+
     meshConnectingAt.set(slotId, now);
     try {
       const conn = meshPeer!.connect(slotId, { reliable: true, serialization: 'json' });
-      setupMeshConnection(conn);
-    } catch {}
+      setupMeshConnection(conn, true);
+    } catch {
+      meshUnavailableBackoff.set(slotId, Math.min(120000, backoffMs * 2));
+    }
   });
 };
 
@@ -421,11 +510,11 @@ const ensureGlobalP2PMesh = (slotIdx = 0) => {
       meshMyPeerId = id;
       connectToMeshSlots();
       if (meshDiscoverTimer) clearInterval(meshDiscoverTimer);
-      meshDiscoverTimer = setInterval(connectToMeshSlots, 9000);
+      meshDiscoverTimer = setInterval(connectToMeshSlots, 15000);
     });
 
     peer.on('connection', (conn) => {
-      setupMeshConnection(conn);
+      setupMeshConnection(conn, false);
     });
 
     peer.on('error', (err: any) => {
@@ -437,7 +526,12 @@ const ensureGlobalP2PMesh = (slotIdx = 0) => {
         return;
       }
       if (err?.type === 'peer-unavailable') {
-        // Expected when fewer than 6 devices are open
+        const missingId = extractUnavailablePeerId(err);
+        if (missingId) {
+          closeMeshSlot(missingId);
+          const prevBackoff = meshUnavailableBackoff.get(missingId) || 20000;
+          meshUnavailableBackoff.set(missingId, Math.min(120000, prevBackoff * 2));
+        }
         return;
       }
       meshStarting = false;
@@ -451,6 +545,7 @@ const ensureGlobalP2PMesh = (slotIdx = 0) => {
 
     peer.on('close', () => {
       meshStarting = false;
+      destroyAllMeshConns();
       if (meshPeer === peer) meshPeer = null;
       if (meshDiscoverTimer) {
         clearInterval(meshDiscoverTimer);
@@ -458,13 +553,33 @@ const ensureGlobalP2PMesh = (slotIdx = 0) => {
       }
       if (wsStateListeners.size > 0) {
         if (meshReconnectTimer) clearTimeout(meshReconnectTimer);
-        meshReconnectTimer = setTimeout(() => ensureGlobalP2PMesh(0), 3500);
+        meshReconnectTimer = setTimeout(() => ensureGlobalP2PMesh(0), 6000);
       }
     });
   } catch {
     meshStarting = false;
   }
 };
+
+if (typeof window !== 'undefined') {
+  const shutdownMesh = () => {
+    if (meshDiscoverTimer) {
+      clearInterval(meshDiscoverTimer);
+      meshDiscoverTimer = null;
+    }
+    if (meshReconnectTimer) {
+      clearTimeout(meshReconnectTimer);
+      meshReconnectTimer = null;
+    }
+    destroyAllMeshConns();
+    if (meshPeer) {
+      try { meshPeer.destroy(); } catch {}
+      meshPeer = null;
+    }
+  };
+  window.addEventListener('pagehide', shutdownMesh);
+  window.addEventListener('beforeunload', shutdownMesh);
+}
 
 const wsStateListeners = new Map<string, Set<(ev: AppStateEvent) => void>>();
 let appWs: WebSocket | null = null;
@@ -1666,23 +1781,38 @@ export const subscribeScoreSync = <T>(
   let subscriberPeer: Peer | null = null;
   let activeConn: DataConnection | null = null;
   let connectedTargetId = '';
+  let lastScoreDialAt = 0;
+  let scoreBackoffMs = 4000;
   let peerRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
   if (typeof window !== 'undefined' && cleanCode) {
+    const scheduleScoreRetry = () => {
+      if (!active) return;
+      if (peerRetryTimer) clearTimeout(peerRetryTimer);
+      const wait = scoreBackoffMs;
+      scoreBackoffMs = Math.min(45000, scoreBackoffMs * 2);
+      peerRetryTimer = setTimeout(() => connectToPublisher(), wait);
+    };
+
     const connectToPublisher = (explicitId?: string) => {
-      if (!active || !subscriberPeer || subscriberPeer.destroyed) return;
+      if (!active || !subscriberPeer || subscriberPeer.destroyed || !subscriberPeer.open) return;
       const targetPeerId = explicitId || discoveredHostPeerId || getScorePeerId(cleanCode);
       if (!targetPeerId) return;
-      if (activeConn && activeConn.open && connectedTargetId === targetPeerId) return;
-      if (activeConn && connectedTargetId !== targetPeerId) {
-        try { activeConn.close(); } catch {}
+      if (activeConn && connectedTargetId === targetPeerId) {
+        if (activeConn.open) return;
+        if (Date.now() - lastScoreDialAt < 10000) return;
+      }
+      if (activeConn) {
+        safeCloseDataConn(activeConn);
         activeConn = null;
       }
       connectedTargetId = targetPeerId;
+      lastScoreDialAt = Date.now();
       try {
         const conn = subscriberPeer.connect(targetPeerId, { reliable: true });
         activeConn = conn;
         conn.on('open', () => {
+          scoreBackoffMs = 4000;
           try { conn.send({ type: 'REQUEST_SCORE', code: cleanCode }); } catch {}
         });
         conn.on('data', (msg: any) => {
@@ -1693,16 +1823,21 @@ export const subscribeScoreSync = <T>(
           }
         });
         conn.on('close', () => {
-          if (activeConn === conn) activeConn = null;
-          if (active) {
-            if (peerRetryTimer) clearTimeout(peerRetryTimer);
-            peerRetryTimer = setTimeout(() => connectToPublisher(), 3000);
+          if (activeConn === conn) {
+            safeCloseDataConn(conn);
+            activeConn = null;
           }
+          scheduleScoreRetry();
         });
         conn.on('error', () => {
-          if (activeConn === conn) activeConn = null;
+          if (activeConn === conn) {
+            safeCloseDataConn(conn);
+            activeConn = null;
+          }
         });
-      } catch {}
+      } catch {
+        scheduleScoreRetry();
+      }
     };
     connectToHostFn = connectToPublisher;
 
@@ -1711,11 +1846,12 @@ export const subscribeScoreSync = <T>(
       subscriberPeer.on('open', () => {
         connectToPublisher();
       });
-      subscriberPeer.on('error', () => {
-        if (active) {
-          if (peerRetryTimer) clearTimeout(peerRetryTimer);
-          peerRetryTimer = setTimeout(() => connectToPublisher(), 3500);
+      subscriberPeer.on('error', (err: any) => {
+        if (err?.type === 'peer-unavailable' && activeConn) {
+          safeCloseDataConn(activeConn);
+          activeConn = null;
         }
+        scheduleScoreRetry();
       });
     } catch {}
   }
@@ -1729,7 +1865,7 @@ export const subscribeScoreSync = <T>(
     try { ch?.close(); } catch {}
     try { ws?.close(); } catch {}
     try { es?.close(); } catch {}
-    try { activeConn?.close(); } catch {}
+    safeCloseDataConn(activeConn);
     try { subscriberPeer?.destroy(); } catch {}
   };
 };

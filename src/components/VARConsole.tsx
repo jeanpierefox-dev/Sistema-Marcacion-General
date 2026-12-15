@@ -10,11 +10,9 @@ import {
   getVarRelayOrigins,
   normalizeVarConnectCode,
   normalizeVarMatchKey,
-  probeSharedOriginAvailable,
   readVarCameraSlotsFromFirestore,
   writeVarCodeToFirestore,
 } from '../constants/peerConfig';
-import { QRCodeSVG } from 'qrcode.react';
 import { publishVarChallengeClip, publishVarChallengeLiveFrame } from '../services/cloud';
 import { HighlightPickerModal } from './HighlightPickerModal';
 
@@ -220,8 +218,6 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   const varHostPeerIdRef = useRef<string>('');
   const consoleVarCode = useMemo(() => getDeterministicVarConsoleCode(match.matchId), [match.matchId]);
   const [varConnectCode, setVarConnectCode] = useState<string>('');
-  const [wirelessConnectTab, setWirelessConnectTab] = useState<'code' | 'qr'>('code');
-  const [sharedOriginAvailable, setSharedOriginAvailable] = useState<boolean>(false);
 
   // Cámaras agregadas por sección
   const [addedCameras, setAddedCameras] = useState<AddedCamera[]>([]);
@@ -272,10 +268,6 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     let peer: Peer | null = null;
     let peerRetryTimer: ReturnType<typeof setTimeout> | null = null;
     let hostHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
-
-    probeSharedOriginAvailable().then((ok) => {
-      if (mounted) setSharedOriginAvailable(ok);
-    });
 
     let lastInstantPaintAt = 0;
     let lastWsFrameAt = 0;
@@ -519,6 +511,10 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         });
 
         const handleCallDrop = () => {
+          try {
+            const pc = (call as any).peerConnection as RTCPeerConnection | undefined;
+            if (pc && pc.signalingState !== 'closed') pc.close();
+          } catch {}
           setAddedCameras((prev) =>
             prev
               .map((c) => {
@@ -574,10 +570,11 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           }
         });
 
-        peer.on('error', () => {
+        peer.on('error', (err: any) => {
+          if (err?.type === 'peer-unavailable') return;
           if (mounted) {
             if (peerRetryTimer) clearTimeout(peerRetryTimer);
-            peerRetryTimer = setTimeout(initPeer, 3500);
+            peerRetryTimer = setTimeout(initPeer, 5000);
           }
         });
       } catch {}
@@ -612,9 +609,10 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         });
         cp.on('error', (err: any) => {
           if (!mounted) return;
+          if (err?.type === 'peer-unavailable') return;
           if (consolePeerRetryTimer) clearTimeout(consolePeerRetryTimer);
           const nextSlot = err?.type === 'unavailable-id' && slotIdx + 1 < consolePeerCandidates.length ? slotIdx + 1 : 0;
-          const delay = err?.type === 'unavailable-id' ? 200 : 4500;
+          const delay = err?.type === 'unavailable-id' ? 200 : 6000;
           consolePeerRetryTimer = setTimeout(() => initConsoleCodePeer(nextSlot), delay);
         });
       } catch {}
@@ -986,6 +984,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
               });
               codePeer.on('error', (err: any) => {
                 if (codePeersRef.current.get(cleanCode) !== codePeer) return;
+                if (err?.type === 'peer-unavailable') return;
                 if (err?.type === 'unavailable-id' && slotIdx + 1 < candidateIds.length) {
                   setTimeout(() => {
                     if (codePeersRef.current.get(cleanCode) === codePeer) {
@@ -1004,7 +1003,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                       codePeersRef.current.delete(cleanCode);
                       createCodePeer(0);
                     }
-                  }, 3200);
+                  }, 4500);
                 }
               });
             } catch {}
@@ -2898,7 +2897,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                               <span className="text-xs text-emerald-400 font-mono animate-pulse">Conectando señal...</span>
                             )}
 
-                            <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-black/30 opacity-90 group-hover:opacity-75 transition" />
+                            <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-black/30 opacity-90 group-hover:opacity-75 transition pointer-events-none" />
 
                             <div className="absolute bottom-1.5 left-2 right-2 flex items-center justify-between gap-1">
                               <span className="text-[10px] font-bold text-white truncate">
@@ -3833,14 +3832,6 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         const secRealCameras = addedCameras.filter((c) => c.sectionId === modalSectionId);
         const camTitle = newCameraName.trim() || `${secDef.label} - Cám ${secRealCameras.length + 1}`;
         const activeCode = varConnectCode || generateVarConnectCode('CAM');
-        const qrDirectUrl = getVarDirectUrl(
-          match.matchId,
-          modalSectionId,
-          camTitle,
-          varHostPeerId || undefined,
-          !sharedOriginAvailable,
-          activeCode
-        );
         const localTabUrl = getVarDirectUrl(
           match.matchId,
           modalSectionId,
@@ -3908,102 +3899,51 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                 />
               </div>
 
-              {/* Conexión de Celular Remoto: Código en Tiempo Real + Opción QR */}
+              {/* Conexión de Celular Remoto por Código */}
               <div className="bg-black/60 p-4 rounded-2xl flex flex-col items-center gap-3 border border-cyan-500/30">
-                <div className="grid grid-cols-2 gap-1.5 w-full bg-slate-900/90 p-1 rounded-xl border border-white/10">
-                  <button
-                    type="button"
-                    onClick={() => setWirelessConnectTab('code')}
-                    className={`py-1.5 rounded-lg text-[11px] font-black uppercase transition ${
-                      wirelessConnectTab === 'code'
-                        ? 'bg-cyan-500 text-slate-950'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    🔑 Por Código
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setWirelessConnectTab('qr')}
-                    className={`py-1.5 rounded-lg text-[11px] font-black uppercase transition ${
-                      wirelessConnectTab === 'qr'
-                        ? 'bg-cyan-500 text-slate-950'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    📲 Por QR
-                  </button>
+                <div className="text-center space-y-1">
+                  <span className="text-[10px] font-black uppercase tracking-widest text-cyan-300 block">
+                    🔑 Código de Conexión en Tiempo Real
+                  </span>
+                  <div className="text-3xl sm:text-4xl font-mono font-black tracking-[0.2em] text-white bg-slate-900/90 border border-cyan-400/50 rounded-2xl px-6 py-3 select-all shadow-lg">
+                    {activeCode}
+                  </div>
+                  <div className="text-[10px] font-mono text-slate-400 pt-1">
+                    Código Consola Multi-Cámara: <strong className="text-cyan-200 select-all">{consoleVarCode}</strong>
+                  </div>
                 </div>
 
-                {wirelessConnectTab === 'code' ? (
-                  <>
-                    <div className="text-center space-y-1">
-                      <span className="text-[10px] font-black uppercase tracking-widest text-cyan-300 block">
-                        🔑 Código de Conexión en Tiempo Real
-                      </span>
-                      <div className="text-3xl sm:text-4xl font-mono font-black tracking-[0.2em] text-white bg-slate-900/90 border border-cyan-400/50 rounded-2xl px-6 py-3 select-all shadow-lg">
-                        {activeCode}
-                      </div>
-                      <div className="text-[10px] font-mono text-slate-400 pt-1">
-                        Código Consola Multi-Cámara: <strong className="text-cyan-200 select-all">{consoleVarCode}</strong>
-                      </div>
-                    </div>
+                <p className="text-[11px] text-slate-300 text-center leading-relaxed">
+                  En otros celulares, abre la app → pulsa <strong>Conectar Celular (Código Cámara VAR)</strong> e ingresa este código (o el Código Consola). Puedes conectar varios celulares a la vez en <strong>{secDef.label}</strong>.
+                </p>
 
-                    <p className="text-[11px] text-slate-300 text-center leading-relaxed">
-                      En otros celulares, abre la app → pulsa <strong>Conectar Celular (Código Cámara VAR)</strong> e ingresa este código (o el Código Consola). Puedes conectar varios celulares a la vez en <strong>{secDef.label}</strong>.
-                    </p>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (navigator.clipboard) {
-                            navigator.clipboard.writeText(activeCode).catch(() => {});
-                          }
-                          setCopiedLink(true);
-                          setTimeout(() => setCopiedLink(false), 2000);
-                        }}
-                        className="w-full bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-black py-2.5 px-3 rounded-xl uppercase transition"
-                      >
-                        {copiedLink ? '✅ Código Copiado' : '📋 Copiar Código'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const regenerated = generateVarConnectCode('CAM');
-                          setVarConnectCode(regenerated);
-                          setCopiedLink(false);
-                          registerCameraConnectCode(regenerated, modalSectionId, camTitle, true);
-                        }}
-                        className="w-full bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold py-2.5 px-3 rounded-xl uppercase transition border border-white/10"
-                      >
-                        🔄 Nuevo Código
-                      </button>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="bg-white p-3 rounded-2xl shadow-xl">
-                      <QRCodeSVG value={qrDirectUrl} size={136} />
-                    </div>
-                    <p className="text-[11px] text-slate-300 text-center leading-relaxed">
-                      Escanea este QR desde el celular con sesión iniciada (o app publicada) para conectar directo a <strong>{secDef.label}</strong>.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (navigator.clipboard) {
-                          navigator.clipboard.writeText(qrDirectUrl).catch(() => {});
-                        }
-                        setCopiedLink(true);
-                        setTimeout(() => setCopiedLink(false), 2000);
-                      }}
-                      className="w-full bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold py-2.5 px-3 rounded-xl uppercase transition border border-white/10"
-                    >
-                      {copiedLink ? '✅ Enlace Copiado' : '📋 Copiar Enlace Directo'}
-                    </button>
-                  </>
-                )}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (navigator.clipboard) {
+                        navigator.clipboard.writeText(activeCode).catch(() => {});
+                      }
+                      setCopiedLink(true);
+                      setTimeout(() => setCopiedLink(false), 2000);
+                    }}
+                    className="w-full bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-black py-2.5 px-3 rounded-xl uppercase transition"
+                  >
+                    {copiedLink ? '✅ Código Copiado' : '📋 Copiar Código'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const regenerated = generateVarConnectCode('CAM');
+                      setVarConnectCode(regenerated);
+                      setCopiedLink(false);
+                      registerCameraConnectCode(regenerated, modalSectionId, camTitle, true);
+                    }}
+                    className="w-full bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold py-2.5 px-3 rounded-xl uppercase transition border border-white/10"
+                  >
+                    🔄 Nuevo Código
+                  </button>
+                </div>
 
                 <a
                   href={localTabUrl}
@@ -4051,7 +3991,9 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                     ))}
                   </select>
                 )}
-                {cameraModalError && <p className="text-[11px] text-rose-400 font-bold">{cameraModalError}</p>}
+                {cameraModalError && (
+                  <p className="text-[11px] text-rose-400 font-bold">{cameraModalError}</p>
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
