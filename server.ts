@@ -399,6 +399,7 @@ async function startServer() {
           const cleanCode = normalizeRoomCode(parsed.code);
           if (cleanCode) {
             const matchKey = normalizeVarMatchKey(parsed.matchId || 'partido');
+            markVarConsoleActive(matchKey);
             const prev = varCodeRegistry[cleanCode];
             const incomingIds = Array.isArray(parsed.hostPeerIds)
               ? parsed.hostPeerIds.map((x: any) => String(x || '').trim().slice(0, 96)).filter(Boolean)
@@ -425,6 +426,8 @@ async function startServer() {
               writeFirestoreAppState(`var_code_${cleanCode}`, entry).catch(() => {});
             }
           }
+        } else if (parsed.type === 'VAR_CONSOLE_PING' && parsed.matchId) {
+          markVarConsoleActive(normalizeVarMatchKey(parsed.matchId));
         } else if (parsed.type === 'VAR_JOIN_CODE' && parsed.code) {
           const cleanCode = normalizeRoomCode(parsed.code);
           if (cleanCode) {
@@ -514,11 +517,28 @@ async function startServer() {
             updatedAt: Date.now(),
           };
           varCameraRooms[matchKey][parsed.camId] = camEntry;
+          let otherClientsCount = 0;
           wss.clients.forEach((client) => {
-            if (client !== ws && client.readyState === WebSocket.OPEN && client.bufferedAmount < 512 * 1024) {
-              client.send(JSON.stringify({ type: 'VAR_FRAME', matchId: matchKey, ...camEntry, camera: camEntry }));
+            if (client !== ws && client.readyState === WebSocket.OPEN) {
+              otherClientsCount++;
+              if (client.bufferedAmount < 512 * 1024) {
+                try {
+                  client.send(JSON.stringify({ type: 'VAR_FRAME', matchId: matchKey, ...camEntry, camera: camEntry }));
+                } catch {}
+              }
             }
           });
+          if (ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(JSON.stringify({
+                type: 'VAR_FRAME_ACK',
+                matchId: matchKey,
+                camId: camEntry.camId,
+                consoleActive: isVarConsoleActive(matchKey) || (otherClientsCount > 0 && Boolean(varCodeRegistry[cleanCode])),
+                hasFrame: Boolean(camEntry.frameDataUrl),
+              }));
+            } catch {}
+          }
         } else if (parsed.type === 'SYNC_REQUEST') {
           const coreKeys = ['users', 'teams', 'tournaments', 'liveMatch'];
           const now = Date.now();
@@ -1013,10 +1033,20 @@ async function startServer() {
     Record<string, { camId: string; sectionId: string; label: string; camCode?: string; frameDataUrl: string; updatedAt: number }>
   > = {};
   const varHostPeers: Record<string, { hostPeerId: string; updatedAt: number }> = {};
+  const varConsoleLastSeen: Record<string, number> = {};
   const varCodeRegistry: Record<
     string,
     { code: string; matchId: string; sectionId: string; label: string; hostPeerId: string; hostPeerIds?: string[]; updatedAt: number }
   > = {};
+
+  const markVarConsoleActive = (matchKey: string) => {
+    if (matchKey) varConsoleLastSeen[matchKey] = Date.now();
+  };
+
+  const isVarConsoleActive = (matchKey: string) => {
+    const ts = varConsoleLastSeen[matchKey] || 0;
+    return ts > 0 && Date.now() - ts < 20000;
+  };
 
   const normalizeVarMatchKey = (raw: string) =>
     String(raw || "partido")
@@ -1096,6 +1126,7 @@ async function startServer() {
     const cleanCode = normalizeRoomCode(req.params.code);
     if (!cleanCode) return res.status(400).json({ ok: false, error: "Invalid code" });
     const matchId = normalizeVarMatchKey(req.body?.matchId || "partido");
+    markVarConsoleActive(matchId);
     const prev = varCodeRegistry[cleanCode];
     const incomingIds = Array.isArray(req.body?.hostPeerIds)
       ? req.body.hostPeerIds.map((x: any) => String(x || "").trim().slice(0, 96)).filter(Boolean)
@@ -1138,11 +1169,15 @@ async function startServer() {
     const hostPeerId = String(req.body?.hostPeerId || "").trim().slice(0, 96);
     if (!hostPeerId) return res.status(400).json({ ok: false, error: "Missing hostPeerId" });
     varHostPeers[matchKey] = { hostPeerId, updatedAt: Date.now() };
+    markVarConsoleActive(matchKey);
     res.json({ ok: true, hostPeerId });
   });
 
   app.get("/api/var/cameras/:matchId", (req, res) => {
     const matchKey = normalizeVarMatchKey(req.params.matchId);
+    if (req.query.role === "console") {
+      markVarConsoleActive(matchKey);
+    }
     const cameras = pruneVarRoom(matchKey);
     res.json({ ok: true, matchId: matchKey, cameras });
   });
@@ -1178,7 +1213,7 @@ async function startServer() {
       });
     }
     const cameras = pruneVarRoom(matchKey);
-    res.json({ ok: true, matchId: matchKey, count: cameras.length });
+    res.json({ ok: true, matchId: matchKey, count: cameras.length, consoleActive: isVarConsoleActive(matchKey) });
   });
 
   app.delete("/api/var/cameras/:matchId/:camId", (req, res) => {

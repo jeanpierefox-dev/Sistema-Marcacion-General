@@ -1,6 +1,13 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
-import { getFirestore, doc, onSnapshot, setDoc, getDocFromServer } from 'firebase/firestore';
+import {
+  getFirestore,
+  initializeFirestore,
+  doc,
+  onSnapshot,
+  setDoc,
+  getDocFromServer,
+} from 'firebase/firestore';
 import Peer, { DataConnection } from 'peerjs';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { PEER_CONFIG, getScorePeerId } from '../constants/peerConfig';
@@ -8,8 +15,23 @@ import { PEER_CONFIG, getScorePeerId } from '../constants/peerConfig';
 // Initialize Firebase App
 export const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 
-// CRITICAL: Initialize Firestore using the configured database ID
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+// CRITICAL: Initialize Firestore using the configured database ID.
+// Force long-polling transport so preview iframes, proxies, and restrictive mobile
+// networks do not stall on WebChannel and trigger the 10-second offline timeout.
+export const db = (() => {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalForceLongPolling: true,
+        experimentalLongPollingOptions: { timeoutSeconds: 15 },
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+})();
 export const auth = getAuth(app);
 
 // --- ERROR HANDLING SPECIFICATION ---
@@ -90,32 +112,49 @@ const setQuotaPauseUntil = (untilMs: number) => {
 
 // Connection test
 export const testConnection = async (): Promise<{ success: boolean; message?: string; quotaPaused?: boolean }> => {
+  const paused = Date.now() < getQuotaPauseUntil();
+  if (paused) {
+    return {
+      success: true,
+      quotaPaused: true,
+      message: 'Lectura de Firestore activa; escrituras en la nube en pausa por cuota diaria (sincronización en vivo vía servidor WebSocket activa).',
+    };
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
-    const paused = Date.now() < getQuotaPauseUntil();
-    if (paused) {
+    return { success: true, message: 'Conexión a Firestore y WebSocket en tiempo real verificada.' };
+  } catch (error) {
+    if (isQuotaError(error)) {
+      const pauseUntil = Date.now() + 15 * 60 * 1000;
+      setQuotaPauseUntil(pauseUntil);
       return {
         success: true,
         quotaPaused: true,
-        message: 'Lectura de Firestore activa; escrituras en la nube en pausa por cuota diaria (sincronización en vivo vía servidor WebSocket activa).',
+        message: 'Cuota diaria de Firestore alcanzada; sincronización en vivo vía WebSocket y P2P activa.',
       };
     }
-    return { success: true, message: 'Conexión a Firestore y WebSocket en tiempo real verificada.' };
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.warn('Firestore offline:', error.message);
-      return { success: false, message: 'El cliente está fuera de línea o sin conexión a internet.' };
+    const errMsg = error instanceof Error ? error.message : String(error || '');
+    const errCode = (error as any)?.code || '';
+    if (errCode === 'unavailable' || errMsg.includes('the client is offline') || errMsg.includes('Could not reach')) {
+      console.warn('Firestore temporarily unreachable; continuing with WebSocket/P2P live sync.');
+      return { success: false, message: 'Firestore no respondió temporalmente; la app sigue sincronizando en vivo por WebSocket.' };
     }
     return { success: true, message: 'Conexión establecida con el servidor y Firestore.' };
   }
 };
 
-// Test probe on boot
-testConnection().then((res) => {
-  if (res.success) {
-    console.log('✅ Real-time sync active across devices');
-  }
-}).catch(() => {});
+// Test probe on boot (deferred slightly so initial WebSocket/relay render is never blocked)
+if (typeof window !== 'undefined') {
+  setTimeout(() => {
+    testConnection()
+      .then((res) => {
+        if (res.success) {
+          console.log('✅ Real-time sync active across devices');
+        }
+      })
+      .catch(() => {});
+  }, 1500);
+}
 
 // Cloud configuration functions (backward compatibility & status reporting)
 export const initCloud = (_config?: any, _organizationId?: string): boolean => {
@@ -1090,7 +1129,17 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
     }
   }, 1200);
 
-  // 5. Cloud Firestore live snapshot listener
+  // 5. Cloud Firestore live snapshot listener (skip attaching when quota cooldown is active)
+  if (Date.now() < getQuotaPauseUntil()) {
+    return () => {
+      active = false;
+      clearInterval(backupPollTimer);
+      if (safePath) wsStateListeners.get(safePath)?.delete(wsHandler);
+      try { ch?.close(); } catch {}
+      try { es?.close(); } catch {}
+    };
+  }
+
   try {
     const docRef = doc(db, 'app_state', path);
     const unsubscribe = onSnapshot(

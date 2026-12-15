@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   testConnection,
   resetCloudData,
@@ -28,23 +28,33 @@ export const CloudConfig: React.FC<CloudConfigProps> = ({ onClose, onConnected, 
   const { currentOrigin, sharedOrigin, isDevPreview } = getShareableOrigins();
   const shareableUrl = sharedOrigin || currentOrigin || window.location.origin;
 
+  const onConnectedRef = useRef(onConnected);
+  onConnectedRef.current = onConnected;
+
   useEffect(() => {
-    const refreshStatus = () => setSyncStatus(getCloudSyncStatus());
+    let active = true;
+    const refreshStatus = () => {
+      if (active) setSyncStatus(getCloudSyncStatus());
+    };
     refreshStatus();
     const timer = setInterval(refreshStatus, 1500);
 
     testConnection().then((res) => {
+      if (!active) return;
       setTestResult({
         success: res.success,
         quotaPaused: res.quotaPaused,
         message: res.message || (res.success ? 'Conectado en tiempo real' : 'Error de conexión'),
       });
       refreshStatus();
-      if (res.success && onConnected) onConnected();
+      if (res.success && onConnectedRef.current) onConnectedRef.current();
     });
 
-    return () => clearInterval(timer);
-  }, [onConnected]);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, []);
 
   const handleTestConnection = async () => {
     setIsTesting(true);

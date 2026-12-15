@@ -369,6 +369,34 @@ export const App: React.FC = () => {
   }, [syncedRouletteViewCode]);
 
   // --- EXTERNAL ROULETTE SYNC SUBSCRIBER ---
+  const areRoulettesEqual = (a?: RouletteState, b?: RouletteState): boolean => {
+      if (a === b) return true;
+      if (!a || !b) return false;
+      return (
+          (a.syncCode ?? null) === (b.syncCode ?? null) &&
+          (a.externalUrl ?? null) === (b.externalUrl ?? null) &&
+          (a.imageUrl ?? null) === (b.imageUrl ?? null) &&
+          Boolean(a.frameAllowed) === Boolean(b.frameAllowed) &&
+          (a.displayMode ?? null) === (b.displayMode ?? null) &&
+          Boolean(a.isVisibleOnTV) === Boolean(b.isVisibleOnTV) &&
+          (a.explicitlyActivatedAt ?? null) === (b.explicitlyActivatedAt ?? null) &&
+          (a.title ?? '') === (b.title ?? '') &&
+          (a.selectedPerson ?? null) === (b.selectedPerson ?? null) &&
+          (a.selectedStatus ?? null) === (b.selectedStatus ?? null) &&
+          (a.bannerPosition ?? 'bottom') === (b.bannerPosition ?? 'bottom') &&
+          (a.cropTop ?? 0) === (b.cropTop ?? 0) &&
+          (a.cropBottom ?? 0) === (b.cropBottom ?? 0) &&
+          (a.zoom ?? 1) === (b.zoom ?? 1) &&
+          Boolean(a.isSpinning) === Boolean(b.isSpinning) &&
+          (a.targetIndex ?? null) === (b.targetIndex ?? null) &&
+          (a.rotationDeg ?? 0) === (b.rotationDeg ?? 0) &&
+          (a.winner ?? null) === (b.winner ?? null) &&
+          (a.spinTrigger ?? 0) === (b.spinTrigger ?? 0) &&
+          JSON.stringify(a.eliminated || []) === JSON.stringify(b.eliminated || []) &&
+          JSON.stringify(a.items || []) === JSON.stringify(b.items || [])
+      );
+  };
+
   const activeRouletteSyncCode = liveMatch?.tvSettings?.roulette?.syncCode || '';
   useEffect(() => {
       if (!activeRouletteSyncCode) {
@@ -379,55 +407,56 @@ export const App: React.FC = () => {
       const unsub = subscribeRouletteSync<any>(activeRouletteSyncCode, (remote) => {
           if (!remote) return;
           setRouletteSyncStatus('synced');
+          const prev = liveMatchRef.current;
+          if (!prev) return;
+
           const parsedItems: string[] = Array.isArray(remote.items)
               ? remote.items.map((x: any) => (typeof x === 'string' ? x : x?.label || x?.name || String(x))).filter(Boolean)
               : Array.isArray(remote.options)
                   ? remote.options.map((x: any) => (typeof x === 'string' ? x : x?.label || x?.name || String(x))).filter(Boolean)
                   : [];
 
-          setLiveMatch(prev => {
-              if (!prev) return prev;
-              const cur = prev.tvSettings?.roulette;
-              const mergedItems = parsedItems.length > 0 ? parsedItems : (cur?.items || ['Opción 1', 'Opción 2']);
-              const nextRoulette: RouletteState = {
-                  syncCode: activeRouletteSyncCode,
-                  externalUrl: remote.externalUrl ?? cur?.externalUrl,
-                  imageUrl: remote.imageUrl ?? cur?.imageUrl,
-                  frameAllowed: typeof remote.frameAllowed === 'boolean' ? remote.frameAllowed : cur?.frameAllowed,
-                  displayMode: remote.displayMode || cur?.displayMode || (remote.imageUrl ? 'image' : 'embed'),
-                  isVisibleOnTV: cur?.isVisibleOnTV ?? false,
-                  explicitlyActivatedAt: cur?.explicitlyActivatedAt,
-                  title: remote.title || cur?.title || 'RULETA SINCRONIZADA',
-                  items: mergedItems,
-                  selectedPerson: remote.selectedPerson ?? remote.winner ?? remote.ganador ?? cur?.selectedPerson ?? null,
-                  selectedStatus: remote.selectedStatus ?? cur?.selectedStatus ?? null,
-                  eliminated: Array.isArray(remote.eliminated) ? remote.eliminated : (cur?.eliminated || []),
-                  bannerPosition: remote.bannerPosition || cur?.bannerPosition || 'bottom',
-                  cropTop: typeof remote.cropTop === 'number' ? remote.cropTop : cur?.cropTop,
-                  cropBottom: typeof remote.cropBottom === 'number' ? remote.cropBottom : cur?.cropBottom,
-                  zoom: typeof remote.zoom === 'number' ? remote.zoom : cur?.zoom,
-                  isSpinning: Boolean(remote.isSpinning),
-                  targetIndex: typeof remote.targetIndex === 'number' ? remote.targetIndex : cur?.targetIndex,
-                  rotationDeg: typeof remote.rotationDeg === 'number' ? remote.rotationDeg : (cur?.rotationDeg || 0),
-                  winner: remote.winner ?? remote.ganador ?? cur?.winner ?? null,
-                  spinTrigger: remote.spinTrigger ?? cur?.spinTrigger ?? 0,
-                  updatedAt: remote.updatedAt ?? cur?.updatedAt ?? 0,
-              };
-              if (cur && JSON.stringify({ ...cur, updatedAt: 0 }) === JSON.stringify({ ...nextRoulette, updatedAt: 0 })) {
-                  return prev;
-              }
-              const updated = {
-                  ...prev,
-                  tvSettings: {
-                      ...(prev.tvSettings || { style: 'horizontal' }),
-                      roulette: nextRoulette,
-                  },
-              };
-              if (canControlMatch) {
-                  pushData('liveMatch', updated).catch(() => {});
-              }
-              return updated;
-          });
+          const cur = prev.tvSettings?.roulette;
+          const mergedItems = parsedItems.length > 0 ? parsedItems : (cur?.items || ['Opción 1', 'Opción 2']);
+          const nextRoulette: RouletteState = {
+              syncCode: activeRouletteSyncCode,
+              externalUrl: remote.externalUrl ?? cur?.externalUrl,
+              imageUrl: remote.imageUrl ?? cur?.imageUrl,
+              frameAllowed: typeof remote.frameAllowed === 'boolean' ? remote.frameAllowed : cur?.frameAllowed,
+              displayMode: remote.displayMode || cur?.displayMode || (remote.imageUrl ? 'image' : 'embed'),
+              isVisibleOnTV: cur?.isVisibleOnTV ?? false,
+              explicitlyActivatedAt: cur?.explicitlyActivatedAt,
+              title: remote.title || cur?.title || 'RULETA SINCRONIZADA',
+              items: mergedItems,
+              selectedPerson: remote.selectedPerson ?? remote.winner ?? remote.ganador ?? cur?.selectedPerson ?? null,
+              selectedStatus: remote.selectedStatus ?? cur?.selectedStatus ?? null,
+              eliminated: Array.isArray(remote.eliminated) ? remote.eliminated : (cur?.eliminated || []),
+              bannerPosition: remote.bannerPosition || cur?.bannerPosition || 'bottom',
+              cropTop: typeof remote.cropTop === 'number' ? remote.cropTop : cur?.cropTop,
+              cropBottom: typeof remote.cropBottom === 'number' ? remote.cropBottom : cur?.cropBottom,
+              zoom: typeof remote.zoom === 'number' ? remote.zoom : cur?.zoom,
+              isSpinning: Boolean(remote.isSpinning),
+              targetIndex: typeof remote.targetIndex === 'number' ? remote.targetIndex : cur?.targetIndex,
+              rotationDeg: typeof remote.rotationDeg === 'number' ? remote.rotationDeg : (cur?.rotationDeg || 0),
+              winner: remote.winner ?? remote.ganador ?? cur?.winner ?? null,
+              spinTrigger: remote.spinTrigger ?? cur?.spinTrigger ?? 0,
+              updatedAt: remote.updatedAt ?? cur?.updatedAt ?? 0,
+          };
+          if (areRoulettesEqual(cur, nextRoulette)) {
+              return;
+          }
+          const updated: LiveMatchState = {
+              ...prev,
+              tvSettings: {
+                  ...(prev.tvSettings || { style: 'horizontal' }),
+                  roulette: nextRoulette,
+              },
+          };
+          liveMatchRef.current = updated;
+          setLiveMatch(updated);
+          if (canControlMatch) {
+              pushData('liveMatch', updated).catch(() => {});
+          }
       });
       return () => unsub();
   }, [activeRouletteSyncCode, canControlMatch]);
@@ -442,57 +471,57 @@ export const App: React.FC = () => {
           try {
               const res = await fetchExternalRouletteData(activeRouletteExternalUrl);
               if (cancelled || res.kind === 'error') return;
-              setLiveMatch(prev => {
-                  if (!prev || !prev.tvSettings?.roulette) return prev;
-                  const cur = prev.tvSettings.roulette;
-                  const nextWinner = res.winner !== undefined && res.winner !== null && res.winner !== '' ? String(res.winner) : cur.winner ?? null;
-                  const incomingSelected = res.selectedPerson || (nextWinner !== cur.winner ? nextWinner : null);
-                  const nextSelected = incomingSelected || cur.selectedPerson || null;
-                  const nextStatus = res.selectedStatus || (nextWinner && nextWinner !== cur.winner ? 'ganador' : cur.selectedStatus ?? null);
-                  let nextEliminated = Array.isArray(res.eliminated) ? res.eliminated : (cur.eliminated || []);
-                  if (incomingSelected && nextStatus === 'eliminado' && !nextEliminated.includes(incomingSelected)) {
-                      nextEliminated = [...nextEliminated, incomingSelected];
-                  }
-                  const nextItems = res.items && res.items.length > 0 ? res.items : cur.items;
-                  const nextImage = res.imageUrl || cur.imageUrl;
-                  const nextTitle = res.title || cur.title;
-                  const nextSpinning = typeof res.isSpinning === 'boolean' ? res.isSpinning : cur.isSpinning;
-                  if (
-                      nextWinner === (cur.winner ?? null) &&
-                      nextSelected === (cur.selectedPerson ?? null) &&
-                      nextStatus === (cur.selectedStatus ?? null) &&
-                      nextImage === cur.imageUrl &&
-                      nextTitle === cur.title &&
-                      nextSpinning === cur.isSpinning &&
-                      JSON.stringify(nextEliminated) === JSON.stringify(cur.eliminated || []) &&
-                      JSON.stringify(nextItems) === JSON.stringify(cur.items)
-                  ) {
-                      return prev;
-                  }
-                  setRouletteSyncStatus('synced');
-                  const updated: LiveMatchState = {
-                      ...prev,
-                      tvSettings: {
-                          ...(prev.tvSettings || { style: 'horizontal' }),
-                          roulette: {
-                              ...cur,
-                              title: nextTitle,
-                              imageUrl: nextImage,
-                              items: nextItems,
-                              selectedPerson: nextSelected,
-                              selectedStatus: nextStatus,
-                              eliminated: nextEliminated,
-                              winner: nextWinner,
-                              isSpinning: nextSpinning,
-                              updatedAt: Date.now(),
-                          },
+              const prev = liveMatchRef.current;
+              if (!prev || !prev.tvSettings?.roulette) return;
+              const cur = prev.tvSettings.roulette;
+              const nextWinner = res.winner !== undefined && res.winner !== null && res.winner !== '' ? String(res.winner) : cur.winner ?? null;
+              const incomingSelected = res.selectedPerson || (nextWinner !== cur.winner ? nextWinner : null);
+              const nextSelected = incomingSelected || cur.selectedPerson || null;
+              const nextStatus = res.selectedStatus || (nextWinner && nextWinner !== cur.winner ? 'ganador' : cur.selectedStatus ?? null);
+              let nextEliminated = Array.isArray(res.eliminated) ? res.eliminated : (cur.eliminated || []);
+              if (incomingSelected && nextStatus === 'eliminado' && !nextEliminated.includes(incomingSelected)) {
+                  nextEliminated = [...nextEliminated, incomingSelected];
+              }
+              const nextItems = res.items && res.items.length > 0 ? res.items : cur.items;
+              const nextImage = res.imageUrl || cur.imageUrl;
+              const nextTitle = res.title || cur.title;
+              const nextSpinning = typeof res.isSpinning === 'boolean' ? res.isSpinning : cur.isSpinning;
+              if (
+                  nextWinner === (cur.winner ?? null) &&
+                  nextSelected === (cur.selectedPerson ?? null) &&
+                  nextStatus === (cur.selectedStatus ?? null) &&
+                  nextImage === cur.imageUrl &&
+                  nextTitle === cur.title &&
+                  nextSpinning === cur.isSpinning &&
+                  JSON.stringify(nextEliminated) === JSON.stringify(cur.eliminated || []) &&
+                  JSON.stringify(nextItems) === JSON.stringify(cur.items)
+              ) {
+                  return;
+              }
+              setRouletteSyncStatus('synced');
+              const updated: LiveMatchState = {
+                  ...prev,
+                  tvSettings: {
+                      ...(prev.tvSettings || { style: 'horizontal' }),
+                      roulette: {
+                          ...cur,
+                          title: nextTitle,
+                          imageUrl: nextImage,
+                          items: nextItems,
+                          selectedPerson: nextSelected,
+                          selectedStatus: nextStatus,
+                          eliminated: nextEliminated,
+                          winner: nextWinner,
+                          isSpinning: nextSpinning,
+                          updatedAt: Date.now(),
                       },
-                  };
-                  if (canControlMatch) {
-                      pushData('liveMatch', updated).catch(() => {});
-                  }
-                  return updated;
-              });
+                  },
+              };
+              liveMatchRef.current = updated;
+              setLiveMatch(updated);
+              if (canControlMatch) {
+                  pushData('liveMatch', updated).catch(() => {});
+              }
           } catch {}
       };
       const timer = setInterval(pollExternal, 2500);
@@ -505,6 +534,8 @@ export const App: React.FC = () => {
           if (!ev.data || typeof ev.data !== 'object') return;
           const d = ev.data as any;
           if (d.type === 'ROULETTE_RESULT' || d.type === 'ROULETTE_STATE' || d.rouletteWinner || d.winner || d.ganador || d.eliminated || d.selected) {
+              const prev = liveMatchRef.current;
+              if (!prev || !prev.tvSettings?.roulette) return;
               const pickedName = d.selected || d.elegido || d.winner || d.ganador || d.rouletteWinner || d.result;
               const isElim = Boolean(d.isEliminated || d.eliminatedNow || d.status === 'eliminado' || d.status === 'eliminated');
               const extItems = Array.isArray(d.items)
@@ -514,37 +545,38 @@ export const App: React.FC = () => {
                       : undefined;
               const extElim = Array.isArray(d.eliminated) ? d.eliminated.map(String) : undefined;
               const extImage = d.imageUrl || d.image || d.wheelImage;
-              setLiveMatch(prev => {
-                  if (!prev || !prev.tvSettings?.roulette) return prev;
-                  const cur = prev.tvSettings.roulette;
-                  let nextElim = extElim || (cur.eliminated || []);
-                  if (pickedName && isElim && !nextElim.includes(String(pickedName))) {
-                      nextElim = [...nextElim, String(pickedName)];
-                  }
-                  const nextRoulette: RouletteState = {
-                      ...cur,
-                      ...(extItems && extItems.length > 0 ? { items: extItems } : {}),
-                      ...(extImage ? { imageUrl: String(extImage) } : {}),
-                      ...(d.title ? { title: String(d.title) } : {}),
-                      ...(typeof d.isSpinning === 'boolean' ? { isSpinning: d.isSpinning } : {}),
-                      eliminated: nextElim,
-                      ...(pickedName ? {
-                          selectedPerson: String(pickedName),
-                          selectedStatus: isElim ? 'eliminado' : 'ganador',
-                          ...(isElim ? {} : { winner: String(pickedName) }),
-                          isSpinning: false,
-                      } : {}),
-                      updatedAt: Date.now(),
-                  };
-                  const updated: LiveMatchState = {
-                      ...prev,
-                      tvSettings: { ...(prev.tvSettings || { style: 'horizontal' }), roulette: nextRoulette },
-                  };
-                  if (canControlMatch) {
-                      pushData('liveMatch', updated).catch(() => {});
-                  }
-                  return updated;
-              });
+              const cur = prev.tvSettings.roulette;
+              let nextElim = extElim || (cur.eliminated || []);
+              if (pickedName && isElim && !nextElim.includes(String(pickedName))) {
+                  nextElim = [...nextElim, String(pickedName)];
+              }
+              const nextRoulette: RouletteState = {
+                  ...cur,
+                  ...(extItems && extItems.length > 0 ? { items: extItems } : {}),
+                  ...(extImage ? { imageUrl: String(extImage) } : {}),
+                  ...(d.title ? { title: String(d.title) } : {}),
+                  ...(typeof d.isSpinning === 'boolean' ? { isSpinning: d.isSpinning } : {}),
+                  eliminated: nextElim,
+                  ...(pickedName ? {
+                      selectedPerson: String(pickedName),
+                      selectedStatus: isElim ? 'eliminado' : 'ganador',
+                      ...(isElim ? {} : { winner: String(pickedName) }),
+                      isSpinning: false,
+                  } : {}),
+                  updatedAt: Date.now(),
+              };
+              if (areRoulettesEqual(cur, nextRoulette)) {
+                  return;
+              }
+              const updated: LiveMatchState = {
+                  ...prev,
+                  tvSettings: { ...(prev.tvSettings || { style: 'horizontal' }), roulette: nextRoulette },
+              };
+              liveMatchRef.current = updated;
+              setLiveMatch(updated);
+              if (canControlMatch) {
+                  pushData('liveMatch', updated).catch(() => {});
+              }
           }
       };
       window.addEventListener('message', onMessage);
