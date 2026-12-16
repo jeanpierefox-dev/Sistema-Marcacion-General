@@ -249,7 +249,48 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   addedCamerasRef.current = addedCameras;
   const relayLastSeenRef = useRef<Record<string, number>>({});
   const lastWsDecodedAckRef = useRef<Record<string, { at: number; val: boolean }>>({});
-  const [relayFrameTick, setRelayFrameTick] = useState<number>(0);
+  const liveImgElsRef = useRef<Map<string, Set<HTMLImageElement>>>(new Map());
+  const latestFrameByCamRef = useRef<Record<string, string>>({});
+  const bindLiveImgEl = useCallback((camId: string, el: HTMLImageElement | null) => {
+    if (!el) return;
+    const map = liveImgElsRef.current;
+    let set = map.get(camId);
+    if (!set) {
+      set = new Set();
+      map.set(camId, set);
+    }
+    set.add(el);
+    set.forEach((node) => {
+      if (!node.isConnected && node !== el) set!.delete(node);
+    });
+    const latest = latestFrameByCamRef.current[camId];
+    if (latest && el.src !== latest) {
+      el.src = latest;
+    }
+  }, []);
+  const paintLiveImgDom = useCallback((camId: string, frameDataUrl: string) => {
+    latestFrameByCamRef.current[camId] = frameDataUrl;
+    const set = liveImgElsRef.current.get(camId);
+    if (!set) return;
+    set.forEach((el) => {
+      if (!el.isConnected) {
+        set.delete(el);
+        return;
+      }
+      if (el.src !== frameDataUrl) {
+        el.src = frameDataUrl;
+      }
+    });
+  }, []);
+
+  const captureWorkCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const captureOutCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastLiveSentDataRef = useRef<string>('');
+  const lastLiveSentAtRef = useRef<number>(0);
+  const liveHttpInFlightRef = useRef<boolean>(false);
+  const [challengeStatusMsg, setChallengeStatusMsg] = useState<string | null>(null);
+  const [challengeErrorMsg, setChallengeErrorMsg] = useState<string | null>(null);
+
   const [decodedStreamMap, setDecodedStreamMap] = useState<Record<string, boolean>>({});
   const decodedStreamMapRef = useRef<Record<string, boolean>>({});
   decodedStreamMapRef.current = decodedStreamMap;
@@ -335,9 +376,12 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       const now = Date.now();
       list.push({ timestamp: now, dataUrl: frameDataUrl });
       pruneFrameBuffer(list, now);
-      // Pintar de inmediato en consola cuando llega un frame del celular (incluso si el búfer ya está lleno)
-      // Limitado a ~22fps para mantener el video fluido sin saturar React
-      if (mounted && now - lastInstantPaintAt >= 45) {
+
+      // Actualiza <img> en vivo directo en el DOM a velocidad nativa sin re-renderizar toda la consola React
+      paintLiveImgDom(camId, frameDataUrl);
+
+      const isFirstFrame = list.length === 1;
+      if (mounted && (isFirstFrame || now - lastInstantPaintAt >= 850)) {
         lastInstantPaintAt = now;
         if (isFollowingLiveRef.current && selectedCamIdRef.current === camId) {
           const lastIdx = list.length - 1;
@@ -345,9 +389,6 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         }
         const nextLen = list.length;
         setBufferLengths((prev) => (prev[camId] === nextLen ? prev : { ...prev, [camId]: nextLen }));
-        if (nextLen >= MAX_BUFFER_FRAMES && (selectedCamIdRef.current === camId || viewStageRef.current === 'sections')) {
-          setRelayFrameTick((t) => (t + 1) % 1000000);
-        }
       }
     };
 
@@ -1491,10 +1532,12 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     const rCtx = renderCanvas.getContext('2d', { alpha: false });
     if (!rCtx) return;
 
+    let lastBufferUiSyncAt = 0;
     const interval = setInterval(() => {
       const now = Date.now();
       const nextLengths: Record<string, number> = {};
       const connectedCams = addedCamerasRef.current;
+      let hasFirstFrame = false;
 
       connectedCams.forEach((cam) => {
         if (!buffersRef.current[cam.id]) buffersRef.current[cam.id] = [];
@@ -1502,8 +1545,8 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
           const vw = videoEl.videoWidth;
           const vh = videoEl.videoHeight;
-          // Escala ligera (720px max) y suavizado rápido para que el búfer de 5 min nunca ralentice el en vivo
-          const scale = Math.min(1, 720 / Math.max(vw, vh));
+          // Escala ágil (560px max) para guardar búfer de 5 min sin frenar el video en vivo
+          const scale = Math.min(1, 560 / Math.max(vw, vh));
           const cw = Math.max(2, Math.round(vw * scale));
           const ch = Math.max(2, Math.round(vh * scale));
           if (renderCanvas.width !== cw || renderCanvas.height !== ch) {
@@ -1514,14 +1557,12 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           rCtx.imageSmoothingQuality = 'low';
           try {
             rCtx.drawImage(videoEl, 0, 0, vw, vh, 0, 0, cw, ch);
-            const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.6);
+            const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.55);
             const list = buffersRef.current[cam.id];
             list.push({ timestamp: now, dataUrl });
             pruneFrameBuffer(list, now);
-            if (isFollowingLiveRef.current && selectedCamIdRef.current === cam.id) {
-              const lastIdx = list.length - 1;
-              setPlayheadIndex((prev) => (prev === lastIdx ? prev : lastIdx));
-            }
+            latestFrameByCamRef.current[cam.id] = dataUrl;
+            if (list.length === 1) hasFirstFrame = true;
           } catch {}
         }
         nextLengths[cam.id] = buffersRef.current[cam.id].length;
@@ -1537,11 +1578,13 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           if (!buffersRef.current[preset.id]) buffersRef.current[preset.id] = [];
           rCtx.clearRect(0, 0, 640, 360);
           drawBuiltinFrame(preset.id, rCtx, 640, 360, now);
-          const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.72);
+          const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.68);
           const list = buffersRef.current[preset.id];
           list.push({ timestamp: now, dataUrl });
           pruneFrameBuffer(list, now);
+          if (list.length === 1) hasFirstFrame = true;
           nextLengths[preset.id] = list.length;
+          paintLiveImgDom(preset.id, dataUrl);
         });
       } else {
         CHALLENGE_SECTIONS.forEach((preset) => {
@@ -1551,20 +1594,29 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         });
       }
 
-      setBufferLengths((prev) => {
-        const prevKeys = Object.keys(prev);
-        const nextKeys = Object.keys(nextLengths);
-        if (prevKeys.length !== nextKeys.length) return nextLengths;
-        for (let i = 0; i < nextKeys.length; i++) {
-          const k = nextKeys[i];
-          if (prev[k] !== nextLengths[k]) return nextLengths;
+      if (hasFirstFrame || now - lastBufferUiSyncAt >= 850) {
+        lastBufferUiSyncAt = now;
+        const activeCam = selectedCamIdRef.current;
+        const activeList = buffersRef.current[activeCam];
+        if (isFollowingLiveRef.current && activeList && activeList.length > 0) {
+          const lastIdx = activeList.length - 1;
+          setPlayheadIndex((prev) => (prev === lastIdx ? prev : lastIdx));
         }
-        return prev;
-      });
-    }, 125);
+        setBufferLengths((prev) => {
+          const prevKeys = Object.keys(prev);
+          const nextKeys = Object.keys(nextLengths);
+          if (prevKeys.length !== nextKeys.length) return nextLengths;
+          for (let i = 0; i < nextKeys.length; i++) {
+            const k = nextKeys[i];
+            if (prev[k] !== nextLengths[k]) return nextLengths;
+          }
+          return prev;
+        });
+      }
+    }, 160);
 
     return () => clearInterval(interval);
-  }, [hawkEyeIn]);
+  }, [hawkEyeIn, paintLiveImgDom]);
 
   const drawBuiltinFrame = (
     angle: ChallengeSectionId,
@@ -1831,72 +1883,214 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     };
   };
 
-  // Genera una imagen HD limpia SIEMPRE HORIZONTAL con la parte seleccionada (o frame completo real de la cámara) para preview y envío EN VIVO
-  const buildSelectedPartDataUrl = useCallback((): string | undefined => {
-    const list = buffersRef.current[selectedCamId] || [];
-    const targetIdx = Math.min(Math.max(0, playheadIndex), Math.max(0, list.length - 1));
-    const targetFrame = list[targetIdx];
+  // Genera una imagen HD limpia SIEMPRE HORIZONTAL con la parte seleccionada (o frame en vivo directo) para preview y envío EN VIVO
+  const buildSelectedPartDataUrl = useCallback(
+    (camIdOverride?: string, liveFast = false): string | undefined => {
+      const targetCamId = camIdOverride || selectedCamId;
+      const isSameAsSelected = targetCamId === selectedCamId;
+      const list = buffersRef.current[targetCamId] || [];
+      const targetIdx = isSameAsSelected
+        ? Math.min(Math.max(0, playheadIndex), Math.max(0, list.length - 1))
+        : Math.max(0, list.length - 1);
+      const targetFrameUrl =
+        (isSameAsSelected && !isFollowingLive ? list[targetIdx]?.dataUrl : undefined) ||
+        latestFrameByCamRef.current[targetCamId] ||
+        list[targetIdx]?.dataUrl;
 
-    if (videoRotationDeg === 0 && !selectedRegion && zoomLevel === 1 && !showInspectionCircle && targetFrame?.dataUrl) {
-      return targetFrame.dataUrl;
-    }
+      const liveVideoEl =
+        typeof document !== 'undefined'
+          ? (document.getElementById(`var-cam-stream-${targetCamId}`) as HTMLVideoElement | null)
+          : null;
+      const hasDecodedLiveVideo = Boolean(
+        liveVideoEl && liveVideoEl.readyState >= 2 && liveVideoEl.videoWidth > 0 && liveVideoEl.videoHeight > 0
+      );
 
-    const srcCanvas = previewCanvasRef.current;
-    if (!srcCanvas || !srcCanvas.width || !srcCanvas.height) return targetFrame?.dataUrl;
+      const hasTransforms =
+        isSameAsSelected &&
+        (videoRotationDeg !== 0 || Boolean(selectedRegion) || zoomLevel !== 1 || showInspectionCircle);
 
-    const reg = selectedRegion;
-    if (reg && reg.w >= 24 && reg.h >= 16) {
-      const inset = reg.w > 30 && reg.h > 22 ? 3 : 0;
-      const sx = Math.max(0, reg.x + inset);
-      const sy = Math.max(0, reg.y + inset);
-      const sw = Math.max(1, Math.min(srcCanvas.width - sx, reg.w - inset * 2));
-      const sh = Math.max(1, Math.min(srcCanvas.height - sy, reg.h - inset * 2));
-
-      const layout = computeHorizontalOutputLayout(sw, sh, 1920, 2.5);
-      const outCanvas = document.createElement('canvas');
-      outCanvas.width = layout.outW;
-      outCanvas.height = layout.outH;
-      const oCtx = outCanvas.getContext('2d');
-
-      if (oCtx) {
-        oCtx.fillStyle = '#000000';
-        oCtx.fillRect(0, 0, layout.outW, layout.outH);
-        oCtx.imageSmoothingEnabled = true;
-        oCtx.imageSmoothingQuality = 'high';
-        oCtx.drawImage(srcCanvas, sx, sy, sw, sh, layout.dx, layout.dy, layout.dw, layout.dh);
-        return outCanvas.toDataURL('image/jpeg', 0.92);
+      if (!hasTransforms) {
+        if (hasDecodedLiveVideo && (isFollowingLive || !isSameAsSelected) && liveVideoEl) {
+          try {
+            const vw = liveVideoEl.videoWidth;
+            const vh = liveVideoEl.videoHeight;
+            const maxEdge = liveFast ? 640 : 1280;
+            const layout = computeHorizontalOutputLayout(vw, vh, maxEdge, 1.0);
+            const outCanvas =
+              captureOutCanvasRef.current || (captureOutCanvasRef.current = document.createElement('canvas'));
+            if (outCanvas.width !== layout.outW || outCanvas.height !== layout.outH) {
+              outCanvas.width = layout.outW;
+              outCanvas.height = layout.outH;
+            }
+            const oCtx = outCanvas.getContext('2d', { alpha: false });
+            if (oCtx) {
+              oCtx.fillStyle = '#000000';
+              oCtx.fillRect(0, 0, layout.outW, layout.outH);
+              oCtx.imageSmoothingEnabled = true;
+              oCtx.imageSmoothingQuality = liveFast ? 'low' : 'high';
+              oCtx.drawImage(liveVideoEl, 0, 0, vw, vh, layout.dx, layout.dy, layout.dw, layout.dh);
+              return outCanvas.toDataURL('image/jpeg', liveFast ? 0.62 : 0.88);
+            }
+          } catch {}
+        }
+        if (targetFrameUrl) return targetFrameUrl;
       }
-    }
 
-    try {
-      const layout = computeHorizontalOutputLayout(srcCanvas.width, srcCanvas.height, 1440, 1.5);
-      const outCanvas = document.createElement('canvas');
-      outCanvas.width = layout.outW;
-      outCanvas.height = layout.outH;
-      const oCtx = outCanvas.getContext('2d');
-      if (oCtx) {
-        oCtx.fillStyle = '#000000';
-        oCtx.fillRect(0, 0, layout.outW, layout.outH);
-        oCtx.imageSmoothingEnabled = true;
-        oCtx.imageSmoothingQuality = 'high';
-        oCtx.drawImage(srcCanvas, 0, 0, srcCanvas.width, srcCanvas.height, layout.dx, layout.dy, layout.dw, layout.dh);
-        return outCanvas.toDataURL('image/jpeg', 0.9);
+      // Capturar frame en vivo con rotación/zoom/pan/selección directo desde <video> cuando aplica
+      if (hasDecodedLiveVideo && isSameAsSelected && isFollowingLive && !previewClipOnly && liveVideoEl) {
+        try {
+          const rawW = liveVideoEl.videoWidth;
+          const rawH = liveVideoEl.videoHeight;
+          const swapDims = videoRotationDeg === 90 || videoRotationDeg === 270;
+          const cw = swapDims ? rawH : rawW;
+          const ch = swapDims ? rawW : rawH;
+          const workCanvas =
+            captureWorkCanvasRef.current || (captureWorkCanvasRef.current = document.createElement('canvas'));
+          if (workCanvas.width !== cw || workCanvas.height !== ch) {
+            workCanvas.width = cw;
+            workCanvas.height = ch;
+          }
+          const wCtx = workCanvas.getContext('2d');
+          if (wCtx) {
+            wCtx.fillStyle = '#000000';
+            wCtx.fillRect(0, 0, cw, ch);
+            wCtx.save();
+            wCtx.imageSmoothingEnabled = true;
+            wCtx.imageSmoothingQuality = liveFast ? 'low' : 'high';
+            wCtx.translate(cw / 2 + panOffset.x, ch / 2 + panOffset.y);
+            wCtx.scale(zoomLevel, zoomLevel);
+            if (videoRotationDeg !== 0) {
+              wCtx.rotate((videoRotationDeg * Math.PI) / 180);
+            }
+            wCtx.drawImage(liveVideoEl, -rawW / 2, -rawH / 2, rawW, rawH);
+            wCtx.restore();
+
+            const uiScale = Math.max(1, Math.min(2, cw / 640));
+            if (showInspectionCircle) {
+              const cx = Math.max(0, Math.min(cw, circlePos.x));
+              const cy = Math.max(0, Math.min(ch, circlePos.y));
+              drawInspectionReticle(wCtx, cx, cy, Math.round(circleRadius * uiScale));
+            }
+
+            const reg = selectedRegion;
+            let sx = 0;
+            let sy = 0;
+            let sw = cw;
+            let sh = ch;
+            if (reg && reg.w >= 24 && reg.h >= 16) {
+              const inset = reg.w > 30 && reg.h > 22 ? 3 : 0;
+              sx = Math.max(0, reg.x + inset);
+              sy = Math.max(0, reg.y + inset);
+              sw = Math.max(2, Math.min(cw - sx, reg.w - inset * 2));
+              sh = Math.max(2, Math.min(ch - sy, reg.h - inset * 2));
+            }
+
+            const outCanvas =
+              captureOutCanvasRef.current || (captureOutCanvasRef.current = document.createElement('canvas'));
+            const maxEdge = liveFast ? 720 : reg ? 1600 : 1280;
+            const layout = computeHorizontalOutputLayout(sw, sh, maxEdge, reg ? 2.0 : 1.2);
+            if (outCanvas.width !== layout.outW || outCanvas.height !== layout.outH) {
+              outCanvas.width = layout.outW;
+              outCanvas.height = layout.outH;
+            }
+            const oCtx = outCanvas.getContext('2d', { alpha: false });
+            if (oCtx) {
+              oCtx.fillStyle = '#000000';
+              oCtx.fillRect(0, 0, layout.outW, layout.outH);
+              oCtx.imageSmoothingEnabled = true;
+              oCtx.imageSmoothingQuality = liveFast ? 'low' : 'high';
+              oCtx.drawImage(workCanvas, sx, sy, sw, sh, layout.dx, layout.dy, layout.dw, layout.dh);
+              return outCanvas.toDataURL('image/jpeg', liveFast ? 0.68 : 0.9);
+            }
+          }
+        } catch {}
       }
-      return srcCanvas.toDataURL('image/jpeg', 0.9);
-    } catch {
-      return targetFrame?.dataUrl;
-    }
-  }, [selectedCamId, playheadIndex, selectedRegion, zoomLevel, showInspectionCircle, videoRotationDeg]);
+
+      const srcCanvas = isSameAsSelected ? previewCanvasRef.current : null;
+      if (srcCanvas && srcCanvas.width > 0 && srcCanvas.height > 0 && !(isSameAsSelected && isPlaying && isFollowingLive && !previewClipOnly && !selectedRegion && !showInspectionCircle)) {
+        const reg = selectedRegion;
+        const outCanvas =
+          captureOutCanvasRef.current || (captureOutCanvasRef.current = document.createElement('canvas'));
+        if (reg && reg.w >= 24 && reg.h >= 16) {
+          const inset = reg.w > 30 && reg.h > 22 ? 3 : 0;
+          const sx = Math.max(0, reg.x + inset);
+          const sy = Math.max(0, reg.y + inset);
+          const sw = Math.max(1, Math.min(srcCanvas.width - sx, reg.w - inset * 2));
+          const sh = Math.max(1, Math.min(srcCanvas.height - sy, reg.h - inset * 2));
+
+          const layout = computeHorizontalOutputLayout(sw, sh, liveFast ? 720 : 1600, 2.0);
+          outCanvas.width = layout.outW;
+          outCanvas.height = layout.outH;
+          const oCtx = outCanvas.getContext('2d');
+          if (oCtx) {
+            oCtx.fillStyle = '#000000';
+            oCtx.fillRect(0, 0, layout.outW, layout.outH);
+            oCtx.imageSmoothingEnabled = true;
+            oCtx.imageSmoothingQuality = liveFast ? 'low' : 'high';
+            oCtx.drawImage(srcCanvas, sx, sy, sw, sh, layout.dx, layout.dy, layout.dw, layout.dh);
+            return outCanvas.toDataURL('image/jpeg', liveFast ? 0.68 : 0.9);
+          }
+        }
+
+        try {
+          const layout = computeHorizontalOutputLayout(srcCanvas.width, srcCanvas.height, liveFast ? 720 : 1280, 1.4);
+          outCanvas.width = layout.outW;
+          outCanvas.height = layout.outH;
+          const oCtx = outCanvas.getContext('2d');
+          if (oCtx) {
+            oCtx.fillStyle = '#000000';
+            oCtx.fillRect(0, 0, layout.outW, layout.outH);
+            oCtx.imageSmoothingEnabled = true;
+            oCtx.imageSmoothingQuality = liveFast ? 'low' : 'high';
+            oCtx.drawImage(srcCanvas, 0, 0, srcCanvas.width, srcCanvas.height, layout.dx, layout.dy, layout.dw, layout.dh);
+            return outCanvas.toDataURL('image/jpeg', liveFast ? 0.68 : 0.9);
+          }
+        } catch {}
+      }
+
+      if (targetFrameUrl) return targetFrameUrl;
+
+      // Último respaldo instantáneo (ej. antes del primer tick de simulación)
+      try {
+        const workCanvas =
+          captureWorkCanvasRef.current || (captureWorkCanvasRef.current = document.createElement('canvas'));
+        workCanvas.width = 640;
+        workCanvas.height = 360;
+        const wCtx = workCanvas.getContext('2d');
+        if (wCtx) {
+          drawBuiltinFrame(normalizeSectionId(targetCamId), wCtx, 640, 360, Date.now());
+          return workCanvas.toDataURL('image/jpeg', 0.72);
+        }
+      } catch {}
+
+      return undefined;
+    },
+    [
+      selectedCamId,
+      playheadIndex,
+      isFollowingLive,
+      previewClipOnly,
+      selectedRegion,
+      zoomLevel,
+      panOffset,
+      showInspectionCircle,
+      circlePos,
+      circleRadius,
+      videoRotationDeg,
+      hawkEyeIn,
+    ]
+  );
 
   // Genera la secuencia de frames HORIZONTALES de VIDEO con timestamps reales y FPS exacto (1.0x original)
-  const buildChallengeClipData = useCallback(async (): Promise<{
+  const buildChallengeClipData = useCallback(async (camIdOverride?: string): Promise<{
     frames: string[];
     timestamps: number[];
     replayFps: number;
   }> => {
-    const list = buffersRef.current[selectedCamId] || [];
+    const targetCamId = camIdOverride || selectedCamId;
+    const list = buffersRef.current[targetCamId] || [];
     if (list.length === 0) {
-      const single = buildSelectedPartDataUrl();
+      const single = buildSelectedPartDataUrl(targetCamId, false);
       return {
         frames: single ? [single] : [],
         timestamps: single ? [Date.now()] : [],
@@ -2187,7 +2381,6 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     circleRadius,
     selectedRegion,
     activeBufferLen,
-    relayFrameTick,
   ]);
 
   // Actualizar mini-preview de la parte seleccionada cuando el usuario selecciona zona o confirma círculo
@@ -2318,7 +2511,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     }
   };
 
-  // Transmisión en vivo continua al TVOverlay cuando liveStreamMode === 'live' e isLiveBroadcast está activo
+  // Transmisión en vivo continua a ~20fps al TVOverlay cuando liveStreamMode === 'live' e isLiveBroadcast está activo
   useEffect(() => {
     if (!isLiveBroadcast || liveStreamMode !== 'live') return;
     const matchKey = normalizeVarMatchKey(match.matchId);
@@ -2330,9 +2523,14 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     } catch {}
 
     const sendLiveChallengeFrame = () => {
-      const frame = buildSelectedPartDataUrlRef.current();
+      const frame = buildSelectedPartDataUrlRef.current(undefined, true);
       if (!frame) return;
       const now = Date.now();
+      if (frame === lastLiveSentDataRef.current && now - lastLiveSentAtRef.current < 500) {
+        return;
+      }
+      lastLiveSentDataRef.current = frame;
+      lastLiveSentAtRef.current = now;
       try {
         bc?.postMessage({ type: 'VAR_CHALLENGE_LIVE_FRAME', matchId: matchKey, frameDataUrl: frame, updatedAt: now });
       } catch {}
@@ -2342,14 +2540,17 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         frameDataUrl: frame,
         updatedAt: now,
       });
-      if (now - lastLiveHttpFrameTsRef.current >= 380) {
+      if (!liveHttpInFlightRef.current && now - lastLiveHttpFrameTsRef.current >= 240) {
+        liveHttpInFlightRef.current = true;
         lastLiveHttpFrameTsRef.current = now;
-        publishVarChallengeLiveFrame(match.matchId, frame);
+        publishVarChallengeLiveFrame(match.matchId, frame).finally(() => {
+          liveHttpInFlightRef.current = false;
+        });
       }
     };
 
     sendLiveChallengeFrame();
-    const timer = setInterval(sendLiveChallengeFrame, 160);
+    const timer = setInterval(sendLiveChallengeFrame, 50);
     return () => {
       clearInterval(timer);
       try { bc?.close(); } catch {}
@@ -2703,59 +2904,136 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     }
   };
 
-  // Enviar VIDEO completo o recortado del desafío al EN VIVO (TV Overlay y Cloud)
-  const handleBroadcastChallenge = async (activate: boolean, modeOverride?: 'replay' | 'live') => {
-    const effectiveMode = modeOverride || liveStreamMode;
-    if (activate && !hasSelectedErrorPart) {
-      setSelectionConfirmed(true);
-    }
-    setIsLiveBroadcast(activate);
-    if (modeOverride) setLiveStreamMode(modeOverride);
+  // Enviar VIDEO o señal EN VIVO directa del desafío a TV Overlay y Cloud
+  const handleBroadcastChallenge = async (
+    activate: boolean,
+    modeOverride?: 'replay' | 'live',
+    camOverride?: { id: string; sectionId: ChallengeSectionId; label?: string; peerId?: string }
+  ) => {
+    setChallengeErrorMsg(null);
+    try {
+      const effectiveMode = modeOverride || liveStreamMode;
+      const targetSectionId = camOverride?.sectionId || activeSectionId;
+      const targetCamId = camOverride?.id || selectedCamId;
 
-    const reqTeam = requestingTeamId === teamA.id ? teamA : teamB;
-    const currentFrame = activate ? buildSelectedPartDataUrl() : undefined;
-    const clipData = activate ? await buildChallengeClipData() : undefined;
-    const clipFrames = clipData?.frames;
-    const camInfo = getSelectedCameraInfo();
+      let effectiveChallengeType = challengeType;
+      let effectiveChallengeLabel = challengeLabel;
 
-    const hasCut = clipStartIndex !== null || clipEndIndex !== null;
-    const effectiveSpeed = hasCut ? playbackSpeed : 1;
-    const nowTs = Date.now();
-    const challengePayload: VarChallengeState = {
-      isActive: activate,
-      requestingTeamId: reqTeam.id,
-      requestingTeamName: reqTeam.name,
-      challengeType,
-      challengeLabel,
-      sectionId: activeSectionId,
-      cameraAngle: selectedCamId,
-      cameraLabel: camInfo.label,
-      assignedWirelessPeerId: camInfo.peerId,
-      replayDataUrl: currentFrame || clipFrames?.[clipFrames.length - 1],
-      replayFrames: clipFrames,
-      replayFps: clipData?.replayFps || 10,
-      liveStreamMode: effectiveMode,
-      selectedRegion: selectedRegion || null,
-      verdict: activate ? verdict : null,
-      slowMoSpeed: effectiveSpeed,
-      replayFrameIndex: playheadIndex,
-      simulatedIn: hawkEyeIn,
-      updatedAt: nowTs,
-    };
+      if (camOverride) {
+        const secDef = CHALLENGE_SECTIONS.find((s) => s.id === camOverride.sectionId);
+        setActiveSectionId(camOverride.sectionId);
+        setSelectedCamId(camOverride.id);
+        if (secDef) {
+          effectiveChallengeType = secDef.challengeType;
+          effectiveChallengeLabel = secDef.challengeLabel;
+          setChallengeType(secDef.challengeType);
+          setChallengeLabel(secDef.challengeLabel);
+        }
+      }
 
-    const matchKey = normalizeVarMatchKey(match.matchId);
-    publishVarChallengeClip(match.matchId, activate ? challengePayload : { ...challengePayload, isActive: false, replayFrames: [] });
-    wsSendRef.current?.({
-      type: 'VAR_CHALLENGE_CLIP',
-      matchId: matchKey,
-      challenge: activate ? challengePayload : { ...challengePayload, isActive: false, replayFrames: [] },
-      updatedAt: nowTs,
-    });
+      if (activate && !hasSelectedErrorPart) {
+        setSelectionConfirmed(true);
+      }
+      if (modeOverride) setLiveStreamMode(modeOverride);
+      setIsLiveBroadcast(activate);
 
-    if (onUpdateMatch) {
-      onUpdateMatch({
-        varChallenge: challengePayload,
+      const reqTeam = requestingTeamId === teamA.id ? teamA : teamB;
+      const fallbackCamInfo = getSelectedCameraInfo();
+      const targetCamLabel = camOverride?.label || fallbackCamInfo.label;
+      const targetPeerId = camOverride?.peerId ?? fallbackCamInfo.peerId;
+      const matchKey = normalizeVarMatchKey(match.matchId);
+      const nowTs = Date.now();
+
+      // En modo EN VIVO directo: enviar frame actual al instante SIN bloquear con re-codificación de 32 frames
+      const currentFrame = activate ? buildSelectedPartDataUrl(targetCamId, effectiveMode === 'live') : undefined;
+      const clipData =
+        activate && effectiveMode !== 'live' ? await buildChallengeClipData(targetCamId) : undefined;
+      const clipFrames = clipData?.frames || (currentFrame ? [currentFrame] : undefined);
+
+      const hasCut = clipStartIndex !== null || clipEndIndex !== null;
+      const effectiveSpeed = effectiveMode === 'live' ? 1 : hasCut ? playbackSpeed : 1;
+
+      const challengePayload: VarChallengeState = {
+        isActive: activate,
+        requestingTeamId: reqTeam.id,
+        requestingTeamName: reqTeam.name,
+        challengeType: effectiveChallengeType,
+        challengeLabel: effectiveChallengeLabel,
+        sectionId: targetSectionId,
+        cameraAngle: targetCamId,
+        cameraLabel: targetCamLabel,
+        assignedWirelessPeerId: targetPeerId,
+        replayDataUrl: currentFrame || clipFrames?.[clipFrames.length - 1],
+        replayFrames: clipFrames,
+        replayFps: clipData?.replayFps || 15,
+        liveStreamMode: effectiveMode,
+        selectedRegion: camOverride ? null : selectedRegion || null,
+        verdict: activate ? verdict : null,
+        slowMoSpeed: effectiveSpeed,
+        replayFrameIndex: playheadIndex,
+        simulatedIn: hawkEyeIn,
+        updatedAt: nowTs,
+      };
+
+      try {
+        if (typeof BroadcastChannel !== 'undefined') {
+          const bc = new BroadcastChannel(`jsport_var_live_${matchKey}`);
+          if (activate && currentFrame) {
+            bc.postMessage({
+              type: 'VAR_CHALLENGE_LIVE_FRAME',
+              matchId: matchKey,
+              frameDataUrl: currentFrame,
+              updatedAt: nowTs,
+            });
+          }
+          bc.postMessage({
+            type: 'VAR_CHALLENGE_CLIP',
+            matchId: matchKey,
+            challenge: activate ? challengePayload : { ...challengePayload, isActive: false, replayFrames: [] },
+            updatedAt: nowTs,
+          });
+          bc.close();
+        }
+      } catch {}
+
+      if (activate && currentFrame) {
+        publishVarChallengeLiveFrame(match.matchId, currentFrame);
+        wsSendRef.current?.({
+          type: 'VAR_CHALLENGE_LIVE_FRAME',
+          matchId: matchKey,
+          frameDataUrl: currentFrame,
+          updatedAt: nowTs,
+        });
+      }
+
+      publishVarChallengeClip(
+        match.matchId,
+        activate ? challengePayload : { ...challengePayload, isActive: false, replayFrames: [] }
+      );
+      wsSendRef.current?.({
+        type: 'VAR_CHALLENGE_CLIP',
+        matchId: matchKey,
+        challenge: activate ? challengePayload : { ...challengePayload, isActive: false, replayFrames: [] },
+        updatedAt: nowTs,
       });
+
+      if (onUpdateMatch) {
+        onUpdateMatch({
+          varChallenge: challengePayload,
+        });
+      }
+
+      if (activate) {
+        setChallengeStatusMsg(
+          effectiveMode === 'live'
+            ? `🔴 Enviado DIRECTO AL EN VIVO (${targetCamLabel})`
+            : `🎬 Repetición enviada al En Vivo (${targetCamLabel})`
+        );
+      } else {
+        setChallengeStatusMsg('⏹️ Desafío finalizado en TV.');
+      }
+    } catch (err: any) {
+      setChallengeErrorMsg(err?.message || 'No se pudo enviar el desafío al en vivo.');
     }
   };
 
@@ -3186,19 +3464,52 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
           <div className="text-xs text-slate-300 bg-slate-900/60 border border-white/10 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
             <span>
               {hasConnectedCameras
-                ? `${addedCameras.length} cámara(s) conectada(s) en vivo. Haz clic en cualquier cámara para abrirla en la Pantalla General.`
-                : 'Agrega cámaras dentro de cada sección del desafío (por ejemplo 4 cámaras en Red / Ataque o 2 en Línea de Saque). Al conectar una cámara se quitará el video de simulación.'}
+                ? `${addedCameras.length} cámara(s) conectada(s) en vivo. Toca una cámara para abrirla o presiona "Enviar En Vivo" directo.`
+                : 'Agrega cámaras dentro de cada sección del desafío o envía directo al en vivo usando la cámara/simulación activa.'}
             </span>
-            {isLiveBroadcast && (
-              <button
-                type="button"
-                onClick={() => handleBroadcastChallenge(false)}
-                className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-bold whitespace-nowrap shrink-0"
-              >
-                ⏹️ Detener Desafío en Vivo
-              </button>
-            )}
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {!isLiveBroadcast ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const firstCam = addedCameras[0];
+                    if (firstCam) {
+                      handleBroadcastChallenge(true, 'live', {
+                        id: firstCam.id,
+                        sectionId: firstCam.sectionId,
+                        label: firstCam.label,
+                        peerId: firstCam.peerId,
+                      });
+                    } else {
+                      handleBroadcastChallenge(true, 'live');
+                    }
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white text-xs font-black uppercase tracking-wider shadow-lg shadow-red-600/30 whitespace-nowrap"
+                >
+                  🔴 Enviar Directo al En Vivo
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => handleBroadcastChallenge(false)}
+                  className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-bold whitespace-nowrap"
+                >
+                  ⏹️ Detener Desafío en Vivo
+                </button>
+              )}
+            </div>
           </div>
+
+          {challengeErrorMsg && (
+            <div className="rounded-xl bg-red-500/15 border border-red-500/40 px-3.5 py-2 text-xs text-red-200 font-bold">
+              ⚠️ {challengeErrorMsg}
+            </div>
+          )}
+          {challengeStatusMsg && (
+            <div className="rounded-xl bg-emerald-500/15 border border-emerald-400/40 px-3.5 py-2 text-xs text-emerald-200 font-bold">
+              {challengeStatusMsg}
+            </div>
+          )}
 
           {hasConnectedCameras && (
             <div className="bg-emerald-950/35 border border-emerald-500/40 rounded-2xl p-3 flex flex-col gap-2.5">
@@ -3210,14 +3521,16 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                   </h3>
                 </div>
                 <span className="text-[11px] text-emerald-200/80">
-                  Toca una cámara para verla en grande
+                  Toca "Enviar En Vivo" o abre la cámara en grande
                 </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5">
                 {addedCameras.map((cam) => {
                   const secDef = CHALLENGE_SECTIONS.find((s) => s.id === cam.sectionId);
                   const frames = buffersRef.current[cam.id] || [];
-                  const latestUrl = frames.length > 0 ? frames[frames.length - 1]?.dataUrl : undefined;
+                  const latestUrl =
+                    latestFrameByCamRef.current[cam.id] ||
+                    (frames.length > 0 ? frames[frames.length - 1]?.dataUrl : undefined);
                   const hiddenVideo =
                     typeof document !== 'undefined'
                       ? (document.getElementById(`var-cam-stream-${cam.id}`) as HTMLVideoElement | null)
@@ -3236,6 +3549,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                       <div className="aspect-video w-full bg-slate-950 relative overflow-hidden flex items-center justify-center">
                         {latestUrl && (
                           <img
+                            ref={(el) => bindLiveImgEl(cam.id, el)}
                             src={latestUrl}
                             alt={cam.label}
                             className="absolute inset-0 w-full h-full object-contain bg-black"
@@ -3284,6 +3598,22 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                           <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
                           EN VIVO
                         </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleBroadcastChallenge(true, 'live', {
+                              id: cam.id,
+                              sectionId: cam.sectionId,
+                              label: cam.label,
+                              peerId: cam.peerId,
+                            });
+                          }}
+                          className="absolute top-1.5 right-1.5 px-2 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white text-[9px] font-black uppercase shadow border border-white/25 z-10"
+                          title="Enviar esta cámara directo al en vivo en TV"
+                        >
+                          📡 En Vivo TV
+                        </button>
                         <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/90 to-transparent px-2 py-1.5 flex items-center justify-between gap-1">
                           <div className="min-w-0">
                             <div className="text-[10px] font-black text-white truncate">{cam.label}</div>
@@ -3345,7 +3675,9 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {secCameras.map((cam, idx) => {
                       const frames = buffersRef.current[cam.id] || [];
-                      const latestUrl = frames.length > 0 ? frames[frames.length - 1]?.dataUrl : undefined;
+                      const latestUrl =
+                        latestFrameByCamRef.current[cam.id] ||
+                        (frames.length > 0 ? frames[frames.length - 1]?.dataUrl : undefined);
                       const isCurrentSelected = selectedCamId === cam.id;
                       const isRealStream = 'stream' in cam && Boolean(cam.stream);
                       const hiddenVideoEl =
@@ -3371,6 +3703,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                           <div className="aspect-video w-full bg-slate-950 relative overflow-hidden flex items-center justify-center">
                             {latestUrl && (
                               <img
+                                ref={(el) => bindLiveImgEl(cam.id, el)}
                                 src={latestUrl}
                                 alt={cam.label}
                                 className="absolute inset-0 w-full h-full object-contain bg-black"
@@ -3432,17 +3765,51 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                               </span>
                             </div>
 
-                            {cam.kind !== 'builtin' && (
+                            {cam.kind !== 'builtin' ? (
+                              <div className="absolute top-1.5 right-1.5 flex items-center gap-1 z-10">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleBroadcastChallenge(true, 'live', {
+                                      id: cam.id,
+                                      sectionId: sec.id,
+                                      label: cam.label,
+                                      peerId: 'peerId' in cam ? cam.peerId : undefined,
+                                    });
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white text-[9px] font-black uppercase shadow"
+                                  title="Enviar directo al en vivo (TV)"
+                                >
+                                  🔴 En Vivo
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleRemoveCamera(cam.id);
+                                  }}
+                                  className="w-6 h-6 rounded-md bg-black/75 hover:bg-red-600 text-slate-200 hover:text-white text-[10px] font-bold flex items-center justify-center"
+                                  title="Quitar cámara"
+                                >
+                                  ✕
+                                </button>
+                              </div>
+                            ) : (
                               <button
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  handleRemoveCamera(cam.id);
+                                  handleBroadcastChallenge(true, 'live', {
+                                    id: cam.id,
+                                    sectionId: sec.id,
+                                    label: cam.label,
+                                  });
                                 }}
-                                className="absolute top-1.5 right-1.5 w-6 h-6 rounded-md bg-black/75 hover:bg-red-600 text-slate-200 hover:text-white text-[10px] font-bold flex items-center justify-center"
-                                title="Quitar cámara"
+                                className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-red-600/90 hover:bg-red-500 text-white text-[9px] font-black uppercase shadow z-10"
+                                title="Enviar directo al en vivo (TV)"
                               >
-                                ✕
+                                🔴 En Vivo
                               </button>
                             )}
                           </div>
@@ -3705,7 +4072,8 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
               !showInspectionCircle &&
               hasLiveVideoStream;
             const latestRelayFrameUrl =
-              activeBufferList.length > 0 ? activeBufferList[activeBufferList.length - 1]?.dataUrl : undefined;
+              latestFrameByCamRef.current[selectedCamId] ||
+              (activeBufferList.length > 0 ? activeBufferList[activeBufferList.length - 1]?.dataUrl : undefined);
             const isLiveRelayOverlay =
               isPlaying &&
               isFollowingLive &&
@@ -3792,6 +4160,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
                 {isLiveRelayOverlay && latestRelayFrameUrl && (
                   <img
+                    ref={(el) => bindLiveImgEl(selectedCamId, el)}
                     src={latestRelayFrameUrl}
                     alt={getSelectedCameraInfo().label}
                     style={liveTransformStyle}
@@ -4291,9 +4660,9 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                     </div>
                   </div>
                 ) : (
-                  <div className="rounded-xl border border-dashed border-amber-400/40 bg-amber-950/20 p-3 text-xs text-amber-200 space-y-2">
+                  <div className="rounded-xl border border-dashed border-cyan-400/35 bg-cyan-950/20 p-3 text-xs text-slate-200 space-y-2">
                     <p className="leading-relaxed">
-                      Primero selecciona dónde ocurrió el error en la pantalla general (usando <strong>✂️ Seleccionar Parte</strong> o <strong>🎯 Marcar Error</strong>) antes de enviar al en vivo.
+                      Opcional: usa <strong>✂️ Seleccionar Parte</strong> o <strong>🎯 Marcar Error</strong>, o envía directo la toma actual al en vivo.
                     </p>
                     <div className="flex flex-wrap gap-1.5">
                       <button
@@ -4363,19 +4732,34 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                   </div>
                 )}
 
+                {challengeErrorMsg && (
+                  <div className="rounded-xl bg-red-500/15 border border-red-500/40 px-3 py-2 text-[11px] text-red-200 font-bold">
+                    ⚠️ {challengeErrorMsg}
+                  </div>
+                )}
+                {challengeStatusMsg && (
+                  <div className="rounded-xl bg-emerald-500/15 border border-emerald-400/40 px-3 py-2 text-[11px] text-emerald-200 font-bold">
+                    {challengeStatusMsg}
+                  </div>
+                )}
+
                 {!isLiveBroadcast ? (
-                  <button
-                    type="button"
-                    disabled={totalFrames === 0}
-                    onClick={() => handleBroadcastChallenge(true)}
-                    className={`w-full font-black text-xs py-3 rounded-xl uppercase tracking-wider transition ${
-                      totalFrames > 0
-                        ? 'bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white shadow-lg shadow-red-600/30'
-                        : 'bg-slate-800 text-slate-500 cursor-not-allowed border border-white/5'
-                    }`}
-                  >
-                    📡 {trimRange ? `Enviar Video Cortado (${trimRange.durationSec}s) a TV` : 'Publicar Video del Desafío en Vivo (TV)'}
-                  </button>
+                  <div className="flex flex-col gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleBroadcastChallenge(true, 'live')}
+                      className="w-full font-black text-xs py-3 rounded-xl uppercase tracking-wider transition bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white shadow-lg shadow-red-600/30"
+                    >
+                      🔴 Enviar Directo al En Vivo (Tiempo Real)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleBroadcastChallenge(true, 'replay')}
+                      className="w-full font-black text-[11px] py-2.5 rounded-xl uppercase tracking-wider transition bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-200 border border-cyan-400/40"
+                    >
+                      🎬 {trimRange ? `Enviar Video Cortado (${trimRange.durationSec}s) a TV` : 'Enviar Repetición / Cámara Lenta a TV'}
+                    </button>
+                  </div>
                 ) : (
                   <button
                     type="button"

@@ -160,14 +160,6 @@ export const HighlightPickerModal: React.FC<HighlightPickerModalProps> = ({
     if (typeof MediaRecorder === 'undefined') {
       throw new Error('Tu navegador no soporta recorte automático de video.');
     }
-    const start = trimStartSec ?? 0;
-    const end = trimEndSec ?? Math.min(durationSec || 10, start + 10);
-    if (end <= start + 0.3) {
-      throw new Error('Marca un tramo válido (mínimo 0.5 segundos).');
-    }
-    if (end - start > 60) {
-      throw new Error('Para envío rápido en vivo, recorta un tramo menor a 60 segundos.');
-    }
 
     const srcVideo = document.createElement('video');
     srcVideo.src = previewUrl;
@@ -186,6 +178,29 @@ export const HighlightPickerModal: React.FC<HighlightPickerModalProps> = ({
         reject(new Error('Formato de video no compatible.'));
       };
     });
+
+    const safeDuration =
+      Number.isFinite(srcVideo.duration) && srcVideo.duration > 0
+        ? srcVideo.duration
+        : Number.isFinite(durationSec) && durationSec > 0
+          ? durationSec
+          : 0;
+    const rawStart = Math.max(0, trimStartSec ?? 0);
+    const computedEnd =
+      trimEndSec !== null
+        ? trimEndSec
+        : safeDuration > rawStart + 0.5
+          ? Math.min(safeDuration, rawStart + 15)
+          : rawStart + 10;
+    const end = Math.max(rawStart + 0.5, safeDuration > 0 ? Math.min(safeDuration, computedEnd) : computedEnd);
+    const start = Math.min(rawStart, Math.max(0, end - 0.5));
+
+    if (end - start < 0.35) {
+      throw new Error('Marca un tramo válido (mínimo 0.5 segundos).');
+    }
+    if (end - start > 60) {
+      throw new Error('Para envío rápido en vivo, recorta un tramo menor a 60 segundos.');
+    }
 
     const vw = srcVideo.videoWidth || 1280;
     const vh = srcVideo.videoHeight || 720;
@@ -208,8 +223,14 @@ export const HighlightPickerModal: React.FC<HighlightPickerModalProps> = ({
 
     srcVideo.currentTime = start;
     await new Promise<void>((resolve) => {
-      srcVideo.onseeked = () => resolve();
-      setTimeout(resolve, 600);
+      let resolved = false;
+      const finishSeek = () => {
+        if (resolved) return;
+        resolved = true;
+        resolve();
+      };
+      srcVideo.onseeked = finishSeek;
+      setTimeout(finishSeek, 700);
     });
     drawFit();
 
@@ -223,9 +244,15 @@ export const HighlightPickerModal: React.FC<HighlightPickerModalProps> = ({
       if (ev.data && ev.data.size > 0) chunks.push(ev.data);
     };
 
-    const donePromise = new Promise<Blob>((resolve) => {
+    const donePromise = new Promise<Blob>((resolve, reject) => {
+      recorder.onerror = () => reject(new Error('Error al codificar el tramo de video.'));
       recorder.onstop = () => {
-        resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
+        const out = new Blob(chunks, { type: mimeType || 'video/webm' });
+        if (out.size === 0) {
+          reject(new Error('El recorte quedó vacío. Intenta reproducir el video un instante y vuelve a intentar.'));
+          return;
+        }
+        resolve(out);
       };
     });
 
@@ -234,22 +261,41 @@ export const HighlightPickerModal: React.FC<HighlightPickerModalProps> = ({
     await srcVideo.play().catch(() => {});
 
     let rafId = 0;
+    let drawInterval: ReturnType<typeof setInterval> | null = null;
     await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
       const tick = () => {
         drawFit();
         if (srcVideo.currentTime >= end || srcVideo.ended) {
-          resolve();
+          done();
           return;
         }
         rafId = requestAnimationFrame(tick);
       };
+      drawInterval = setInterval(() => {
+        drawFit();
+        if (srcVideo.currentTime >= end || srcVideo.ended) {
+          done();
+        }
+      }, 33);
       rafId = requestAnimationFrame(tick);
-      setTimeout(resolve, Math.ceil((end - start) * 1000) + 1500);
+      setTimeout(done, Math.ceil((end - start) * 1000) + 1500);
     });
 
     cancelAnimationFrame(rafId);
+    if (drawInterval) clearInterval(drawInterval);
     srcVideo.pause();
-    recorder.stop();
+    try {
+      recorder.requestData();
+    } catch {}
+    if (recorder.state !== 'inactive') {
+      recorder.stop();
+    }
     stream.getTracks().forEach((tr) => tr.stop());
     const blob = await donePromise;
     return blob;
@@ -292,12 +338,13 @@ export const HighlightPickerModal: React.FC<HighlightPickerModalProps> = ({
       return;
     }
     setErrorMsg(null);
-    setStatusMsg(null);
+    setStatusMsg('Preparando jugada para transmisión en vivo...');
     setIsSending(true);
 
     try {
+      const MAX_DIRECT_BYTES = 90 * 1024 * 1024;
       const needsTrimExtract =
-        selectedFile.size > 44 * 1024 * 1024 && (trimStartSec !== null || trimEndSec !== null);
+        selectedFile.size > MAX_DIRECT_BYTES && (trimStartSec !== null || trimEndSec !== null);
       let blobToSend: Blob = selectedFile;
       let finalFileName = selectedFile.name;
       let finalTrimStart = trimStartSec ?? undefined;
@@ -311,16 +358,20 @@ export const HighlightPickerModal: React.FC<HighlightPickerModalProps> = ({
         finalFileName = `${category}_${Date.now()}.webm`;
         finalTrimStart = undefined;
         finalTrimEnd = undefined;
-      } else if (selectedFile.size > 44 * 1024 * 1024) {
+      } else if (selectedFile.size > MAX_DIRECT_BYTES) {
         throw new Error(
-          'El video supera 44 MB. Marca "Inicio" y "Fin" de la jugada para enviar solo ese tramo en vivo.'
+          'El video supera 90 MB. Marca "Inicio" y "Fin" de la jugada para enviar solo ese tramo en vivo.'
         );
       }
 
       const highlightId = `hl_${Date.now()}`;
+      setStatusMsg('⏳ Enviando video a TV (0%)...');
       const uploadRes = await uploadHighlightVideoToRelay(match.matchId, blobToSend, {
         highlightId,
         fileName: finalFileName,
+        onProgress: (pct) => {
+          setStatusMsg(`⏳ Enviando video a TV (${pct}%)...`);
+        },
       });
       if (!uploadRes.ok) {
         throw new Error(uploadRes.error || 'No se pudo enviar el video a la TV.');
@@ -351,6 +402,7 @@ export const HighlightPickerModal: React.FC<HighlightPickerModalProps> = ({
       });
       setStatusMsg(`✅ ¡${catObj.label} enviado EN VIVO a la TV! (No ocupa espacio en la nube)`);
     } catch (err: any) {
+      setStatusMsg(null);
       setErrorMsg(err?.message || 'Error al enviar la jugada a la TV.');
     } finally {
       setIsSending(false);
@@ -522,7 +574,7 @@ export const HighlightPickerModal: React.FC<HighlightPickerModalProps> = ({
                   className="w-full h-full object-contain bg-black"
                   onLoadedMetadata={(e) => {
                     const v = e.currentTarget;
-                    setDurationSec(v.duration || 0);
+                    setDurationSec(Number.isFinite(v.duration) ? v.duration : 0);
                     v.playbackRate = playbackSpeed;
                   }}
                   onTimeUpdate={(e) => {

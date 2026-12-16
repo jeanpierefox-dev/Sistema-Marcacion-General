@@ -7,7 +7,7 @@ import { ScoreControl } from './ScoreControl';
 import { RotationView } from './RotationView';
 import { calculateSetWinProbability } from '../services/volleyballPrediction';
 import { getVarRelayOrigins, normalizeVarMatchKey } from '../constants/peerConfig';
-import { clearHighlightVideoFromRelay, getHighlightVideoUrl, getRelayOriginsForAppState } from '../services/cloud';
+import { clearHighlightVideoFromRelay, getHighlightVideoCandidateUrls, getHighlightVideoUrl, getRelayOriginsForAppState } from '../services/cloud';
 import { HIGHLIGHT_CATEGORIES } from './HighlightPickerModal';
 
 interface TVOverlayProps {
@@ -77,8 +77,16 @@ const HighlightBroadcastViewport: React.FC<HighlightBroadcastViewportProps> = ({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [videoError, setVideoError] = useState(false);
+  const [candidateIdx, setCandidateIdx] = useState(0);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [didAutoRetry, setDidAutoRetry] = useState(false);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const srcUrl = getHighlightVideoUrl(matchId, highlight.highlightId);
+  const candidateUrls = useMemo(
+    () => getHighlightVideoCandidateUrls(matchId, highlight.highlightId),
+    [matchId, highlight.highlightId]
+  );
+  const srcUrl = candidateUrls[candidateIdx] || getHighlightVideoUrl(matchId, highlight.highlightId);
   const catObj =
     HIGHLIGHT_CATEGORIES.find((c) => c.id === highlight.category) || HIGHLIGHT_CATEGORIES[0];
 
@@ -99,17 +107,24 @@ const HighlightBroadcastViewport: React.FC<HighlightBroadcastViewportProps> = ({
   };
 
   useEffect(() => {
+    if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setVideoError(false);
+    setCandidateIdx(0);
+    setDidAutoRetry(false);
+    setRetryNonce(0);
     setIsPlaying(true);
+    return () => {
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    };
   }, [highlight.highlightId]);
 
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
     v.playbackRate = Math.max(0.2, highlight.playbackSpeed || 1);
-  }, [highlight.playbackSpeed, highlight.highlightId]);
+  }, [highlight.playbackSpeed, highlight.highlightId, candidateIdx, retryNonce]);
 
   return (
     <div className="absolute inset-0 w-full h-full z-[88] bg-black animate-in fade-in duration-300 pointer-events-auto overflow-hidden flex items-center justify-center px-2 sm:px-4 pt-16 pb-20 sm:py-16">
@@ -223,7 +238,7 @@ const HighlightBroadcastViewport: React.FC<HighlightBroadcastViewportProps> = ({
         {!videoError ? (
           <video
             ref={videoRef}
-            key={srcUrl}
+            key={`${srcUrl}_${retryNonce}`}
             src={srcUrl}
             autoPlay
             playsInline
@@ -254,13 +269,40 @@ const HighlightBroadcastViewport: React.FC<HighlightBroadcastViewportProps> = ({
                 }
               }
             }}
-            onError={() => setVideoError(true)}
+            onError={() => {
+              if (candidateIdx + 1 < candidateUrls.length) {
+                setCandidateIdx((idx) => idx + 1);
+                return;
+              }
+              if (!didAutoRetry) {
+                setDidAutoRetry(true);
+                if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+                retryTimerRef.current = setTimeout(() => {
+                  setCandidateIdx(0);
+                  setRetryNonce((n) => n + 1);
+                }, 1100);
+                return;
+              }
+              setVideoError(true);
+            }}
           />
         ) : (
-          <div className="w-full h-full flex flex-col items-center justify-center text-center p-6 text-slate-300">
-            <span className="text-4xl mb-2">{catObj.icon}</span>
+          <div className="w-full h-full flex flex-col items-center justify-center text-center p-6 text-slate-300 gap-2">
+            <span className="text-4xl">{catObj.icon}</span>
             <p className="text-sm font-black uppercase">Video no disponible en este servidor</p>
-            <p className="text-xs text-slate-400 mt-1">Vuelve a enviarlo desde Jugadas Buenas / Monster Block en tu PC.</p>
+            <p className="text-xs text-slate-400">Vuelve a enviarlo desde Jugadas Buenas / Monster Block en tu PC.</p>
+            <button
+              type="button"
+              onClick={() => {
+                setCandidateIdx(0);
+                setDidAutoRetry(false);
+                setRetryNonce((n) => n + 1);
+                setVideoError(false);
+              }}
+              className="mt-1 px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs uppercase tracking-wider transition"
+            >
+              🔄 Reintentar
+            </button>
           </div>
         )}
       </div>
@@ -324,29 +366,127 @@ const HighlightBroadcastViewport: React.FC<HighlightBroadcastViewportProps> = ({
 };
 
 interface VarChallengeVideoViewportProps {
+  matchId: string;
   challenge: VarChallengeState;
   liveFrameUrl: string | null;
   fallbackStream?: MediaStream;
 }
 
 const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
+  matchId,
   challenge,
   liveFrameUrl,
   fallbackStream,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loadedImgsRef = useRef<(HTMLImageElement | null)[]>([]);
-  const liveImgRef = useRef<HTMLImageElement | null>(null);
+  const liveDirectImgRef = useRef<HTMLImageElement | null>(null);
+  const latestDirectUrlRef = useRef<string | null>(liveFrameUrl || challenge.replayDataUrl || null);
   const frameIdxRef = useRef<number>(0);
 
   const [isLoopPlaying, setIsLoopPlaying] = useState(true);
   const [frameTick, setFrameTick] = useState(0);
+  const [hasDirectLiveFrame, setHasDirectLiveFrame] = useState<boolean>(
+    Boolean(liveFrameUrl || challenge.replayDataUrl)
+  );
+  const [fallbackStreamDecoded, setFallbackStreamDecoded] = useState<boolean>(false);
 
   const replayFrames = Array.isArray(challenge.replayFrames)
     ? challenge.replayFrames.filter(Boolean)
     : [];
   const hasReplaySequence = replayFrames.length > 0;
   const isLiveStreamMode = challenge.liveStreamMode === 'live';
+
+  useEffect(() => {
+    const seed = liveFrameUrl || challenge.replayDataUrl || null;
+    if (seed) {
+      latestDirectUrlRef.current = seed;
+      setHasDirectLiveFrame(true);
+      if (liveDirectImgRef.current && liveDirectImgRef.current.src !== seed) {
+        liveDirectImgRef.current.src = seed;
+      }
+    }
+  }, [liveFrameUrl, challenge.replayDataUrl]);
+
+  // Recepción directa de frames EN VIVO dentro del visor (actualiza img.src directo sin re-renderizar todo TVOverlay)
+  useEffect(() => {
+    if (!isLiveStreamMode) return;
+    const matchKey = normalizeVarMatchKey(matchId);
+    const origins = getRelayOriginsForAppState();
+    let closed = false;
+    let lastLiveFrameAt = 0;
+
+    const applyDirectFrame = (frameDataUrl: string) => {
+      if (closed || !frameDataUrl) return;
+      lastLiveFrameAt = Date.now();
+      latestDirectUrlRef.current = frameDataUrl;
+      if (liveDirectImgRef.current && liveDirectImgRef.current.src !== frameDataUrl) {
+        liveDirectImgRef.current.src = frameDataUrl;
+      }
+      setHasDirectLiveFrame((prev) => (prev ? prev : true));
+    };
+
+    let bc: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel(`jsport_var_live_${matchKey}`);
+        bc.onmessage = (ev) => {
+          const msg = ev.data;
+          if (msg?.type === 'VAR_CHALLENGE_LIVE_FRAME' && typeof msg.frameDataUrl === 'string') {
+            applyDirectFrame(msg.frameDataUrl);
+          }
+        };
+      }
+    } catch {}
+
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    const connectWs = () => {
+      if (closed) return;
+      try {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+        ws.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(event.data);
+            if (
+              msg?.type === 'VAR_CHALLENGE_LIVE_FRAME' &&
+              normalizeVarMatchKey(msg.matchId || '') === matchKey &&
+              typeof msg.frameDataUrl === 'string'
+            ) {
+              applyDirectFrame(msg.frameDataUrl);
+            }
+          } catch {}
+        };
+        ws.onclose = () => {
+          if (!closed) reconnectTimer = setTimeout(connectWs, 1500);
+        };
+      } catch {}
+    };
+    connectWs();
+
+    const framePollTimer = setInterval(() => {
+      if (closed || Date.now() - lastLiveFrameAt < 500) return;
+      origins.forEach((origin) => {
+        fetch(`${origin}/api/var/challenge-frame/${encodeURIComponent(matchKey)}`, { cache: 'no-store' })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((res) => {
+            if (!closed && res?.found && typeof res.frameDataUrl === 'string') {
+              applyDirectFrame(res.frameDataUrl);
+            }
+          })
+          .catch(() => {});
+      });
+    }, 350);
+
+    return () => {
+      closed = true;
+      clearInterval(framePollTimer);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      try { bc?.close(); } catch {}
+      try { ws?.close(); } catch {}
+    };
+  }, [matchId, isLiveStreamMode]);
 
   const drawImageToCanvas = React.useCallback((img: HTMLImageElement | null) => {
     const canvas = canvasRef.current;
@@ -385,7 +525,7 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
     setFrameTick(0);
     setIsLoopPlaying(true);
 
-    if (replayFrames.length === 0) return;
+    if (replayFrames.length === 0 || isLiveStreamMode) return;
 
     let cancelled = false;
     replayFrames.forEach((src, idx) => {
@@ -393,7 +533,7 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
       img.onload = () => {
         if (cancelled) return;
         loadedImgsRef.current[idx] = img;
-        if (idx === frameIdxRef.current || (idx === 0 && !isLiveStreamMode)) {
+        if (idx === frameIdxRef.current || idx === 0) {
           drawImageToCanvas(img);
         }
       };
@@ -407,7 +547,7 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
   }, [challenge.updatedAt, replayFrames.length, isLiveStreamMode, drawImageToCanvas]);
 
   useEffect(() => {
-    if (isLiveStreamMode && liveFrameUrl) return;
+    if (isLiveStreamMode) return;
     if (!hasReplaySequence) return;
 
     const currentLoaded = loadedImgsRef.current[frameIdxRef.current];
@@ -439,7 +579,6 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
     return () => clearInterval(timer);
   }, [
     isLiveStreamMode,
-    liveFrameUrl,
     hasReplaySequence,
     isLoopPlaying,
     replayFrames.length,
@@ -447,22 +586,6 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
     challenge.slowMoSpeed,
     drawImageToCanvas,
   ]);
-
-  useEffect(() => {
-    if (!isLiveStreamMode || !liveFrameUrl) return;
-    let cancelled = false;
-    const img = liveImgRef.current || new Image();
-    liveImgRef.current = img;
-    img.onload = () => {
-      if (!cancelled) {
-        drawImageToCanvas(img);
-      }
-    };
-    img.src = liveFrameUrl;
-    return () => {
-      cancelled = true;
-    };
-  }, [isLiveStreamMode, liveFrameUrl, drawImageToCanvas]);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{ active: boolean; startX: number; startY: number; baseX: number; baseY: number }>({
@@ -703,6 +826,20 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
           onTouchEnd={stopDrag}
           onTouchCancel={stopDrag}
         >
+          {(hasDirectLiveFrame || latestDirectUrlRef.current) && (
+            <img
+              ref={(el) => {
+                liveDirectImgRef.current = el;
+                if (el && latestDirectUrlRef.current && el.src !== latestDirectUrlRef.current) {
+                  el.src = latestDirectUrlRef.current;
+                }
+              }}
+              src={latestDirectUrlRef.current || undefined}
+              alt="Señal VAR en vivo"
+              style={mediaTransformStyle}
+              className="absolute inset-0 w-full h-full object-contain bg-black pointer-events-none select-none"
+            />
+          )}
           <video
             autoPlay
             playsInline
@@ -710,10 +847,21 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
             ref={(el) => {
               if (el && el.srcObject !== fallbackStream) {
                 el.srcObject = fallbackStream;
+                el.play().catch(() => {});
               }
             }}
+            onLoadedData={(e) => {
+              const v = e.currentTarget;
+              if (v.readyState >= 2 && v.videoWidth > 0) setFallbackStreamDecoded(true);
+            }}
+            onPlaying={(e) => {
+              const v = e.currentTarget;
+              if (v.readyState >= 2 && v.videoWidth > 0) setFallbackStreamDecoded(true);
+            }}
             style={mediaTransformStyle}
-            className="w-full h-full object-contain bg-black pointer-events-none"
+            className={`relative z-10 w-full h-full object-contain bg-black pointer-events-none transition-opacity ${
+              fallbackStreamDecoded ? 'opacity-100' : 'opacity-0'
+            }`}
           />
           {zoom > 1 && (
             <div className="absolute top-2.5 right-2.5 z-20 pointer-events-none bg-black/75 border border-cyan-400/40 rounded-lg px-2 py-0.5 text-[10px] font-mono font-bold text-cyan-300">
@@ -732,7 +880,61 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
     );
   }
 
-  if (hasReplaySequence || (isLiveStreamMode && liveFrameUrl)) {
+  if (isLiveStreamMode) {
+    return (
+      <div className="relative w-full h-full flex items-center justify-center bg-black px-2 sm:px-4 pt-16 pb-20 sm:py-16">
+        <div
+          ref={viewportRef}
+          className={frameBoxClass}
+          onWheel={handleWheel}
+          onMouseDown={handleMouseDown}
+          onMouseMove={handleMouseMove}
+          onMouseUp={stopDrag}
+          onMouseLeave={stopDrag}
+          onDoubleClick={handleDoubleClick}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={stopDrag}
+          onTouchCancel={stopDrag}
+        >
+          <img
+            ref={(el) => {
+              liveDirectImgRef.current = el;
+              if (el && latestDirectUrlRef.current && el.src !== latestDirectUrlRef.current) {
+                el.src = latestDirectUrlRef.current;
+              }
+            }}
+            src={latestDirectUrlRef.current || undefined}
+            alt="Desafío VAR En Vivo"
+            style={mediaTransformStyle}
+            className={`w-full h-full object-contain bg-black select-none pointer-events-none ${
+              hasDirectLiveFrame || latestDirectUrlRef.current ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
+          {!(hasDirectLiveFrame || latestDirectUrlRef.current) && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center text-cyan-300 font-mono text-xs animate-pulse">
+              Conectando señal VAR en vivo...
+            </div>
+          )}
+          {zoom > 1 && (
+            <div className="absolute top-2.5 right-2.5 z-20 pointer-events-none bg-black/75 border border-cyan-400/40 rounded-lg px-2 py-0.5 text-[10px] font-mono font-bold text-cyan-300">
+              ZOOM {zoom.toFixed(1)}x · Arrastra
+            </div>
+          )}
+        </div>
+
+        <div className="absolute bottom-20 md:bottom-24 left-1/2 -translate-x-1/2 z-30 flex flex-wrap justify-center items-center gap-2 bg-slate-950/90 backdrop-blur-md border border-emerald-500/45 rounded-full px-3 py-1.5 shadow-2xl pointer-events-auto max-w-[95%]">
+          <span className="w-2 h-2 rounded-full bg-red-500 animate-ping" />
+          <span className="text-[10px] font-black uppercase tracking-widest text-emerald-300 font-mono whitespace-nowrap">
+            EN VIVO
+          </span>
+          {renderZoomControls()}
+        </div>
+      </div>
+    );
+  }
+
+  if (hasReplaySequence) {
     const speedLabel = formatVarSpeedLabel(challenge.slowMoSpeed);
     return (
       <div className="relative w-full h-full flex items-center justify-center bg-black px-2 sm:px-4 pt-16 pb-20 sm:py-16">
@@ -763,46 +965,35 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
         </div>
 
         <div className="absolute bottom-20 md:bottom-24 left-1/2 -translate-x-1/2 z-30 flex flex-wrap justify-center items-center gap-2 bg-slate-950/90 backdrop-blur-md border border-cyan-500/35 rounded-full px-3 py-1.5 shadow-2xl pointer-events-auto max-w-[95%]">
-          {isLiveStreamMode && liveFrameUrl ? (
-            <>
-              <span className="w-2 h-2 rounded-full bg-red-500 animate-ping" />
-              <span className="text-[10px] font-black uppercase tracking-widest text-emerald-300 font-mono whitespace-nowrap">
-                EN VIVO
-              </span>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                onClick={() => setIsLoopPlaying((p) => !p)}
-                className="w-6 h-6 rounded-full bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs flex items-center justify-center cursor-pointer transition"
-                title={isLoopPlaying ? 'Pausar video' : 'Reproducir video'}
-              >
-                {isLoopPlaying ? '⏸' : '▶'}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  frameIdxRef.current = 0;
-                  setFrameTick(0);
-                  const first = loadedImgsRef.current[0];
-                  if (first) drawImageToCanvas(first);
-                  setIsLoopPlaying(true);
-                }}
-                className="w-6 h-6 rounded-full bg-white/10 hover:bg-white/20 text-white font-black text-xs flex items-center justify-center cursor-pointer transition"
-                title="Reiniciar repetición"
-              >
-                ↺
-              </button>
-              <span className="text-[10px] font-black uppercase tracking-wider text-cyan-300 font-mono whitespace-nowrap">
-                {speedLabel}
-              </span>
-              {replayFrames.length > 1 && (
-                <span className="text-[10px] font-mono text-slate-400 pl-1 border-l border-white/15">
-                  {frameTick + 1}/{replayFrames.length}
-                </span>
-              )}
-            </>
+          <button
+            type="button"
+            onClick={() => setIsLoopPlaying((p) => !p)}
+            className="w-6 h-6 rounded-full bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs flex items-center justify-center cursor-pointer transition"
+            title={isLoopPlaying ? 'Pausar video' : 'Reproducir video'}
+          >
+            {isLoopPlaying ? '⏸' : '▶'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              frameIdxRef.current = 0;
+              setFrameTick(0);
+              const first = loadedImgsRef.current[0];
+              if (first) drawImageToCanvas(first);
+              setIsLoopPlaying(true);
+            }}
+            className="w-6 h-6 rounded-full bg-white/10 hover:bg-white/20 text-white font-black text-xs flex items-center justify-center cursor-pointer transition"
+            title="Reiniciar repetición"
+          >
+            ↺
+          </button>
+          <span className="text-[10px] font-black uppercase tracking-wider text-cyan-300 font-mono whitespace-nowrap">
+            {speedLabel}
+          </span>
+          {replayFrames.length > 1 && (
+            <span className="text-[10px] font-mono text-slate-400 pl-1 border-l border-white/15">
+              {frameTick + 1}/{replayFrames.length}
+            </span>
           )}
           {renderZoomControls()}
         </div>
@@ -1034,7 +1225,6 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
   const varPeerRef = useRef<Peer | null>(null);
   const replayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cameraBuffersRef = useRef<{ [camId: string]: ImageData[] }>({});
-  const [liveChallengeFrame, setLiveChallengeFrame] = useState<string | null>(null);
   const [remoteChallengeClip, setRemoteChallengeClip] = useState<VarChallengeState | null>(null);
 
   // Sync full VAR challenge clip (with replayFrames) via WS / BroadcastChannel / HTTP relay
@@ -1126,86 +1316,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
     };
   }, [match.matchId, match.varChallenge?.isActive, match.varChallenge?.updatedAt]);
 
-  useEffect(() => {
-    const isActiveLive = Boolean(
-      match.varChallenge?.isActive && match.varChallenge?.liveStreamMode === 'live'
-    );
-    if (!isActiveLive) {
-      setLiveChallengeFrame(null);
-      return;
-    }
-
-    const matchKey = normalizeVarMatchKey(match.matchId);
-    const origins = getRelayOriginsForAppState();
-    let lastWsFrameAt = 0;
-    let bc: BroadcastChannel | null = null;
-    try {
-      if (typeof BroadcastChannel !== 'undefined') {
-        bc = new BroadcastChannel(`jsport_var_live_${matchKey}`);
-        bc.onmessage = (ev) => {
-          const msg = ev.data;
-          if (msg?.type === 'VAR_CHALLENGE_LIVE_FRAME' && typeof msg.frameDataUrl === 'string') {
-            lastWsFrameAt = Date.now();
-            setLiveChallengeFrame(msg.frameDataUrl);
-          }
-        };
-      }
-    } catch {}
-
-    let ws: WebSocket | null = null;
-    let closed = false;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const connectWs = () => {
-      if (closed) return;
-      try {
-        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-        ws.onmessage = (event) => {
-          try {
-            const msg = JSON.parse(event.data);
-            if (
-              msg?.type === 'VAR_CHALLENGE_LIVE_FRAME' &&
-              normalizeVarMatchKey(msg.matchId || '') === matchKey &&
-              typeof msg.frameDataUrl === 'string'
-            ) {
-              lastWsFrameAt = Date.now();
-              setLiveChallengeFrame(msg.frameDataUrl);
-            }
-          } catch {}
-        };
-        ws.onclose = () => {
-          if (!closed) {
-            reconnectTimer = setTimeout(connectWs, 2000);
-          }
-        };
-      } catch {}
-    };
-
-    connectWs();
-
-    const framePollTimer = setInterval(() => {
-      if (closed || Date.now() - lastWsFrameAt < 650) return;
-      origins.forEach((origin) => {
-        fetch(`${origin}/api/var/challenge-frame/${encodeURIComponent(matchKey)}`, { cache: 'no-store' })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((res) => {
-            if (!closed && res?.found && typeof res.frameDataUrl === 'string') {
-              setLiveChallengeFrame(res.frameDataUrl);
-            }
-          })
-          .catch(() => {});
-      });
-    }, 550);
-
-    return () => {
-      closed = true;
-      clearInterval(framePollTimer);
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      try { bc?.close(); } catch {}
-      try { ws?.close(); } catch {}
-    };
-  }, [match.matchId, match.varChallenge?.isActive, match.varChallenge?.liveStreamMode]);
+  const liveChallengeFrame = match.varChallenge?.replayDataUrl || remoteChallengeClip?.replayDataUrl || null;
 
   // --- HALFTIME ("MEDIO TIEMPO") LIVE CAMERA FEEDS ---
   const [halftimeFeedMap, setHalftimeFeedMap] = useState<
@@ -1500,9 +1611,9 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
   // en la consola VAR (VARConsole.tsx) para evitar colisiones de ID con el celular transmisor.
 
 
-  // 2. Rolling Buffer Capture Loop (Captura frames cada 100ms)
+  // 2. Rolling Buffer Capture Loop (solo cuando el panel VAR interno está activo)
   useEffect(() => {
-    if (replayActive) return; // Congela el búfer al estar activa la repetición
+    if (!showVarDashboard || replayActive) return;
 
     const interval = setInterval(() => {
       cameras.forEach(cam => {
@@ -1550,7 +1661,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
     }, 100);
 
     return () => clearInterval(interval);
-  }, [cameras, replayActive]);
+  }, [cameras, replayActive, showVarDashboard]);
 
   // 3. Replay Rendering Loop (Dibuja los frames y avanza el playhead)
   useEffect(() => {
@@ -2176,6 +2287,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
             {/* Full-screen Media Viewport: Smooth slow-motion video sequence, real-time stream, or fallback */}
             <div className="absolute inset-0 w-full h-full flex items-center justify-center bg-black z-0">
               <VarChallengeVideoViewport
+                matchId={match.matchId}
                 challenge={ch}
                 liveFrameUrl={liveChallengeFrame}
                 fallbackStream={matchedWirelessCam?.stream}

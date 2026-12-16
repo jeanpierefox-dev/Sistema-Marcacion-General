@@ -579,10 +579,10 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       }
     };
 
-    // Frames ligeros y rápidos para tiempo real (sin lag ni acumulación en móviles)
-    const captureFrame = (): string => captureNativeFrame(captureCanvas, captureCtx, 640, 0.55);
+    // Frames ligeros y rápidos para tiempo real (encode rápido ~6-10ms sin congelar móviles)
+    const captureFrame = (): string => captureNativeFrame(captureCanvas, captureCtx, 480, 0.52);
 
-    const captureRelayThumbFrame = (): string => captureNativeFrame(cloudCanvas, cloudCtx, 480, 0.5);
+    const captureRelayThumbFrame = (): string => captureNativeFrame(cloudCanvas, cloudCtx, 360, 0.45);
 
     const applyResolvedInfo = (info: ResolvedCodeInfo) => {
       if (!info.found) return;
@@ -786,14 +786,14 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         return;
       }
 
-      // Ritmo adaptativo para que el video nunca se acumule ni se vuelva lento en el celular
-      const minFrameGapMs = Math.max(66, Math.min(180, Math.round(lastFrameEncodeMs * 2.2)));
+      // Ritmo adaptativo ágil (~25fps objetivo) sin acumular frames viejos
+      const minFrameGapMs = Math.max(40, Math.min(110, Math.round(lastFrameEncodeMs * 1.4)));
       if (now - lastFrameSentAt < minFrameGapMs) {
         return;
       }
 
       // Evitar acumulación de frames viejos si el WebSocket está temporalmente congestionado
-      if (wsOpen && wsRef.current && wsRef.current.bufferedAmount > 64 * 1024) {
+      if (wsOpen && wsRef.current && wsRef.current.bufferedAmount > 128 * 1024) {
         return;
       }
 
@@ -964,7 +964,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
     };
 
     sendRelayFrame();
-    relayTimerRef.current = setInterval(sendRelayFrame, 66);
+    relayTimerRef.current = setInterval(sendRelayFrame, 40);
 
     // CANAL 3: PeerJS WebRTC (MediaCall 30fps + DataChannel directo al código / hostPeerIds sin tumbar llamadas vivas)
     let peerRetries = 0;

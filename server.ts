@@ -463,15 +463,17 @@ async function startServer() {
             updatedAt,
           };
           wss.clients.forEach((client) => {
-            if (client !== ws && client.readyState === WebSocket.OPEN) {
-              client.send(
-                JSON.stringify({
-                  type: 'VAR_CHALLENGE_LIVE_FRAME',
-                  matchId: matchKey,
-                  frameDataUrl: parsed.frameDataUrl,
-                  updatedAt,
-                })
-              );
+            if (client !== ws && client.readyState === WebSocket.OPEN && client.bufferedAmount < 160 * 1024) {
+              try {
+                client.send(
+                  JSON.stringify({
+                    type: 'VAR_CHALLENGE_LIVE_FRAME',
+                    matchId: matchKey,
+                    frameDataUrl: parsed.frameDataUrl,
+                    updatedAt,
+                  })
+                );
+              } catch {}
             }
           });
         } else if (parsed.type === 'VAR_HIGHLIGHT_UPDATE' && parsed.matchId) {
@@ -521,7 +523,7 @@ async function startServer() {
           wss.clients.forEach((client) => {
             if (client !== ws && client.readyState === WebSocket.OPEN) {
               otherClientsCount++;
-              if (client.bufferedAmount < 512 * 1024) {
+              if (client.bufferedAmount < 160 * 1024) {
                 try {
                   client.send(JSON.stringify({ type: 'VAR_FRAME', matchId: matchKey, ...camEntry, camera: camEntry }));
                 } catch {}
@@ -1116,8 +1118,8 @@ async function startServer() {
 
   app.use("/api/var", (_req, res, next) => {
     res.header("Access-Control-Allow-Origin", "*");
-    res.header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-    res.header("Access-Control-Allow-Headers", "Content-Type, Range, X-File-Name, X-Highlight-Id");
+    res.header("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS");
+    res.header("Access-Control-Allow-Headers", "Content-Type, Range, X-File-Name, X-Highlight-Id, X-Upload-Id, X-Chunk-Index, X-Total-Chunks");
     res.header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length");
     res.header("Cache-Control", "no-store, no-cache, must-revalidate");
     if (_req.method === "OPTIONS") return res.sendStatus(204);
@@ -1219,7 +1221,7 @@ async function startServer() {
     if (camEntry.frameDataUrl) {
       const wsMsg = JSON.stringify({ type: 'VAR_FRAME', matchId: matchKey, ...camEntry, camera: camEntry });
       wss.clients.forEach((client) => {
-        if (client.readyState === WebSocket.OPEN && client.bufferedAmount < 512 * 1024) {
+        if (client.readyState === WebSocket.OPEN && client.bufferedAmount < 160 * 1024) {
           try { client.send(wsMsg); } catch {}
         }
       });
@@ -1303,10 +1305,24 @@ async function startServer() {
   });
 
   // Ephemeral in-memory relay for PC-selected highlight clips (Jugadas Buenas / Monster Block).
-  // Never written to Firestore or disk; freed immediately on DELETE or replacement.
+  // Supports both single POST and chunked uploads to avoid Cloud Run 32MB request body limits.
+  const varHighlightUploadChunks: Record<
+    string,
+    {
+      chunks: (Buffer | null)[];
+      totalChunks: number;
+      totalBytes: number;
+      contentType: string;
+      fileName: string;
+      highlightId: string;
+      matchKey: string;
+      updatedAt: number;
+    }
+  > = {};
+
   app.post(
     "/api/var/highlight-video/:matchId",
-    express.raw({ type: "*/*", limit: "45mb" }),
+    express.raw({ type: "*/*", limit: "25mb" }),
     (req, res) => {
       const matchKey = normalizeVarMatchKey(req.params.matchId);
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
@@ -1317,9 +1333,58 @@ async function startServer() {
       const contentType = rawType.startsWith("video/") ? rawType : "video/webm";
       const fileName = String(req.get("X-File-Name") || "highlight.webm").slice(0, 120);
       const highlightId = String(req.get("X-Highlight-Id") || `hl_${Date.now()}`).slice(0, 64);
+
+      const totalChunksRaw = Number(req.get("X-Total-Chunks") || req.query.totalChunks || 1);
+      const chunkIndexRaw = Number(req.get("X-Chunk-Index") || req.query.chunkIndex || 0);
+      const totalChunks = Number.isFinite(totalChunksRaw) && totalChunksRaw > 1 ? Math.min(200, Math.floor(totalChunksRaw)) : 1;
+      const chunkIndex = Number.isFinite(chunkIndexRaw) && chunkIndexRaw >= 0 ? Math.floor(chunkIndexRaw) : 0;
+      const uploadId = String(req.get("X-Upload-Id") || req.query.uploadId || highlightId).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+
+      const now = Date.now();
+      for (const [k, v] of Object.entries(varHighlightUploadChunks)) {
+        if (now - v.updatedAt > 3 * 60 * 1000) delete varHighlightUploadChunks[k];
+      }
+
+      let finalBuf = buf;
+      if (totalChunks > 1) {
+        if (chunkIndex >= totalChunks) {
+          return res.status(400).json({ ok: false, error: "Invalid chunk index" });
+        }
+        const entryKey = `${matchKey}_${uploadId}`;
+        if (!varHighlightUploadChunks[entryKey] || varHighlightUploadChunks[entryKey].totalChunks !== totalChunks) {
+          varHighlightUploadChunks[entryKey] = {
+            chunks: new Array(totalChunks).fill(null),
+            totalChunks,
+            totalBytes: 0,
+            contentType,
+            fileName,
+            highlightId,
+            matchKey,
+            updatedAt: now,
+          };
+        }
+        const entry = varHighlightUploadChunks[entryKey];
+        const prevSize = entry.chunks[chunkIndex]?.length || 0;
+        const nextTotal = entry.totalBytes - prevSize + buf.length;
+        if (nextTotal > 95 * 1024 * 1024) {
+          delete varHighlightUploadChunks[entryKey];
+          return res.status(413).json({ ok: false, error: "El video supera el máximo de 95 MB." });
+        }
+        entry.chunks[chunkIndex] = buf;
+        entry.totalBytes = nextTotal;
+        entry.updatedAt = now;
+
+        const missing = entry.chunks.some((c) => !c);
+        if (missing) {
+          return res.json({ ok: true, completed: false, receivedChunk: chunkIndex, totalChunks });
+        }
+        finalBuf = Buffer.concat(entry.chunks as Buffer[]);
+        delete varHighlightUploadChunks[entryKey];
+      }
+
       const updatedAt = Date.now();
       varHighlightVideos[matchKey] = {
-        buffer: buf,
+        buffer: finalBuf,
         contentType,
         fileName,
         highlightId,
@@ -1336,7 +1401,7 @@ async function startServer() {
           try { client.send(wsPayload); } catch {}
         }
       });
-      res.json({ ok: true, matchId: matchKey, highlightId, sizeBytes: buf.length, updatedAt });
+      res.json({ ok: true, completed: true, matchId: matchKey, highlightId, sizeBytes: finalBuf.length, updatedAt });
     }
   );
 

@@ -683,55 +683,93 @@ export const publishVarChallengeClip = (matchId: string, challenge: any) => {
   });
 };
 
-export const publishVarChallengeLiveFrame = (matchId: string, frameDataUrl: string) => {
+export const publishVarChallengeLiveFrame = async (matchId: string, frameDataUrl: string): Promise<void> => {
   if (typeof window === 'undefined' || !frameDataUrl) return;
   const matchKey = normalizeVarSyncKey(matchId);
   const updatedAt = Date.now();
-  getRelayOriginsForAppState().forEach((origin) => {
-    fetch(`${origin}/api/var/challenge-frame/${encodeURIComponent(matchKey)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ frameDataUrl, updatedAt }),
-    }).catch(() => {});
-  });
+  await Promise.all(
+    getRelayOriginsForAppState().map((origin) =>
+      fetch(`${origin}/api/var/challenge-frame/${encodeURIComponent(matchKey)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ frameDataUrl, updatedAt }),
+      }).catch(() => {})
+    )
+  );
 };
 
 export const uploadHighlightVideoToRelay = async (
   matchId: string,
   file: Blob,
-  opts: { highlightId: string; fileName: string }
+  opts: { highlightId: string; fileName: string; onProgress?: (pct: number) => void }
 ): Promise<{ ok: boolean; error?: string }> => {
-  if (typeof window === 'undefined' || !file) return { ok: false, error: 'Archivo inválido' };
-  if (file.size > 44 * 1024 * 1024) {
-    return { ok: false, error: 'El archivo supera 44 MB. Recorta la jugada antes de enviarla.' };
+  if (typeof window === 'undefined' || !file || file.size === 0) {
+    return { ok: false, error: 'Archivo de video inválido o vacío.' };
+  }
+  const MAX_HIGHLIGHT_BYTES = 90 * 1024 * 1024;
+  if (file.size > MAX_HIGHLIGHT_BYTES) {
+    return {
+      ok: false,
+      error: 'El video supera 90 MB. Marca "Inicio" y "Fin" de la jugada para recortar y enviarlo en vivo.',
+    };
   }
   const matchKey = normalizeVarSyncKey(matchId);
   const contentType = file.type && file.type.startsWith('video/') ? file.type : 'video/webm';
   const origins = getRelayOriginsForAppState();
+  const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB chunks cleanly bypass Cloud Run / proxy 32MB request limits
+  const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+  const uploadId = `${opts.highlightId}_${Date.now().toString(36)}`;
+
   let anyOk = false;
   let lastError = 'No se pudo subir el video al servidor en vivo.';
-  await Promise.all(
-    origins.map(async (origin) => {
-      try {
-        const resp = await fetch(`${origin}/api/var/highlight-video/${encodeURIComponent(matchKey)}`, {
+
+  const uploadToOrigin = async (origin: string): Promise<boolean> => {
+    for (let idx = 0; idx < totalChunks; idx++) {
+      const start = idx * CHUNK_SIZE;
+      const end = Math.min(file.size, start + CHUNK_SIZE);
+      const chunk = totalChunks === 1 ? file : file.slice(start, end, contentType);
+      const resp = await fetch(
+        `${origin}/api/var/highlight-video/${encodeURIComponent(matchKey)}?uploadId=${encodeURIComponent(uploadId)}&chunkIndex=${idx}&totalChunks=${totalChunks}`,
+        {
           method: 'POST',
           headers: {
             'Content-Type': contentType,
             'X-File-Name': encodeURIComponent(opts.fileName || 'highlight.webm'),
             'X-Highlight-Id': opts.highlightId,
+            'X-Upload-Id': uploadId,
+            'X-Chunk-Index': String(idx),
+            'X-Total-Chunks': String(totalChunks),
           },
-          body: file,
-        });
-        if (resp.ok) {
-          anyOk = true;
-        } else {
-          lastError = `Error HTTP ${resp.status}`;
+          body: chunk,
         }
+      );
+      if (!resp.ok) {
+        const bodyText = await resp.text().catch(() => '');
+        let detail = `Error HTTP ${resp.status}`;
+        try {
+          const j = JSON.parse(bodyText);
+          if (j?.error) detail = j.error;
+        } catch {}
+        throw new Error(detail);
+      }
+      if (origin === origins[0]) {
+        opts.onProgress?.(Math.round(((idx + 1) / totalChunks) * 100));
+      }
+    }
+    return true;
+  };
+
+  await Promise.all(
+    origins.map(async (origin) => {
+      try {
+        await uploadToOrigin(origin);
+        anyOk = true;
       } catch (e: any) {
         lastError = e?.message || lastError;
       }
     })
   );
+
   return anyOk ? { ok: true } : { ok: false, error: lastError };
 };
 
@@ -749,6 +787,20 @@ export const getHighlightVideoUrl = (matchId: string, highlightId?: string): str
   const matchKey = normalizeVarSyncKey(matchId);
   const q = highlightId ? `?h=${encodeURIComponent(highlightId)}` : '';
   return `/api/var/highlight-video/${encodeURIComponent(matchKey)}${q}`;
+};
+
+export const getHighlightVideoCandidateUrls = (matchId: string, highlightId?: string): string[] => {
+  const rel = getHighlightVideoUrl(matchId, highlightId);
+  if (typeof window === 'undefined') return [rel];
+  const current = window.location.origin;
+  const origins = getRelayOriginsForAppState();
+  const candidates = [rel];
+  origins.forEach((origin) => {
+    if (origin && origin !== current) {
+      candidates.push(`${origin}${rel}`);
+    }
+  });
+  return Array.from(new Set(candidates));
 };
 
 if (typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-')) {
