@@ -41,14 +41,32 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
   const [cameraLabel, setCameraLabel] = useState('Cámara Celular VAR');
   const [assignedSection, setAssignedSection] = useState<string>('attack');
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
-  const [rotationDeg, setRotationDeg] = useState<0 | 90 | 270>(0);
+  const [rotationDeg, setRotationDeg] = useState<0 | 90 | 270>(() => {
+    try {
+      const saved = Number(localStorage.getItem('jsport_var_tx_rotation_deg') || '0');
+      return saved === 90 || saved === 270 ? saved : 0;
+    } catch {
+      return 0;
+    }
+  });
   const [status, setStatus] = useState<'idle' | 'connecting' | 'streaming' | 'error'>('idle');
   const [errorMessage, setErrorMessage] = useState('');
   const [resolvedCodeBadge, setResolvedCodeBadge] = useState<string | null>(null);
-  const [isLandscapeLocked, setIsLandscapeLocked] = useState<boolean>(false);
+  const [isLandscapeLocked, setIsLandscapeLocked] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('jsport_var_tx_landscape_locked') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [isViewportPortrait, setIsViewportPortrait] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerHeight > window.innerWidth : false
+  );
 
-  const rotationDegRef = useRef<0 | 90 | 270>(0);
+  const rotationDegRef = useRef<0 | 90 | 270>(rotationDeg);
   rotationDegRef.current = rotationDeg;
+  const isLandscapeLockedRef = useRef<boolean>(isLandscapeLocked);
+  isLandscapeLockedRef.current = isLandscapeLocked;
 
   const statusRef = useRef<'idle' | 'connecting' | 'streaming' | 'error'>('idle');
   const setStatusSafe = (next: 'idle' | 'connecting' | 'streaming' | 'error') => {
@@ -68,12 +86,15 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
     `cam_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
   );
   const wsRef = useRef<WebSocket | null>(null);
+  const matchBcRef = useRef<BroadcastChannel | null>(null);
+  const codesBcRef = useRef<BroadcastChannel | null>(null);
   const wsRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const relayTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const peerRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const relayConnectedRef = useRef<boolean>(false);
   const cloudRelayConnectedRef = useRef<boolean>(false);
   const p2pConnectedRef = useRef<boolean>(false);
+  const consoleVideoDecodedAtRef = useRef<number>(0);
   const activeSessionRef = useRef<{ matchId: string; label: string; section: string; code: string } | null>(null);
   const stoppedRef = useRef<boolean>(false);
 
@@ -212,12 +233,16 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         const getParam = (key: string) => searchParams.get(key) || hashParams.get(key);
 
         const urlCamCode = getParam('camCode') || getParam('code') || '';
-        const cleanCode = normalizeVarConnectCode(urlCamCode);
+        const urlMatchId = getParam('var') || getParam('var_code') || getParam('matchId') || getParam('id');
+        const normalizedMatchAsCode = normalizeVarConnectCode(urlMatchId || '');
+        const matchParamLooksLikeVarCode =
+          !urlCamCode && /^(CAM|VAR)-[A-Z0-9_-]{3,}$/.test(normalizedMatchAsCode);
+
+        const cleanCode = normalizeVarConnectCode(urlCamCode || (matchParamLooksLikeVarCode ? urlMatchId || '' : ''));
         if (cleanCode) setConnectCode(cleanCode);
 
-        const urlMatchId = getParam('var') || getParam('var_code') || getParam('matchId') || getParam('id');
         let currentMatchId = '';
-        if (urlMatchId) {
+        if (urlMatchId && !matchParamLooksLikeVarCode) {
           currentMatchId = urlMatchId.trim();
           setMatchId(currentMatchId);
         }
@@ -264,8 +289,30 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
     return () => {
       window.removeEventListener('beforeunload', handleUnload);
       stoppedRef.current = true;
-      try { (screen.orientation as any)?.unlock?.(); } catch {}
       stopTransmission();
+    };
+  }, []);
+
+  // Mantener la orientación elegida fija hasta que el usuario decida cambiarla o salir
+  useEffect(() => {
+    const syncViewportAndLock = () => {
+      setIsViewportPortrait(window.innerHeight > window.innerWidth);
+      if (isLandscapeLockedRef.current) {
+        try {
+          (screen.orientation as any)?.lock?.('landscape')?.catch?.(() => {});
+        } catch {}
+      }
+    };
+    syncViewportAndLock();
+    window.addEventListener('resize', syncViewportAndLock);
+    window.addEventListener('orientationchange', syncViewportAndLock);
+    document.addEventListener('visibilitychange', syncViewportAndLock);
+    document.addEventListener('fullscreenchange', syncViewportAndLock);
+    return () => {
+      window.removeEventListener('resize', syncViewportAndLock);
+      window.removeEventListener('orientationchange', syncViewportAndLock);
+      document.removeEventListener('visibilitychange', syncViewportAndLock);
+      document.removeEventListener('fullscreenchange', syncViewportAndLock);
     };
   }, []);
 
@@ -377,6 +424,14 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       } catch {}
       wsRef.current = null;
     }
+    if (matchBcRef.current) {
+      try { matchBcRef.current.close(); } catch {}
+      matchBcRef.current = null;
+    }
+    if (codesBcRef.current) {
+      try { codesBcRef.current.close(); } catch {}
+      codesBcRef.current = null;
+    }
     dataConnsRef.current.forEach((conn) => {
       try {
         conn.close();
@@ -417,6 +472,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
     relayConnectedRef.current = false;
     cloudRelayConnectedRef.current = false;
     p2pConnectedRef.current = false;
+    consoleVideoDecodedAtRef.current = 0;
     activeSessionRef.current = { matchId: cleanId, label, section, code: cleanCode };
 
     setStatusSafe('connecting');
@@ -430,15 +486,25 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
     const relayOrigins = getVarRelayOrigins(false);
 
     const captureCanvas = document.createElement('canvas');
-    const captureCtx = captureCanvas.getContext('2d');
+    const captureCtx = captureCanvas.getContext('2d', { alpha: false });
     const cloudCanvas = document.createElement('canvas');
-    const cloudCtx = cloudCanvas.getContext('2d');
+    const cloudCtx = cloudCanvas.getContext('2d', { alpha: false });
+    let matchBcKey = '';
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        matchBcKey = matchKey;
+        matchBcRef.current = new BroadcastChannel(`jsport_var_${matchKey}`);
+        codesBcRef.current = new BroadcastChannel('jsport_var_codes');
+      }
+    } catch {}
     const connectStartedAt = Date.now();
     let relayFailures = 0;
     let postInFlight = false;
     let lastResolveCheck = 0;
     let lastPeerRedialAt = 0;
     let lastCloudRelayAt = 0;
+    let lastFrameSentAt = 0;
+    let lastFrameEncodeMs = 0;
     const pendingDialTargets = new Set<string>();
     const dialedTargetsAt = new Map<string, number>();
     const mediaCallStartedAt = new Map<any, number>();
@@ -488,7 +554,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
           ctx.clearRect(0, 0, cw, ch);
           ctx.save();
           ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = 'high';
+          ctx.imageSmoothingQuality = 'low';
           ctx.translate(cw / 2, ch / 2);
           ctx.rotate((rot * Math.PI) / 180);
           ctx.drawImage(videoEl, -dw / 2, -dh / 2, dw, dh);
@@ -504,9 +570,8 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
           canvas.width = cw;
           canvas.height = ch;
         }
-        ctx.clearRect(0, 0, cw, ch);
         ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'medium';
+        ctx.imageSmoothingQuality = 'low';
         ctx.drawImage(videoEl, 0, 0, vw, vh, 0, 0, cw, ch);
         return canvas.toDataURL('image/jpeg', quality);
       } catch {
@@ -514,10 +579,10 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       }
     };
 
-    // Frames rápidos para tiempo real (<38 KB por cuadro, baja latencia desde celular)
-    const captureFrame = (): string => captureNativeFrame(captureCanvas, captureCtx, 720, 0.62);
+    // Frames ligeros y rápidos para tiempo real (sin lag ni acumulación en móviles)
+    const captureFrame = (): string => captureNativeFrame(captureCanvas, captureCtx, 640, 0.55);
 
-    const captureRelayThumbFrame = (): string => captureNativeFrame(cloudCanvas, cloudCtx, 512, 0.54);
+    const captureRelayThumbFrame = (): string => captureNativeFrame(cloudCanvas, cloudCtx, 480, 0.5);
 
     const applyResolvedInfo = (info: ResolvedCodeInfo) => {
       if (!info.found) return;
@@ -604,6 +669,9 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
               });
             } else if (msg?.type === 'VAR_FRAME_ACK' && msg.camId === camId) {
               wsConsoleActive = Boolean(msg.consoleActive);
+              if (msg.videoDecoded) {
+                consoleVideoDecodedAtRef.current = Date.now();
+              }
               if (wsConsoleActive) {
                 relayFailures = 0;
                 relayConnectedRef.current = true;
@@ -613,6 +681,12 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
                 }
               } else {
                 relayConnectedRef.current = false;
+              }
+            } else if (msg?.type === 'VAR_VIDEO_DECODED' && msg.camId === camId) {
+              if (msg.videoDecoded) {
+                consoleVideoDecodedAtRef.current = Date.now();
+              } else {
+                consoleVideoDecodedAtRef.current = 0;
               }
             }
           } catch {}
@@ -702,13 +776,24 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
         });
       p2pConnectedRef.current = openConns.length > 0 || hasActiveMediaCall;
 
-      // Si WebRTC video directo (30fps) ya está activo, solo enviar latido ligero cada 2.5s para no saturar subida del celular
-      if (hasActiveMediaCall && now - lastHttpKeepAliveAt < 2500) {
+      const hasConfirmedDecodedVideo =
+        hasActiveMediaCall &&
+        consoleVideoDecodedAtRef.current > 0 &&
+        now - consoleVideoDecodedAtRef.current < 4500;
+
+      // Solo reducir el envío JPEG cuando la consola YA confirmó que está decodificando píxeles WebRTC reales
+      if (hasConfirmedDecodedVideo && now - lastHttpKeepAliveAt < 2000) {
+        return;
+      }
+
+      // Ritmo adaptativo para que el video nunca se acumule ni se vuelva lento en el celular
+      const minFrameGapMs = Math.max(66, Math.min(180, Math.round(lastFrameEncodeMs * 2.2)));
+      if (now - lastFrameSentAt < minFrameGapMs) {
         return;
       }
 
       // Evitar acumulación de frames viejos si el WebSocket está temporalmente congestionado
-      if (wsOpen && wsRef.current && wsRef.current.bufferedAmount > 128 * 1024) {
+      if (wsOpen && wsRef.current && wsRef.current.bufferedAmount > 64 * 1024) {
         return;
       }
 
@@ -727,8 +812,11 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
           .catch(() => {});
       }
 
-      const frameDataUrl = hasActiveMediaCall ? captureRelayThumbFrame() : captureFrame();
+      const encodeStart = performance.now();
+      const frameDataUrl = hasConfirmedDecodedVideo ? captureRelayThumbFrame() : captureFrame();
+      lastFrameEncodeMs = performance.now() - encodeStart;
       if (!frameDataUrl) return;
+      lastFrameSentAt = now;
 
       const bodyPayload = {
         camId,
@@ -748,7 +836,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
       openConns.forEach((conn) => {
         try {
           const dc = (conn as any).dataChannel as RTCDataChannel | undefined;
-          if (dc && dc.bufferedAmount > 128 * 1024) return;
+          if (dc && dc.bufferedAmount > 64 * 1024) return;
           conn.send({ type: 'VAR_FRAME', ...bodyPayload });
         } catch {}
       });
@@ -759,20 +847,21 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
 
       try {
         if (typeof BroadcastChannel !== 'undefined') {
-          const ch = new BroadcastChannel(`jsport_var_${matchKey}`);
-          ch.postMessage({ type: 'VAR_FRAME', ...bodyPayload });
-          ch.close();
+          if (matchBcKey !== matchKey) {
+            try { matchBcRef.current?.close(); } catch {}
+            matchBcKey = matchKey;
+            matchBcRef.current = new BroadcastChannel(`jsport_var_${matchKey}`);
+          }
+          matchBcRef.current?.postMessage({ type: 'VAR_FRAME', ...bodyPayload });
           if (cleanCode) {
-            const chCodes = new BroadcastChannel('jsport_var_codes');
-            chCodes.postMessage({ type: 'VAR_FRAME', ...bodyPayload });
-            chCodes.close();
+            codesBcRef.current?.postMessage({ type: 'VAR_FRAME', ...bodyPayload });
           }
         }
       } catch {}
 
-      // Cuando WS ya confirmó consola activa o P2P está abierto, no saturar HTTP POST; enviar respaldo cada 1.8s
-      const hasFastConfirmedChannel = (wsOpen && wsConsoleActive) || openConns.length > 0 || hasActiveMediaCall;
-      if (hasFastConfirmedChannel && now - lastHttpKeepAliveAt < 1800) {
+      // Cuando WS ya confirmó consola activa o hay video decodificado, no saturar HTTP POST; enviar respaldo cada 1.2s/1.8s
+      const hasFastConfirmedChannel = (wsOpen && wsConsoleActive) || openConns.length > 0 || hasConfirmedDecodedVideo;
+      if (hasFastConfirmedChannel && now - lastHttpKeepAliveAt < (hasConfirmedDecodedVideo ? 2000 : 1200)) {
         return;
       }
       if (postInFlight) return;
@@ -827,7 +916,7 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
 
           // Fallback automático por Firestore REST cuando no hay consola en el mismo servidor (ej. ais-dev ↔ ais-pre o red móvil sin TURN)
           if (
-            !p2pConnectedRef.current &&
+            !hasConfirmedDecodedVideo &&
             !relayConnectedRef.current &&
             now - connectStartedAt > 1200 &&
             (codeConfirmed || Boolean(cleanId)) &&
@@ -984,7 +1073,13 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
                 } catch {}
               });
               conn.on('data', (msg: any) => {
-                if (msg?.type === 'VAR_HOST_HANDOFF' && msg.hostPeerId) {
+                if (msg?.type === 'VAR_VIDEO_DECODED' && msg.camId === camId) {
+                  if (msg.videoDecoded) {
+                    consoleVideoDecodedAtRef.current = Date.now();
+                  } else {
+                    consoleVideoDecodedAtRef.current = 0;
+                  }
+                } else if (msg?.type === 'VAR_HOST_HANDOFF' && msg.hostPeerId) {
                   const handoffId = String(msg.hostPeerId).trim();
                   resolvedHostPeerIdRef.current = handoffId;
                   if (handoffId && !resolvedHostPeerIdsRef.current.includes(handoffId)) {
@@ -1227,12 +1322,22 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
   };
 
   const cycleHorizontalRotation = () => {
-    setRotationDeg((prev) => (prev === 0 ? 90 : prev === 90 ? 270 : 0));
+    setRotationDeg((prev) => {
+      const next: 0 | 90 | 270 = prev === 0 ? 90 : prev === 90 ? 270 : 0;
+      try {
+        localStorage.setItem('jsport_var_tx_rotation_deg', String(next));
+      } catch {}
+      return next;
+    });
   };
 
   const toggleScreenLandscape = async () => {
     const next = !isLandscapeLocked;
     setIsLandscapeLocked(next);
+    isLandscapeLockedRef.current = next;
+    try {
+      localStorage.setItem('jsport_var_tx_landscape_locked', next ? '1' : '0');
+    } catch {}
     if (next) {
       try {
         if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
@@ -1252,8 +1357,25 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
     }
   };
 
+  const effectiveShellStyle =
+    isLandscapeLocked && isViewportPortrait
+      ? {
+          width: '100dvh',
+          height: '100dvw',
+          top: '50%',
+          left: '50%',
+          right: 'auto',
+          bottom: 'auto',
+          transform: 'translate(-50%, -50%) rotate(90deg)',
+          transformOrigin: 'center center',
+        }
+      : undefined;
+
   return (
-    <div className="fixed inset-0 w-full h-full bg-black text-white overflow-hidden select-none touch-none flex items-center justify-center">
+    <div
+      style={effectiveShellStyle}
+      className="fixed inset-0 w-full h-full bg-black text-white overflow-hidden select-none touch-none flex items-center justify-center"
+    >
       {/* Cámara en tamaño normal/original sin recortes ni zoom forzado */}
       <div className="relative w-full h-full bg-black overflow-hidden flex items-center justify-center z-0">
         <video
@@ -1264,15 +1386,15 @@ export const VARTransmitter: React.FC<VARTransmitterProps> = ({ onExit }) => {
           style={
             rotationDeg !== 0
               ? {
-                  width: '100vh',
-                  height: '100vw',
+                  width: isLandscapeLocked && isViewportPortrait ? '100dvw' : '100dvh',
+                  height: isLandscapeLocked && isViewportPortrait ? '100dvh' : '100dvw',
                   maxWidth: 'none',
                   maxHeight: 'none',
                   transform: `rotate(${rotationDeg}deg)`,
                 }
               : undefined
           }
-          className="w-full h-full object-contain bg-black z-0 transition-transform duration-200"
+          className="w-full h-full object-contain bg-black z-0"
         />
       </div>
 

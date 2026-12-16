@@ -539,6 +539,18 @@ async function startServer() {
               }));
             } catch {}
           }
+        } else if (parsed.type === 'VAR_VIDEO_DECODED' && parsed.camId) {
+          const payload = JSON.stringify({
+            type: 'VAR_VIDEO_DECODED',
+            matchId: normalizeVarMatchKey(parsed.matchId || 'partido'),
+            camId: String(parsed.camId).slice(0, 64),
+            videoDecoded: Boolean(parsed.videoDecoded),
+          });
+          wss.clients.forEach((client) => {
+            if (client !== ws && client.readyState === WebSocket.OPEN) {
+              try { client.send(payload); } catch {}
+            }
+          });
         } else if (parsed.type === 'SYNC_REQUEST') {
           const coreKeys = ['users', 'teams', 'tournaments', 'liveMatch'];
           const now = Date.now();

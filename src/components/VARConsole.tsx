@@ -162,8 +162,23 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   const isFollowingLiveRef = useRef<boolean>(true);
   isFollowingLiveRef.current = isFollowingLive;
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
-  const [videoRotationDeg, setVideoRotationDeg] = useState<0 | 90 | 180 | 270>(0);
-  const [isVarHorizontal, setIsVarHorizontal] = useState<boolean>(false);
+  const [videoRotationDeg, setVideoRotationDeg] = useState<0 | 90 | 180 | 270>(() => {
+    try {
+      const saved = Number(localStorage.getItem('jsport_var_console_rotation_deg') || '0');
+      return saved === 90 || saved === 180 || saved === 270 ? saved : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [isVarHorizontal, setIsVarHorizontal] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('jsport_var_console_horizontal') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const isVarHorizontalRef = useRef<boolean>(isVarHorizontal);
+  isVarHorizontalRef.current = isVarHorizontal;
   const [isViewportPortrait, setIsViewportPortrait] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerHeight > window.innerWidth : false
   );
@@ -233,7 +248,19 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   const addedCamerasRef = useRef<AddedCamera[]>([]);
   addedCamerasRef.current = addedCameras;
   const relayLastSeenRef = useRef<Record<string, number>>({});
+  const lastWsDecodedAckRef = useRef<Record<string, { at: number; val: boolean }>>({});
   const [relayFrameTick, setRelayFrameTick] = useState<number>(0);
+  const [decodedStreamMap, setDecodedStreamMap] = useState<Record<string, boolean>>({});
+  const decodedStreamMapRef = useRef<Record<string, boolean>>({});
+  decodedStreamMapRef.current = decodedStreamMap;
+  const viewStageRef = useRef<'sections' | 'general'>(viewStage);
+  viewStageRef.current = viewStage;
+  const markCameraStreamDecoded = useCallback((camId: string, ready: boolean) => {
+    setDecodedStreamMap((prev) => {
+      if (Boolean(prev[camId]) === ready) return prev;
+      return { ...prev, [camId]: ready };
+    });
+  }, []);
 
   const peerRef = useRef<Peer | null>(null);
   const codePeersRef = useRef<Map<string, Peer>>(new Map());
@@ -309,8 +336,8 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       list.push({ timestamp: now, dataUrl: frameDataUrl });
       pruneFrameBuffer(list, now);
       // Pintar de inmediato en consola cuando llega un frame del celular (incluso si el búfer ya está lleno)
-      // Limitado a ~60fps para evitar saturar la cola síncrona de React durante ráfagas de frames
-      if (mounted && now - lastInstantPaintAt >= 16) {
+      // Limitado a ~22fps para mantener el video fluido sin saturar React
+      if (mounted && now - lastInstantPaintAt >= 45) {
         lastInstantPaintAt = now;
         if (isFollowingLiveRef.current && selectedCamIdRef.current === camId) {
           const lastIdx = list.length - 1;
@@ -318,7 +345,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         }
         const nextLen = list.length;
         setBufferLengths((prev) => (prev[camId] === nextLen ? prev : { ...prev, [camId]: nextLen }));
-        if (nextLen >= MAX_BUFFER_FRAMES && selectedCamIdRef.current === camId) {
+        if (nextLen >= MAX_BUFFER_FRAMES && (selectedCamIdRef.current === camId || viewStageRef.current === 'sections')) {
           setRelayFrameTick((t) => (t + 1) % 1000000);
         }
       }
@@ -341,6 +368,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         ) {
           return false;
         }
+        if (decodedStreamMapRef.current[camId]) return true;
         const el = document.getElementById(`var-cam-stream-${camId}`) as HTMLVideoElement | null;
         return Boolean(el && el.readyState >= 2 && el.videoWidth > 0 && el.videoHeight > 0);
       })();
@@ -476,6 +504,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
     const attachInboundPeerHandlers = (targetPeer: Peer) => {
       // Recibir transmisión de frames por DataChannel PeerJS
+      const lastDecodedAckSentRef: Record<string, { at: number; val: boolean }> = {};
       targetPeer.on('connection', (conn) => {
         conn.on('open', () => {
           try {
@@ -496,6 +525,20 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
             const resolvedLabel =
               raw.label && raw.label !== 'Cámara Celular VAR' ? raw.label : (!isMasterCode ? reg?.label : undefined) || raw.label;
             upsertWirelessRelayCam(raw.camId, resolvedSec, resolvedLabel, raw.frameDataUrl);
+            const checkCamId = `cam_tx_${raw.camId}`;
+            const el = document.getElementById(`var-cam-stream-${checkCamId}`) as HTMLVideoElement | null;
+            const videoDecoded = Boolean(
+              decodedStreamMapRef.current[checkCamId] ||
+                (el && el.readyState >= 2 && el.videoWidth > 0 && el.videoHeight > 0)
+            );
+            const prevAck = lastDecodedAckSentRef[raw.camId];
+            const nowAck = Date.now();
+            if (!prevAck || prevAck.val !== videoDecoded || nowAck - prevAck.at >= 1500) {
+              lastDecodedAckSentRef[raw.camId] = { at: nowAck, val: videoDecoded };
+              try {
+                conn.send({ type: 'VAR_VIDEO_DECODED', camId: raw.camId, videoDecoded });
+              } catch {}
+            }
           }
         });
       });
@@ -596,6 +639,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
             const pc = (call as any).peerConnection as RTCPeerConnection | undefined;
             if (pc && pc.signalingState !== 'closed') pc.close();
           } catch {}
+          const droppedIds: string[] = [];
           setAddedCameras((prev) =>
             prev
               .map((c) => {
@@ -606,6 +650,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                 }
                 const lastSeen = Math.max(c.relayLastSeen || 0, relayLastSeenRef.current[c.id] || 0);
                 const hasRecentRelay = lastSeen > 0 && Date.now() - lastSeen < 8000;
+                droppedIds.push(c.id);
                 if (hasRecentRelay) {
                   return { ...c, stream: undefined };
                 }
@@ -613,6 +658,19 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
               })
               .filter(Boolean) as AddedCamera[]
           );
+          if (droppedIds.length > 0 && mounted) {
+            setDecodedStreamMap((prev) => {
+              let changed = false;
+              const next = { ...prev };
+              for (const id of droppedIds) {
+                if (next[id]) {
+                  next[id] = false;
+                  changed = true;
+                }
+              }
+              return changed ? next : prev;
+            });
+          }
         };
 
         call.on('close', handleCallDrop);
@@ -794,6 +852,23 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                   payload.label && payload.label !== 'Cámara Celular VAR' ? payload.label : reg?.label || payload.label,
                   payload.frameDataUrl
                 );
+                const checkCamId = `cam_tx_${payload.camId}`;
+                const el = document.getElementById(`var-cam-stream-${checkCamId}`) as HTMLVideoElement | null;
+                const videoDecoded = Boolean(
+                  decodedStreamMapRef.current[checkCamId] ||
+                    (el && el.readyState >= 2 && el.videoWidth > 0 && el.videoHeight > 0)
+                );
+                const nowAck = Date.now();
+                const prevAck = lastWsDecodedAckRef.current[payload.camId];
+                if (!prevAck || prevAck.val !== videoDecoded || nowAck - prevAck.at >= 1500) {
+                  lastWsDecodedAckRef.current[payload.camId] = { at: nowAck, val: videoDecoded };
+                  wsSendRef.current?.({
+                    type: 'VAR_VIDEO_DECODED',
+                    matchId: matchKey,
+                    camId: payload.camId,
+                    videoDecoded,
+                  });
+                }
               }
             }
           } catch {}
@@ -874,7 +949,8 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     const pollCloudSlots = async () => {
       if (!mounted || cloudPollInFlight) return;
       const nowPoll = Date.now();
-      const minInterval = modalSectionIdRef.current ? 2200 : 4500;
+      const anyDecoded = addedCamerasRef.current.some((c) => decodedStreamMapRef.current[c.id]);
+      const minInterval = modalSectionIdRef.current || !anyDecoded ? 1400 : 3500;
       if (nowPoll - lastCloudPollAt < minInterval) return;
       lastCloudPollAt = nowPoll;
       cloudPollInFlight = true;
@@ -882,8 +958,15 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         const cloudCams = await readVarCameraSlotsFromFirestore(matchKey);
         if (!mounted || cloudCams.length === 0) return;
         cloudCams.forEach((cam) => {
-          const existing = addedCamerasRef.current.find((c) => c.id === `cam_tx_${cam.camId}`);
-          const hasLiveWebRtc = Boolean(existing?.stream && existing.stream.active);
+          const camIdKey = `cam_tx_${cam.camId}`;
+          const existing = addedCamerasRef.current.find((c) => c.id === camIdKey);
+          const hiddenEl = document.getElementById(`var-cam-stream-${camIdKey}`) as HTMLVideoElement | null;
+          const hasLiveWebRtc = Boolean(
+            existing?.stream &&
+              existing.stream.active &&
+              (decodedStreamMapRef.current[camIdKey] ||
+                (hiddenEl && hiddenEl.readyState >= 2 && hiddenEl.videoWidth > 0 && hiddenEl.videoHeight > 0))
+          );
           const lastSeen = existing ? Math.max(existing.relayLastSeen || 0, relayLastSeenRef.current[existing.id] || 0) : 0;
           const hasFreshDirectFeed = hasLiveWebRtc || (lastSeen > 0 && Date.now() - lastSeen < 2200);
           if (!hasFreshDirectFeed) {
@@ -903,7 +986,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       }
     };
     pollCloudSlots();
-    const cloudPollTimer = setInterval(pollCloudSlots, 1800);
+    const cloudPollTimer = setInterval(pollCloudSlots, 1200);
 
     const handleBeforeUnload = () => {
       if (peer) {
@@ -1363,6 +1446,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       });
     }
     delete buffersRef.current[camId];
+    markCameraStreamDecoded(camId, false);
     setAddedCameras((prev) => prev.filter((c) => c.id !== camId));
     if (selectedCamId === camId) {
       setSelectedCamId(activeSectionId);
@@ -1404,7 +1488,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
   // 2. Captura continua del Búfer de 5 Minutos para TODAS las cámaras conectadas (siempre en horizontal 16:9)
   useEffect(() => {
     const renderCanvas = document.createElement('canvas');
-    const rCtx = renderCanvas.getContext('2d');
+    const rCtx = renderCanvas.getContext('2d', { alpha: false });
     if (!rCtx) return;
 
     const interval = setInterval(() => {
@@ -1418,20 +1502,19 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
           const vw = videoEl.videoWidth;
           const vh = videoEl.videoHeight;
-          // Escala rápida a max 1080px para que el búfer de 5 min no trabe la fluidez en vivo
-          const scale = Math.min(1, 1080 / Math.max(vw, vh));
+          // Escala ligera (720px max) y suavizado rápido para que el búfer de 5 min nunca ralentice el en vivo
+          const scale = Math.min(1, 720 / Math.max(vw, vh));
           const cw = Math.max(2, Math.round(vw * scale));
           const ch = Math.max(2, Math.round(vh * scale));
           if (renderCanvas.width !== cw || renderCanvas.height !== ch) {
             renderCanvas.width = cw;
             renderCanvas.height = ch;
           }
-          rCtx.clearRect(0, 0, cw, ch);
           rCtx.imageSmoothingEnabled = true;
-          rCtx.imageSmoothingQuality = 'medium';
+          rCtx.imageSmoothingQuality = 'low';
           try {
             rCtx.drawImage(videoEl, 0, 0, vw, vh, 0, 0, cw, ch);
-            const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.68);
+            const dataUrl = renderCanvas.toDataURL('image/jpeg', 0.6);
             const list = buffersRef.current[cam.id];
             list.push({ timestamp: now, dataUrl });
             pruneFrameBuffer(list, now);
@@ -1478,7 +1561,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
         }
         return prev;
       });
-    }, 100);
+    }, 125);
 
     return () => clearInterval(interval);
   }, [hawkEyeIn]);
@@ -2010,12 +2093,20 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
       return;
     }
 
+    // Evitar decodificar y dibujar doblemente en canvas cuando el video/imagen en vivo ya se muestra encima
+    const isShowingLiveOverlay =
+      isPlaying && isFollowingLive && !previewClipOnly && !selectedRegion && !showInspectionCircle;
+    if (isShowingLiveOverlay) {
+      return;
+    }
+
     const targetIdx = Math.min(Math.max(0, playheadIndex), list.length - 1);
     const targetFrame = list[targetIdx];
     if (!targetFrame) return;
 
     let cancelled = false;
     const img = new Image();
+    img.decoding = 'async';
     img.src = targetFrame.dataUrl;
     img.onload = () => {
       if (cancelled) return;
@@ -2033,7 +2124,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
 
       ctx.save();
       ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
+      ctx.imageSmoothingQuality = isPlaying ? 'low' : 'high';
       ctx.translate(canvas.width / 2 + panOffset.x, canvas.height / 2 + panOffset.y);
       ctx.scale(zoomLevel, zoomLevel);
       if (videoRotationDeg !== 0) {
@@ -2085,6 +2176,9 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     viewStage,
     selectedCamId,
     playheadIndex,
+    isPlaying,
+    isFollowingLive,
+    previewClipOnly,
     zoomLevel,
     panOffset,
     videoRotationDeg,
@@ -2175,35 +2269,36 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
     return () => clearTimeout(timer);
   }, [isPlaying, isFollowingLive, playbackSpeed, selectedCamId, playheadIndex, activeBufferLen, previewClipOnly, clipStartIndex, clipEndIndex]);
 
-  // Detectar orientación de pantalla y permitir salir de Horizontal con tecla Escape
+  // Mantener la pantalla girada/horizontal fija hasta el final (solo cambia cuando el usuario pulsa el botón)
   useEffect(() => {
-    const handleResize = () => {
+    const syncOrientation = () => {
       setIsViewportPortrait(window.innerHeight > window.innerWidth);
-    };
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isVarHorizontal) {
-        setIsVarHorizontal(false);
-        try { (screen.orientation as any)?.unlock?.(); } catch {}
+      if (isVarHorizontalRef.current) {
         try {
-          if (document.fullscreenElement && document.exitFullscreen) {
-            document.exitFullscreen().catch(() => {});
-          }
+          (screen.orientation as any)?.lock?.('landscape')?.catch?.(() => {});
         } catch {}
       }
     };
-    window.addEventListener('resize', handleResize);
-    window.addEventListener('orientationchange', handleResize);
-    window.addEventListener('keydown', handleKey);
+    syncOrientation();
+    window.addEventListener('resize', syncOrientation);
+    window.addEventListener('orientationchange', syncOrientation);
+    document.addEventListener('visibilitychange', syncOrientation);
+    document.addEventListener('fullscreenchange', syncOrientation);
     return () => {
-      window.removeEventListener('resize', handleResize);
-      window.removeEventListener('orientationchange', handleResize);
-      window.removeEventListener('keydown', handleKey);
+      window.removeEventListener('resize', syncOrientation);
+      window.removeEventListener('orientationchange', syncOrientation);
+      document.removeEventListener('visibilitychange', syncOrientation);
+      document.removeEventListener('fullscreenchange', syncOrientation);
     };
-  }, [isVarHorizontal]);
+  }, []);
 
   const toggleVarHorizontal = async () => {
     const next = !isVarHorizontal;
     setIsVarHorizontal(next);
+    isVarHorizontalRef.current = next;
+    try {
+      localStorage.setItem('jsport_var_console_horizontal', next ? '1' : '0');
+    } catch {}
     if (next) {
       try {
         if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
@@ -2882,6 +2977,24 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                 el.play().catch(() => {});
               }
             }}
+            onLoadedData={(e) => {
+              const v = e.currentTarget;
+              if (v.readyState >= 2 && v.videoWidth > 0) {
+                markCameraStreamDecoded(cam.id, true);
+              }
+            }}
+            onPlaying={(e) => {
+              const v = e.currentTarget;
+              if (v.readyState >= 2 && v.videoWidth > 0) {
+                markCameraStreamDecoded(cam.id, true);
+              }
+            }}
+            onResize={(e) => {
+              const v = e.currentTarget;
+              if (v.videoWidth > 0 && v.videoHeight > 0) {
+                markCameraStreamDecoded(cam.id, true);
+              }
+            }}
             muted
             playsInline
             autoPlay
@@ -3110,7 +3223,9 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                       ? (document.getElementById(`var-cam-stream-${cam.id}`) as HTMLVideoElement | null)
                       : null;
                   const hasDecodedStream = Boolean(
-                    cam.stream && hiddenVideo && hiddenVideo.readyState >= 2 && hiddenVideo.videoWidth > 0
+                    cam.stream &&
+                      (decodedStreamMap[cam.id] ||
+                        (hiddenVideo && hiddenVideo.readyState >= 2 && hiddenVideo.videoWidth > 0))
                   );
                   return (
                     <div
@@ -3134,8 +3249,24 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                                 el.play().catch(() => {});
                               }
                             }}
-                            onLoadedData={() => setRelayFrameTick((t) => (t + 1) % 1000000)}
-                            onPlaying={() => setRelayFrameTick((t) => (t + 1) % 1000000)}
+                            onLoadedData={(e) => {
+                              const v = e.currentTarget;
+                              if (v.readyState >= 2 && v.videoWidth > 0) {
+                                markCameraStreamDecoded(cam.id, true);
+                              }
+                            }}
+                            onPlaying={(e) => {
+                              const v = e.currentTarget;
+                              if (v.readyState >= 2 && v.videoWidth > 0) {
+                                markCameraStreamDecoded(cam.id, true);
+                              }
+                            }}
+                            onResize={(e) => {
+                              const v = e.currentTarget;
+                              if (v.videoWidth > 0 && v.videoHeight > 0) {
+                                markCameraStreamDecoded(cam.id, true);
+                              }
+                            }}
                             muted
                             playsInline
                             autoPlay
@@ -3222,7 +3353,9 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                           ? (document.getElementById(`var-cam-stream-${cam.id}`) as HTMLVideoElement | null)
                           : null;
                       const isStreamDecoded = Boolean(
-                        isRealStream && hiddenVideoEl && hiddenVideoEl.readyState >= 2 && hiddenVideoEl.videoWidth > 0
+                        isRealStream &&
+                          (decodedStreamMap[cam.id] ||
+                            (hiddenVideoEl && hiddenVideoEl.readyState >= 2 && hiddenVideoEl.videoWidth > 0))
                       );
 
                       return (
@@ -3251,8 +3384,24 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                                     el.play().catch(() => {});
                                   }
                                 }}
-                                onLoadedData={() => setRelayFrameTick((t) => (t + 1) % 1000000)}
-                                onPlaying={() => setRelayFrameTick((t) => (t + 1) % 1000000)}
+                                onLoadedData={(e) => {
+                                  const v = e.currentTarget;
+                                  if (v.readyState >= 2 && v.videoWidth > 0) {
+                                    markCameraStreamDecoded(cam.id, true);
+                                  }
+                                }}
+                                onPlaying={(e) => {
+                                  const v = e.currentTarget;
+                                  if (v.readyState >= 2 && v.videoWidth > 0) {
+                                    markCameraStreamDecoded(cam.id, true);
+                                  }
+                                }}
+                                onResize={(e) => {
+                                  const v = e.currentTarget;
+                                  if (v.videoWidth > 0 && v.videoHeight > 0) {
+                                    markCameraStreamDecoded(cam.id, true);
+                                  }
+                                }}
                                 muted
                                 playsInline
                                 autoPlay
@@ -3494,7 +3643,13 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  setVideoRotationDeg((prev) => (((prev + 90) % 360) as 0 | 90 | 180 | 270));
+                  setVideoRotationDeg((prev) => {
+                    const next = ((prev + 90) % 360) as 0 | 90 | 180 | 270;
+                    try {
+                      localStorage.setItem('jsport_var_console_rotation_deg', String(next));
+                    } catch {}
+                    return next;
+                  });
                   setSelectedRegion(null);
                   setShowInspectionCircle(false);
                   setPanOffset({ x: 0, y: 0 });
@@ -3504,7 +3659,7 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                     ? 'bg-amber-500 text-slate-950 border-amber-300'
                     : 'bg-slate-800 hover:bg-slate-700 text-amber-300 border-white/10'
                 }`}
-                title="Girar video 90° para verlo en horizontal"
+                title="Girar video 90° (se mantiene hasta que vuelvas a cambiarlo)"
               >
                 ↻ {videoRotationDeg === 0 ? 'Rotar 90°' : `Horizontal ${videoRotationDeg}°`}
               </button>
@@ -3514,7 +3669,6 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                 onClick={() => {
                   setZoomLevel(1);
                   setPanOffset({ x: 0, y: 0 });
-                  setVideoRotationDeg(0);
                   setShowInspectionCircle(false);
                   setSelectedRegion(null);
                   setSelectionConfirmed(false);
@@ -3538,9 +3692,10 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
               activeCamObj?.stream &&
               activeCamObj.stream.active &&
               activeCamObj.stream.getVideoTracks().some((t) => t.readyState === 'live') &&
-              activeHiddenVideo &&
-              activeHiddenVideo.readyState >= 2 &&
-              activeHiddenVideo.videoWidth > 0
+              (decodedStreamMap[activeCamObj.id] ||
+                (activeHiddenVideo &&
+                  activeHiddenVideo.readyState >= 2 &&
+                  activeHiddenVideo.videoWidth > 0))
             );
             const isAtLiveEdge =
               isPlaying &&
@@ -3635,7 +3790,17 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                   className="w-full h-full object-contain pointer-events-none block"
                 />
 
-                {isAtLiveEdge && activeCamObj?.stream && (
+                {isLiveRelayOverlay && latestRelayFrameUrl && (
+                  <img
+                    src={latestRelayFrameUrl}
+                    alt={getSelectedCameraInfo().label}
+                    style={liveTransformStyle}
+                    className="absolute inset-0 w-full h-full object-contain pointer-events-none z-10 bg-black"
+                    draggable={false}
+                  />
+                )}
+
+                {isPlaying && isFollowingLive && !previewClipOnly && !selectedRegion && !showInspectionCircle && activeCamObj?.stream && (
                   <video
                     autoPlay
                     playsInline
@@ -3646,19 +3811,28 @@ export const VARConsole: React.FC<VARConsoleProps> = ({
                         el.play().catch(() => {});
                       }
                     }}
-                    onLoadedData={() => setRelayFrameTick((t) => (t + 1) % 1000000)}
+                    onLoadedData={(e) => {
+                      const v = e.currentTarget;
+                      if (v.readyState >= 2 && v.videoWidth > 0) {
+                        markCameraStreamDecoded(activeCamObj.id, true);
+                      }
+                    }}
+                    onPlaying={(e) => {
+                      const v = e.currentTarget;
+                      if (v.readyState >= 2 && v.videoWidth > 0) {
+                        markCameraStreamDecoded(activeCamObj.id, true);
+                      }
+                    }}
+                    onResize={(e) => {
+                      const v = e.currentTarget;
+                      if (v.videoWidth > 0 && v.videoHeight > 0) {
+                        markCameraStreamDecoded(activeCamObj.id, true);
+                      }
+                    }}
                     style={liveTransformStyle}
-                    className="absolute inset-0 w-full h-full object-contain pointer-events-none z-10 bg-black"
-                  />
-                )}
-
-                {isLiveRelayOverlay && latestRelayFrameUrl && (
-                  <img
-                    src={latestRelayFrameUrl}
-                    alt={getSelectedCameraInfo().label}
-                    style={liveTransformStyle}
-                    className="absolute inset-0 w-full h-full object-contain pointer-events-none z-10 bg-black"
-                    draggable={false}
+                    className={`absolute inset-0 w-full h-full object-contain pointer-events-none bg-black transition-opacity ${
+                      hasLiveVideoStream ? 'opacity-100 z-10' : 'opacity-0 z-0'
+                    }`}
                   />
                 )}
 

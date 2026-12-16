@@ -4198,7 +4198,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
               <div className={`z-10 transition-all duration-300
                   ${isVertical 
                       ? 'absolute top-0 left-0 h-full w-32 md:w-36 flex items-center justify-center pointer-events-none' 
-                      : 'absolute bottom-1.5 sm:bottom-2 md:bottom-2.5 left-1/2 -translate-x-1/2 w-[calc(100vw-20px)] max-w-[350px] sm:max-w-[390px] md:max-w-[420px] px-0.5 pointer-events-none flex justify-center origin-bottom'
+                      : 'absolute bottom-8 sm:bottom-10 md:bottom-12 left-1/2 -translate-x-1/2 w-[calc(100vw-20px)] max-w-[350px] sm:max-w-[390px] md:max-w-[420px] px-0.5 pointer-events-none flex justify-center origin-bottom'
                   }
               `}
               style={(boardAnim === 'in' || boardAnim === 'out') ? {
