@@ -251,7 +251,8 @@ export const App: React.FC = () => {
 
   const [subPlayerOutNum, setSubPlayerOutNum] = useState('');
   const [subPlayerInNum, setSubPlayerInNum] = useState('');
-  const [rotationInput, setRotationInput] = useState<string[]>(Array(6).fill('')); 
+  const [rotationInput, setRotationInput] = useState<string[]>(Array(6).fill(''));
+  const [rotationError, setRotationError] = useState<string | null>(null);
 
   // New Team Form State
   const [newTeamName, setNewTeamName] = useState('');
@@ -307,13 +308,35 @@ export const App: React.FC = () => {
               setUsers([DEFAULT_ADMIN]);
           }
       });
+      const mergePlayerFromPool = (p: Player, fullP?: Player): Player => {
+          if (!fullP) return p;
+          return {
+              ...p,
+              name: fullP.name || p.name,
+              number: typeof fullP.number === 'number' && !Number.isNaN(fullP.number) ? fullP.number : p.number,
+              role: fullP.role || p.role,
+              isCaptain: fullP.isCaptain ?? p.isCaptain,
+              profile: fullP.profile
+                  ? {
+                        ...(p.profile || {}),
+                        ...fullP.profile,
+                        photoUrl: fullP.profile.photoUrl || p.profile?.photoUrl,
+                    }
+                  : p.profile,
+          };
+      };
+
       const hydrateTeamVisuals = (team: Team, pool: Team[]): Team => {
           const full = pool.find(rt => rt.id === team.id);
           if (!full) return { ...team, players: team.players || [] };
           const players = (team.players || []).map(p => {
               const fullP = (full.players || []).find(fp => fp.id === p.id);
-              if (p.profile?.photoUrl || !fullP?.profile?.photoUrl) return p;
-              return { ...p, profile: { ...p.profile, photoUrl: fullP.profile.photoUrl } };
+              return mergePlayerFromPool(p, fullP);
+          });
+          // Include any players newly added to the team in registeredTeams
+          const existingIds = new Set(players.map(p => p.id));
+          (full.players || []).forEach(fp => {
+              if (!existingIds.has(fp.id)) players.push(fp);
           });
           return {
               ...team,
@@ -325,11 +348,10 @@ export const App: React.FC = () => {
       const hydratePlayersFromPool = (players: Player[], pool: Team[]): Player[] => {
           if (pool.length === 0) return players;
           return players.map(p => {
-              if (p.profile?.photoUrl) return p;
               for (const tm of pool) {
                   const fullP = (tm.players || []).find(fp => fp.id === p.id);
-                  if (fullP?.profile?.photoUrl) {
-                      return { ...p, profile: { ...p.profile, photoUrl: fullP.profile.photoUrl } };
+                  if (fullP) {
+                      return mergePlayerFromPool(p, fullP);
                   }
               }
               return p;
@@ -1755,14 +1777,53 @@ export const App: React.FC = () => {
       setShowSubModal(null);
   };
 
+  const getSyncedTeamRoster = (teamId: string): Team | undefined => {
+      const tourneyTeam = activeTournament?.teams?.find(t => t.id === teamId);
+      const globalTeam = registeredTeams.find(t => t.id === teamId);
+      if (!tourneyTeam && !globalTeam) return undefined;
+      if (!tourneyTeam) return globalTeam;
+      if (!globalTeam) return tourneyTeam;
+      const mergedPlayers = (tourneyTeam.players || []).map(p => {
+          const gp = (globalTeam.players || []).find(x => x.id === p.id);
+          if (!gp) return p;
+          return {
+              ...p,
+              name: gp.name || p.name,
+              number: typeof gp.number === 'number' && !Number.isNaN(gp.number) ? gp.number : p.number,
+              role: gp.role || p.role,
+              isCaptain: gp.isCaptain ?? p.isCaptain,
+              profile: gp.profile
+                  ? { ...(p.profile || {}), ...gp.profile, photoUrl: gp.profile.photoUrl || p.profile?.photoUrl }
+                  : p.profile,
+          };
+      });
+      const existingIds = new Set(mergedPlayers.map(p => p.id));
+      (globalTeam.players || []).forEach(gp => {
+          if (!existingIds.has(gp.id)) mergedPlayers.push(gp);
+      });
+      return {
+          ...tourneyTeam,
+          logoUrl: globalTeam.logoUrl || tourneyTeam.logoUrl,
+          players: mergedPlayers,
+      };
+  };
+
   const initiateRotationCheck = (teamId: string) => {
       if (!liveMatch) return;
-      // Identify current rotation to pre-fill
       const fixture = activeTournament?.fixtures?.find(f => f.id === liveMatch.matchId);
       const isTeamA = teamId === fixture?.teamAId;
-      const currentRot = isTeamA ? liveMatch.rotationA : liveMatch.rotationB;
-      
-      setRotationInput(currentRot.map(p => p.number.toString()));
+      const currentRot = isTeamA ? (liveMatch.rotationA || []) : (liveMatch.rotationB || []);
+      const syncedTeam = getSyncedTeamRoster(teamId);
+
+      // Refresh pre-filled jersey numbers using the latest player profiles
+      const prefilled = Array.from({ length: 6 }, (_, idx) => {
+          const slotPlayer = currentRot[idx];
+          if (!slotPlayer) return '';
+          const fresh = syncedTeam?.players?.find(p => p.id === slotPlayer.id) || slotPlayer;
+          return String(fresh.number ?? '');
+      });
+      setRotationError(null);
+      setRotationInput(prefilled);
       setShowRotationModal({ teamId });
   };
 
@@ -1772,23 +1833,52 @@ export const App: React.FC = () => {
       const fixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
       const isTeamA = teamId === fixture?.teamAId;
       
-      const team = activeTournament.teams.find(t => t.id === teamId);
-      if (!team) return;
-
-      const newRotation: Player[] = [];
-      for (const numStr of rotationInput) {
-          const num = parseInt(numStr);
-          const p = team.players.find(pl => pl.number === num);
-          if (p) newRotation.push(p);
-      }
-
-      if (newRotation.length !== 6) {
-          alert("Debes especificar 6 jugadores válidos.");
+      const team = getSyncedTeamRoster(teamId);
+      if (!team) {
+          setRotationError('No se encontró el equipo seleccionado.');
           return;
       }
 
-      // Remaining players go to bench
-      const newBench = team.players.filter(p => !newRotation.find(r => r.id === p.id));
+      const newRotation: Player[] = [];
+      const usedPlayerIds = new Set<string>();
+      const missingSlots: string[] = [];
+      const duplicateNums: string[] = [];
+
+      for (let i = 0; i < 6; i++) {
+          const raw = (rotationInput[i] ?? '').toString().trim();
+          const num = parseInt(raw, 10);
+          if (!raw || Number.isNaN(num)) {
+              missingSlots.push(`Pos ${i + 1} (vacía)`);
+              continue;
+          }
+          const p = (team.players || []).find(pl => Number(pl.number) === num);
+          if (!p) {
+              missingSlots.push(`Pos ${i + 1} (#${num} no existe)`);
+              continue;
+          }
+          if (usedPlayerIds.has(p.id)) {
+              duplicateNums.push(`#${num}`);
+              continue;
+          }
+          usedPlayerIds.add(p.id);
+          newRotation.push(p);
+      }
+
+      if (missingSlots.length > 0) {
+          setRotationError(`Revisa: ${missingSlots.join(', ')}. Verifica el número actualizado en la ficha.`);
+          return;
+      }
+      if (duplicateNums.length > 0) {
+          setRotationError(`Número repetido en cancha: ${Array.from(new Set(duplicateNums)).join(', ')}.`);
+          return;
+      }
+      if (newRotation.length !== 6) {
+          setRotationError('Debes especificar 6 jugadores válidos distintos.');
+          return;
+      }
+
+      // Remaining players go to bench (always using the latest synced player objects)
+      const newBench = (team.players || []).filter(p => !usedPlayerIds.has(p.id));
 
       updateLiveMatch(prev => prev ? {
           ...prev,
@@ -1797,7 +1887,8 @@ export const App: React.FC = () => {
           benchA: isTeamA ? newBench : prev.benchA,
           benchB: !isTeamA ? newBench : prev.benchB
       } : null);
-      
+
+      setRotationError(null);
       setShowRotationModal(null);
   };
 
@@ -5414,34 +5505,74 @@ export const App: React.FC = () => {
       )}
       
       {/* Rotation Editor Modal */}
-      {showRotationModal && liveMatch && (
-          <div className="fixed inset-0 bg-black/85 z-[120] flex items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto">
-              <div className="bg-vnl-panel border border-white/20 p-5 sm:p-6 w-full max-w-md shadow-2xl rounded-2xl max-h-[92vh] overflow-y-auto">
-                   <h3 className="text-lg font-black text-white uppercase italic tracking-tighter mb-4 text-center">Editar Rotación (P1 - P6)</h3>
-                   <div className="grid grid-cols-3 gap-2.5 mb-6">
-                       {[0, 1, 2, 3, 4, 5].map(i => (
-                           <div key={i} className="text-center">
-                               <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Pos {i+1}</label>
-                               <input 
-                                 type="number"
-                                 value={rotationInput[i] || ''}
-                                 onChange={e => {
-                                     const newRot = [...rotationInput];
-                                     newRot[i] = e.target.value;
-                                     setRotationInput(newRot);
-                                 }}
-                                 className="w-full p-2.5 bg-black/40 border border-white/15 rounded-xl text-white font-bold text-center focus:border-vnl-accent outline-none text-base"
-                               />
-                           </div>
-                       ))}
-                   </div>
-                   <div className="flex gap-2">
-                      <button onClick={() => setShowRotationModal(null)} className="flex-1 bg-white/10 hover:bg-white/20 text-white py-3 rounded-xl text-xs font-bold uppercase min-h-[44px]">Cancelar</button>
-                      <button onClick={handleUpdateRotation} className="flex-1 bg-vnl-accent hover:bg-cyan-400 text-black py-3 rounded-xl text-xs font-black uppercase shadow-[0_0_15px_rgba(6,182,212,0.3)] min-h-[44px]">Actualizar</button>
-                   </div>
-              </div>
-          </div>
-      )}
+      {showRotationModal && liveMatch && (() => {
+          const rotTeam = getSyncedTeamRoster(showRotationModal.teamId);
+          const rosterSorted = [...(rotTeam?.players || [])].sort((a, b) => Number(a.number) - Number(b.number));
+          const usedNums = new Set(rotationInput.map(v => parseInt(v, 10)).filter(n => !Number.isNaN(n)));
+          return (
+            <div className="fixed inset-0 bg-black/85 z-[120] flex items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto">
+                <div className="bg-vnl-panel border border-white/20 p-5 sm:p-6 w-full max-w-md shadow-2xl rounded-2xl max-h-[92vh] overflow-y-auto space-y-4">
+                     <div className="text-center">
+                         <h3 className="text-lg font-black text-white uppercase italic tracking-tighter">Editar Rotación (P1 - P6)</h3>
+                         {rotTeam && (
+                             <p className="text-[11px] font-bold text-vnl-accent uppercase tracking-widest mt-0.5">{rotTeam.name}</p>
+                         )}
+                     </div>
+                     <div className="grid grid-cols-3 gap-2.5">
+                         {[0, 1, 2, 3, 4, 5].map(i => (
+                             <div key={i} className="text-center">
+                                 <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Pos {i+1}</label>
+                                 <input 
+                                   type="number"
+                                   value={rotationInput[i] || ''}
+                                   onChange={e => {
+                                       const newRot = [...rotationInput];
+                                       newRot[i] = e.target.value;
+                                       setRotationInput(newRot);
+                                       if (rotationError) setRotationError(null);
+                                   }}
+                                   className="w-full p-2.5 bg-black/40 border border-white/15 rounded-xl text-white font-bold text-center focus:border-vnl-accent outline-none text-base"
+                                 />
+                             </div>
+                         ))}
+                     </div>
+                     {rotationError && (
+                         <div className="bg-red-950/70 border border-red-500/50 text-red-200 text-xs font-bold px-3 py-2.5 rounded-xl text-center">
+                             ⚠️ {rotationError}
+                         </div>
+                     )}
+                     {rosterSorted.length > 0 && (
+                         <div className="bg-black/35 border border-white/10 rounded-xl p-2.5 space-y-1.5">
+                             <div className="text-[10px] font-black text-slate-400 uppercase tracking-widest">
+                                 Números Actuales del Equipo
+                             </div>
+                             <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                                 {rosterSorted.map(p => {
+                                     const isUsed = usedNums.has(Number(p.number));
+                                     return (
+                                         <span
+                                           key={p.id}
+                                           className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${
+                                             isUsed
+                                               ? 'bg-vnl-accent/20 border-vnl-accent/50 text-cyan-200'
+                                               : 'bg-white/5 border-white/10 text-slate-300'
+                                           }`}
+                                         >
+                                             #{p.number} {p.name.split(' ')[0]}
+                                         </span>
+                                     );
+                                 })}
+                             </div>
+                         </div>
+                     )}
+                     <div className="flex gap-2 pt-1">
+                        <button onClick={() => { setRotationError(null); setShowRotationModal(null); }} className="flex-1 bg-white/10 hover:bg-white/20 text-white py-3 rounded-xl text-xs font-bold uppercase min-h-[44px]">Cancelar</button>
+                        <button onClick={handleUpdateRotation} className="flex-1 bg-vnl-accent hover:bg-cyan-400 text-black py-3 rounded-xl text-xs font-black uppercase shadow-[0_0_15px_rgba(6,182,212,0.3)] min-h-[44px]">Actualizar</button>
+                     </div>
+                </div>
+            </div>
+          );
+      })()}
 
       {/* Player Profile Editor */}
       {editingPlayer && currentUser && (
@@ -5450,6 +5581,7 @@ export const App: React.FC = () => {
             currentUser={currentUser}
             onClose={() => setEditingPlayer(null)}
             onSave={(updated) => {
+                // 1. Update global registeredTeams pool
                 updateTeams(prev => prev.map(t => {
                     const pIndex = (t.players || []).findIndex(p => p.id === updated.id);
                     if (pIndex !== -1) {
@@ -5459,6 +5591,57 @@ export const App: React.FC = () => {
                     }
                     return t;
                 }));
+                // 2. Propagate updated jersey number, name, role & photo into all tournaments
+                const updatedTournaments = tournaments.map(tourney => {
+                    let changed = false;
+                    const nextTeams = (tourney.teams || []).map(tm => {
+                        const pIdx = (tm.players || []).findIndex(p => p.id === updated.id);
+                        if (pIdx === -1) return tm;
+                        changed = true;
+                        const nextPlayers = [...tm.players];
+                        nextPlayers[pIdx] = updated;
+                        return { ...tm, players: nextPlayers };
+                    });
+                    return changed ? { ...tourney, teams: nextTeams } : tourney;
+                });
+                if (updatedTournaments.some((t, i) => t !== tournaments[i])) {
+                    updateTournaments(updatedTournaments);
+                }
+                // 3. Propagate into liveMatch rotations, benches & MVP award immediately
+                if (liveMatchRef.current) {
+                    const replaceInList = (list: Player[]) =>
+                        (list || []).map(p => (p.id === updated.id ? { ...p, ...updated, profile: updated.profile } : p));
+                    const cur = liveMatchRef.current;
+                    const hasPlayer =
+                        (cur.rotationA || []).some(p => p.id === updated.id) ||
+                        (cur.rotationB || []).some(p => p.id === updated.id) ||
+                        (cur.benchA || []).some(p => p.id === updated.id) ||
+                        (cur.benchB || []).some(p => p.id === updated.id);
+                    if (hasPlayer) {
+                        updateLiveMatch(prev => {
+                            if (!prev) return null;
+                            const nextTv = prev.tvSettings?.mvpAward?.playerId === updated.id
+                                ? {
+                                      ...prev.tvSettings,
+                                      mvpAward: {
+                                          ...prev.tvSettings.mvpAward,
+                                          playerName: updated.name,
+                                          playerNumber: updated.number,
+                                          playerRole: updated.role,
+                                      },
+                                  }
+                                : prev.tvSettings;
+                            return {
+                                ...prev,
+                                rotationA: replaceInList(prev.rotationA),
+                                rotationB: replaceInList(prev.rotationB),
+                                benchA: replaceInList(prev.benchA),
+                                benchB: replaceInList(prev.benchB),
+                                ...(nextTv ? { tvSettings: nextTv } : {}),
+                            };
+                        });
+                    }
+                }
                 setEditingPlayer(null);
             }}
           />

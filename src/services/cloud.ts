@@ -1481,10 +1481,10 @@ export const pushData = async (path: string, data: any): Promise<void> => {
     });
   }
 
-  // 4. Debounced & compact Firestore cloud write for fast cross-device real-time sync
+  // 4. Debounced & compact Firestore cloud write (conserves free-tier daily write quota; WS/P2P stay instant)
   pendingFirestorePayloads[path] = cleanData;
   if (firestoreWriteTimers[path]) clearTimeout(firestoreWriteTimers[path]);
-  const debounceMs = path === 'liveMatch' ? 150 : 400;
+  const debounceMs = path === 'liveMatch' ? 800 : 1200;
   firestoreWriteTimers[path] = setTimeout(() => {
     delete firestoreWriteTimers[path];
     flushFirestoreWrite(path).catch(() => {});
