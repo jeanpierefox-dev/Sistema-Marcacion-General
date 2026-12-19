@@ -307,6 +307,35 @@ export const App: React.FC = () => {
               setUsers([DEFAULT_ADMIN]);
           }
       });
+      const hydrateTeamVisuals = (team: Team, pool: Team[]): Team => {
+          const full = pool.find(rt => rt.id === team.id);
+          if (!full) return { ...team, players: team.players || [] };
+          const players = (team.players || []).map(p => {
+              const fullP = (full.players || []).find(fp => fp.id === p.id);
+              if (p.profile?.photoUrl || !fullP?.profile?.photoUrl) return p;
+              return { ...p, profile: { ...p.profile, photoUrl: fullP.profile.photoUrl } };
+          });
+          return {
+              ...team,
+              logoUrl: team.logoUrl || full.logoUrl,
+              players,
+          };
+      };
+
+      const hydratePlayersFromPool = (players: Player[], pool: Team[]): Player[] => {
+          if (pool.length === 0) return players;
+          return players.map(p => {
+              if (p.profile?.photoUrl) return p;
+              for (const tm of pool) {
+                  const fullP = (tm.players || []).find(fp => fp.id === p.id);
+                  if (fullP?.profile?.photoUrl) {
+                      return { ...p, profile: { ...p.profile, photoUrl: fullP.profile.photoUrl } };
+                  }
+              }
+              return p;
+          });
+      };
+
       const unsubTeams = syncData<any>('teams', (val) => {
           if (val === null || val === undefined) {
               try {
@@ -326,14 +355,39 @@ export const App: React.FC = () => {
               players: team.players || []
           }));
           setRegisteredTeams(loaded);
+          // Backfill any previously hydrated tournaments/liveMatch with full-resolution logos & photos
+          setTournaments(prev => prev.map(t => ({
+              ...t,
+              teams: (t.teams || []).map(tm => hydrateTeamVisuals(tm, loaded))
+          })));
+          setLiveMatch(prev => {
+              if (!prev) return prev;
+              const next: LiveMatchState = {
+                  ...prev,
+                  rotationA: hydratePlayersFromPool(prev.rotationA || [], loaded),
+                  rotationB: hydratePlayersFromPool(prev.rotationB || [], loaded),
+                  benchA: hydratePlayersFromPool(prev.benchA || [], loaded),
+                  benchB: hydratePlayersFromPool(prev.benchB || [], loaded),
+              };
+              liveMatchRef.current = next;
+              return next;
+          });
           try {
               localStorage.setItem('vnl_registered_teams', JSON.stringify(loaded));
           } catch (e) {}
       });
       const unsubTourneys = syncData<any>('tournaments', (val) => {
+          let pool: Team[] = [];
+          try {
+              const raw = localStorage.getItem('vnl_registered_teams');
+              if (raw) {
+                  const parsed = JSON.parse(raw);
+                  if (Array.isArray(parsed)) pool = parsed;
+              }
+          } catch {}
           const loaded = normalizeArray<Tournament>(val).map(t => ({
               ...t,
-              teams: t.teams || [],
+              teams: (t.teams || []).map(tm => hydrateTeamVisuals(tm, pool)),
               fixtures: t.fixtures || []
           }));
           setTournaments(loaded);
@@ -344,6 +398,14 @@ export const App: React.FC = () => {
               setLiveMatch(null);
               return;
           }
+          let pool: Team[] = [];
+          try {
+              const raw = localStorage.getItem('vnl_registered_teams');
+              if (raw) {
+                  const parsed = JSON.parse(raw);
+                  if (Array.isArray(parsed)) pool = parsed;
+              }
+          } catch {}
           let resolvedTvSettings = val.tvSettings;
           if (resolvedTvSettings?.roulette) {
               let pref: { isVisibleOnTV: boolean; at: number } | null = null;
@@ -368,10 +430,10 @@ export const App: React.FC = () => {
           const nextState: LiveMatchState = {
               ...val,
               ...(resolvedTvSettings ? { tvSettings: resolvedTvSettings } : {}),
-              rotationA: normalizeArray<Player>(val.rotationA),
-              rotationB: normalizeArray<Player>(val.rotationB),
-              benchA: normalizeArray<Player>(val.benchA),
-              benchB: normalizeArray<Player>(val.benchB),
+              rotationA: hydratePlayersFromPool(normalizeArray<Player>(val.rotationA), pool),
+              rotationB: hydratePlayersFromPool(normalizeArray<Player>(val.rotationB), pool),
+              benchA: hydratePlayersFromPool(normalizeArray<Player>(val.benchA), pool),
+              benchB: hydratePlayersFromPool(normalizeArray<Player>(val.benchB), pool),
               sets: normalizeArray<MatchSet>(val.sets),
           };
           liveMatchRef.current = nextState;

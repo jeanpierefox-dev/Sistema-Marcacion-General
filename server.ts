@@ -151,13 +151,14 @@ async function startServer() {
   });
 
   // Persistent disk backup for server restarts + in-memory appStateRooms
+  const SERVER_BOOT_ID = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   const STATE_CACHE_FILE = path.join("/tmp", "jsport_app_state_cache.json");
-  const appStateRooms: Record<string, { data: any; updatedAt: number; seq: number; clientId?: string }> = {};
+  const appStateRooms: Record<string, { data: any; updatedAt: number; seq: number; bootId?: string; clientId?: string }> = {};
   const appStateSeq: Record<string, number> = {};
   const lastLocalRoomWriteAt: Record<string, number> = {};
   const appStateSse: Record<string, Set<express.Response>> = {};
   const lastHydrateCheck: Record<string, number> = {};
-  const hydratingRooms = new Map<string, Promise<{ data: any; updatedAt: number; seq: number; clientId?: string } | null>>();
+  const hydratingRooms = new Map<string, Promise<{ data: any; updatedAt: number; seq: number; bootId?: string; clientId?: string } | null>>();
   const varChallengeClips: Record<string, { challenge: any; updatedAt: number }> = {};
   const varChallengeLiveFrames: Record<string, { frameDataUrl: string; updatedAt: number }> = {};
   const varHighlightVideos: Record<
@@ -185,6 +186,7 @@ async function startServer() {
               data: v.data,
               updatedAt: Number(v.updatedAt) || Date.now(),
               seq: loadedSeq,
+              bootId: SERVER_BOOT_ID,
               clientId: v.clientId,
             };
             state[k] = v.data;
@@ -214,9 +216,9 @@ async function startServer() {
     const now = Date.now();
     const lastCheck = lastHydrateCheck[key] || 0;
     const lastWrite = lastLocalRoomWriteAt[key] || 0;
-    const refreshIntervalMs = key === "liveMatch" ? 180000 : 600000;
+    const refreshIntervalMs = key === "liveMatch" ? 8000 : 25000;
     // Never overwrite a very recent live button press with an in-flight/older Firestore read
-    if (existing && (now - lastWrite < 4500 || now < serverReadPausedUntil)) {
+    if (existing && (now - lastWrite < 2500 || now < serverReadPausedUntil)) {
       return existing;
     }
     if (existing && (!allowRefresh || now - lastCheck < refreshIntervalMs)) {
@@ -231,13 +233,13 @@ async function startServer() {
         const remote = await readFirestoreAppStateWithMeta(key);
         if (remote && remote.data !== undefined) {
           const current = appStateRooms[key];
-          if (Date.now() - (lastLocalRoomWriteAt[key] || 0) < 4500 && current) {
+          if (Date.now() - (lastLocalRoomWriteAt[key] || 0) < 2500 && current) {
             return current;
           }
           if (!current || remote.updatedAtMs > current.updatedAt) {
             const seq = (appStateSeq[key] || 0) + 1;
             appStateSeq[key] = seq;
-            const entry = { data: remote.data, updatedAt: remote.updatedAtMs, seq };
+            const entry = { data: remote.data, updatedAt: remote.updatedAtMs, seq, bootId: SERVER_BOOT_ID };
             appStateRooms[key] = entry;
             state[key] = entry.data;
             schedulePersistCache();
@@ -260,6 +262,7 @@ async function startServer() {
               data: entry.data,
               updatedAt: entry.updatedAt,
               seq,
+              bootId: SERVER_BOOT_ID,
             });
             wss.clients.forEach((client) => {
               if (client.readyState === WebSocket.OPEN) {
@@ -298,6 +301,7 @@ async function startServer() {
       data: data ?? null,
       updatedAt,
       seq,
+      bootId: SERVER_BOOT_ID,
       ...(clientId ? { clientId: String(clientId).slice(0, 48) } : {}),
     };
     appStateRooms[key] = entry;
@@ -324,6 +328,7 @@ async function startServer() {
       data: entry.data,
       updatedAt,
       seq,
+      bootId: SERVER_BOOT_ID,
       clientId: entry.clientId,
     });
     wss.clients.forEach((client) => {
@@ -341,30 +346,33 @@ async function startServer() {
     const sendSnapshot = () => {
       if (ws.readyState !== WebSocket.OPEN) return;
       try {
-        ws.send(JSON.stringify({ type: 'INIT', data: state, rooms: appStateRooms }));
+        ws.send(JSON.stringify({ type: 'INIT', bootId: SERVER_BOOT_ID, data: state, rooms: appStateRooms }));
       } catch {}
     };
 
-    const coreKeys = ['users', 'teams', 'tournaments', 'liveMatch'];
-    const now = Date.now();
-    const staleOrMissing = coreKeys.filter(
-      (k) => !appStateRooms[k] || now - (lastHydrateCheck[k] || 0) >= 15000
-    );
-    if (staleOrMissing.length > 0) {
-      // Send immediate cached snapshot only for already hydrated rooms if none are missing
-      if (coreKeys.every((k) => Boolean(appStateRooms[k]))) {
+    const syncAllCoreRooms = () => {
+      const coreKeys = ['users', 'teams', 'tournaments', 'liveMatch'];
+      const now = Date.now();
+      const staleOrMissing = coreKeys.filter(
+        (k) => !appStateRooms[k] || now - (lastHydrateCheck[k] || 0) >= (k === 'liveMatch' ? 8000 : 25000)
+      );
+      if (staleOrMissing.length > 0) {
+        if (coreKeys.every((k) => Boolean(appStateRooms[k]))) {
+          sendSnapshot();
+        }
+        Promise.all(staleOrMissing.map((k) => hydrateAppStateRoom(k, true)))
+          .then(() => {
+            sendSnapshot();
+          })
+          .catch(() => {
+            sendSnapshot();
+          });
+      } else {
         sendSnapshot();
       }
-      Promise.all(staleOrMissing.map((k) => hydrateAppStateRoom(k, true)))
-        .then(() => {
-          sendSnapshot();
-        })
-        .catch(() => {
-          sendSnapshot();
-        });
-    } else {
-      sendSnapshot();
-    }
+    };
+
+    syncAllCoreRooms();
 
     ws.on('message', (message) => {
       try {
@@ -372,12 +380,14 @@ async function startServer() {
 
         if (parsed.type === 'PING') {
           if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'PONG', serverTime: Date.now() }));
+            ws.send(JSON.stringify({ type: 'PONG', serverTime: Date.now(), bootId: SERVER_BOOT_ID }));
           }
+        } else if (parsed.type === 'SYNC_REQUEST') {
+          syncAllCoreRooms();
         } else if ((parsed.type === 'UPDATE' || parsed.type === 'STATE_SYNC') && parsed.path) {
           const updated = updateAppStateRoom(parsed.path, parsed.data, parsed.clientId, ws);
           if (updated && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'STATE_ACK', path: parsed.path, updatedAt: updated.updatedAt, seq: updated.seq }));
+            ws.send(JSON.stringify({ type: 'STATE_ACK', path: parsed.path, updatedAt: updated.updatedAt, seq: updated.seq, bootId: SERVER_BOOT_ID }));
           }
         } else if (parsed.type === 'SYNC_SCORE' && parsed.code && parsed.data) {
           const cleanCode = normalizeRoomCode(parsed.code);

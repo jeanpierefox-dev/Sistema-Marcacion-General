@@ -211,17 +211,53 @@ const loadLocalAppState = (path: string): { data: any; ts: number } | null => {
   }
 };
 
-// Compact payload strictly for Firestore writes to avoid 1MB limits and conserve daily write units
+// Strip oversized inline data URLs recursively as a last-resort safeguard against Firestore's 1 MiB limit
+const stripOversizedDataUrls = (value: any, maxLen: number): any => {
+  if (typeof value === 'string') {
+    if (value.startsWith('data:') && value.length > maxLen) return undefined;
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => stripOversizedDataUrls(item, maxLen));
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value)) {
+      const cleaned = stripOversizedDataUrls(v, maxLen);
+      if (cleaned !== undefined) out[k] = cleaned;
+    }
+    return out;
+  }
+  return value;
+};
+
+// Compact payload strictly for Firestore writes to stay well below the 1 MiB document limit
+// (Full-resolution logos/GIFs remain in `teams`, WebSocket, P2P, and localStorage; App.tsx rehydrates them)
 const compactForFirestore = (path: string, data: any): any => {
   if (!data || typeof data !== 'object') return data;
   try {
     if (path === 'liveMatch') {
       const copy: any = { ...data };
+      const compactPlayerList = (list: any) =>
+        Array.isArray(list)
+          ? list.map((p: any) => {
+              if (!p || typeof p !== 'object' || !p.profile) return p;
+              const photo = p.profile.photoUrl;
+              if (typeof photo === 'string' && photo.startsWith('data:') && photo.length > 20000) {
+                return { ...p, profile: { ...p.profile, photoUrl: undefined } };
+              }
+              return p;
+            })
+          : list;
+      copy.rotationA = compactPlayerList(copy.rotationA);
+      copy.rotationB = compactPlayerList(copy.rotationB);
+      copy.benchA = compactPlayerList(copy.benchA);
+      copy.benchB = compactPlayerList(copy.benchB);
+
       if (copy.varChallenge && typeof copy.varChallenge === 'object') {
         const vc: any = { ...copy.varChallenge };
-        // Video replay frame arrays stay on WS/HTTP relay so liveMatch stays compact in Firestore
         delete vc.replayFrames;
-        if (typeof vc.replayDataUrl === 'string' && vc.replayDataUrl.length > 85000) {
+        if (typeof vc.replayDataUrl === 'string' && vc.replayDataUrl.length > 60000) {
           delete vc.replayDataUrl;
         }
         copy.varChallenge = vc;
@@ -236,29 +272,64 @@ const compactForFirestore = (path: string, data: any): any => {
       if (copy.tvSettings && typeof copy.tvSettings === 'object') {
         const tv: any = { ...copy.tvSettings };
         if (Array.isArray(tv.emphasisLogos)) {
-          // Keep URLs or small logos only; tournament already holds primary/secondary logos
           tv.emphasisLogos = tv.emphasisLogos.filter(
-            (u: any) => typeof u === 'string' && (!u.startsWith('data:') || u.length <= 45000)
+            (u: any) => typeof u === 'string' && (!u.startsWith('data:') || u.length <= 40000)
           );
         }
-        if (tv.roulette && typeof tv.roulette === 'object' && typeof tv.roulette.imageUrl === 'string' && tv.roulette.imageUrl.startsWith('data:') && tv.roulette.imageUrl.length > 75000) {
+        if (tv.roulette && typeof tv.roulette === 'object' && typeof tv.roulette.imageUrl === 'string' && tv.roulette.imageUrl.startsWith('data:') && tv.roulette.imageUrl.length > 60000) {
           tv.roulette = { ...tv.roulette, imageUrl: undefined };
+        }
+        if (tv.mvpAward && typeof tv.mvpAward === 'object' && typeof tv.mvpAward.teamLogoUrl === 'string' && tv.mvpAward.teamLogoUrl.startsWith('data:') && tv.mvpAward.teamLogoUrl.length > 40000) {
+          tv.mvpAward = { ...tv.mvpAward, teamLogoUrl: undefined };
         }
         copy.tvSettings = tv;
       }
-      return copy;
+      const s = JSON.stringify(copy);
+      return s.length > 750000 ? stripOversizedDataUrls(copy, 12000) : copy;
     }
     if (path === 'tournaments' && Array.isArray(data)) {
-      return data.map((t: any) => {
+      const compacted = data.map((t: any) => {
         if (!t || typeof t !== 'object') return t;
         const nextT: any = { ...t };
         if (Array.isArray(nextT.emphasisLogos)) {
           nextT.emphasisLogos = nextT.emphasisLogos.filter(
-            (u: any) => typeof u === 'string' && u !== nextT.logoUrl && u !== nextT.secondaryLogoUrl
+            (u: any) => typeof u === 'string' && u !== nextT.logoUrl && u !== nextT.secondaryLogoUrl && (!u.startsWith('data:') || u.length <= 60000)
           );
+        }
+        // Embedded tournament teams duplicate team logos & player photo GIFs that already live in app_state/teams
+        if (Array.isArray(nextT.teams)) {
+          nextT.teams = nextT.teams.map((tm: any) => {
+            if (!tm || typeof tm !== 'object') return tm;
+            const cleanTeam: any = { ...tm };
+            if (typeof cleanTeam.logoUrl === 'string' && cleanTeam.logoUrl.startsWith('data:')) {
+              delete cleanTeam.logoUrl;
+            }
+            if (Array.isArray(cleanTeam.players)) {
+              cleanTeam.players = cleanTeam.players.map((p: any) => {
+                if (!p || typeof p !== 'object' || !p.profile) return p;
+                const photo = p.profile.photoUrl;
+                if (typeof photo === 'string' && photo.startsWith('data:')) {
+                  return { ...p, profile: { ...p.profile, photoUrl: undefined } };
+                }
+                return p;
+              });
+            }
+            return cleanTeam;
+          });
         }
         return nextT;
       });
+      const s = JSON.stringify(compacted);
+      if (s.length > 750000) {
+        return stripOversizedDataUrls(compacted, 80000);
+      }
+      return compacted;
+    }
+    if (path === 'teams' && Array.isArray(data)) {
+      const s = JSON.stringify(data);
+      if (s.length > 750000) {
+        return stripOversizedDataUrls(data, 25000);
+      }
     }
   } catch {}
   return data;
@@ -270,6 +341,7 @@ type AppStateEvent = {
   data: any;
   updatedAt: number;
   seq?: number;
+  bootId?: string;
   origin?: string;
   clientId?: string;
   source: 'ws' | 'sse' | 'poll' | 'broadcast' | 'p2p';
@@ -858,6 +930,7 @@ const attachAppStateSocketHandlers = (
     try {
       const msg = JSON.parse(String(event.data));
       if (msg?.type === 'INIT') {
+        const bootId = msg.bootId ? String(msg.bootId) : undefined;
         if (msg.rooms && typeof msg.rooms === 'object') {
           Object.entries<any>(msg.rooms).forEach(([k, entry]) => {
             if (entry && 'data' in entry) {
@@ -866,6 +939,7 @@ const attachAppStateSocketHandlers = (
                 data: entry.data ?? null,
                 updatedAt: Number(entry.updatedAt) || 0,
                 seq: Number(entry.seq) || 0,
+                bootId: entry.bootId ? String(entry.bootId) : bootId,
                 origin: originKey,
                 clientId: entry.clientId,
                 source: 'ws',
@@ -879,6 +953,7 @@ const attachAppStateSocketHandlers = (
                 path: k,
                 data: val ?? null,
                 updatedAt: Date.now(),
+                bootId,
                 origin: originKey,
                 source: 'ws',
               });
@@ -891,6 +966,7 @@ const attachAppStateSocketHandlers = (
           data: msg.data ?? null,
           updatedAt: Number(msg.updatedAt) || 0,
           seq: Number(msg.seq) || 0,
+          bootId: msg.bootId ? String(msg.bootId) : undefined,
           origin: originKey,
           clientId: msg.clientId,
           source: 'ws',
@@ -984,6 +1060,7 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
   let lastLiveWsWallTs = 0;
   const lastSeqByOrigin: Record<string, number> = {};
   const lastTsByOrigin: Record<string, number> = {};
+  const lastBootByOrigin: Record<string, string> = {};
   let lastDeliveredSerialized = '';
   const safePath = path.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
   const localOriginKey = getLocalOriginKey();
@@ -994,6 +1071,7 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
       source: 'cache' | 'ws' | 'sse' | 'poll' | 'broadcast' | 'firestore' | 'p2p';
       serverTs?: number;
       serverSeq?: number;
+      bootId?: string;
       origin?: string;
       firestoreMs?: number;
       clientId?: string;
@@ -1010,15 +1088,23 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
       const isCrossOrigin = originKey !== localOriginKey;
       const incomingSeq = Number(opts.serverSeq || 0);
       const incomingTs = Number(opts.serverTs || 0);
+
+      // If the server restarted with a new bootId, reset its seq/ts trackers so updates are never dropped
+      if (opts.bootId && lastBootByOrigin[originKey] && lastBootByOrigin[originKey] !== opts.bootId) {
+        lastSeqByOrigin[originKey] = 0;
+        lastTsByOrigin[originKey] = 0;
+      }
+      if (opts.bootId) lastBootByOrigin[originKey] = opts.bootId;
+
       const prevOriginSeq = lastSeqByOrigin[originKey] || 0;
       const prevOriginTs = lastTsByOrigin[originKey] || 0;
 
-      // Within the same server origin, rely on monotonic seq (immune to device clock skew)
+      // Within the same server origin & bootId, rely on monotonic seq (immune to device clock skew)
       if (incomingSeq > 0 && prevOriginSeq > 0 && incomingSeq < prevOriginSeq) return;
       if (incomingSeq === 0 && incomingTs > 0 && prevOriginTs > 0 && incomingTs < prevOriginTs) return;
 
-      // Avoid a slightly delayed cross-origin poll reverting a button pressed just moments ago on this tab
-      if (isCrossOrigin && opts.source === 'poll' && Date.now() - (lastLocalPushWallTs[path] || 0) < 2000) {
+      // Avoid a slightly delayed cross-origin poll reverting a button pressed moments ago on this tab
+      if (isCrossOrigin && opts.source === 'poll' && Date.now() - (lastLocalPushWallTs[path] || 0) < 1200) {
         return;
       }
 
@@ -1031,7 +1117,6 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
 
       if (serialized === lastDeliveredSerialized) return;
       lastDeliveredSerialized = serialized;
-      // Clear local push dedup so if this tab later clicks back to a prior state, it always pushes
       delete lastPushedSerialized[path];
       if (MESH_CORE_PATHS.includes(path as any)) {
         meshLatestByPath[path] = { data: normalized, ts: incomingTs || Date.now() };
@@ -1043,7 +1128,6 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
 
     if (opts.source === 'broadcast') {
       if (serialized === lastDeliveredSerialized) return;
-      // Do NOT mix local client Date.now() into server timestamp trackers
       lastDeliveredSerialized = serialized;
       delete lastPushedSerialized[path];
       if (MESH_CORE_PATHS.includes(path as any)) {
@@ -1056,7 +1140,7 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
 
     if (opts.source === 'p2p') {
       const p2pTs = Number(opts.serverTs || 0);
-      if (Date.now() - (lastLocalPushWallTs[path] || 0) < 400 && p2pTs > 0 && p2pTs < (lastLocalPushWallTs[path] || 0)) {
+      if (Date.now() - (lastLocalPushWallTs[path] || 0) < 350 && p2pTs > 0 && p2pTs < (lastLocalPushWallTs[path] || 0)) {
         return;
       }
       if (p2pTs > lastAcceptedTs) lastAcceptedTs = p2pTs;
@@ -1071,14 +1155,10 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
 
     if (opts.source === 'firestore') {
       const docMs = Number(opts.firestoreMs || 0);
-      // Avoid overwriting an immediate local mutation before our debounced write finishes
-      if (Date.now() - (lastLocalPushWallTs[path] || 0) < 3000) return;
-      // Reject strictly older Firestore snapshots
+      // Short local echo guard so our just-pressed button isn't reverted before the write finishes
+      if (Date.now() - (lastLocalPushWallTs[path] || 0) < 1200) return;
+      // Only compare Firestore timestamps against previous Firestore timestamps (same server clock!)
       if (docMs > 0 && lastFirestoreTs > 0 && docMs < lastFirestoreTs) return;
-      // When live WebSocket/SSE sync is actively delivering, only accept strictly newer Firestore docs
-      if (Date.now() - lastLiveWsWallTs < 8000 && docMs > 0 && lastAcceptedTs > 0 && docMs < lastAcceptedTs - 500) {
-        return;
-      }
       if (docMs > lastFirestoreTs) lastFirestoreTs = docMs;
       if (docMs > lastAcceptedTs) lastAcceptedTs = docMs;
       if (serialized === lastDeliveredSerialized) return;
@@ -1118,6 +1198,7 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
       source: ev.source,
       serverTs: ev.updatedAt,
       serverSeq: ev.seq,
+      bootId: ev.bootId,
       origin: ev.origin,
       clientId: ev.clientId,
     });
@@ -1145,6 +1226,7 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
             source: 'sse',
             serverTs: Number(parsed?.updatedAt) || 0,
             serverSeq: Number(parsed?.seq) || 0,
+            bootId: parsed?.bootId ? String(parsed.bootId) : undefined,
             origin: localOriginKey,
             clientId: parsed?.clientId,
           });
@@ -1165,6 +1247,7 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
               source: 'poll',
               serverTs: Number(entry.updatedAt) || 0,
               serverSeq: Number(entry.seq) || 0,
+              bootId: entry.bootId ? String(entry.bootId) : undefined,
               origin,
               clientId: entry.clientId,
             });
@@ -1179,19 +1262,9 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
     if (!appWsConnected || (isDevPreview && sharedBridgeReachable === true && !sharedWsConnected)) {
       fetchRelayState();
     }
-  }, 1200);
+  }, 1500);
 
-  // 5. Cloud Firestore live snapshot listener (skip attaching when quota cooldown is active)
-  if (Date.now() < getQuotaPauseUntil()) {
-    return () => {
-      active = false;
-      clearInterval(backupPollTimer);
-      if (safePath) wsStateListeners.get(safePath)?.delete(wsHandler);
-      try { ch?.close(); } catch {}
-      try { es?.close(); } catch {}
-    };
-  }
-
+  // 5. Always attach Cloud Firestore live snapshot listener (cross-device source of truth)
   try {
     const docRef = doc(db, 'app_state', path);
     const unsubscribe = onSnapshot(
@@ -1300,12 +1373,12 @@ const flushFirestoreWrite = async (path: string, keepalive = false) => {
       });
 
       if (resp.status === 429) {
-        const pauseUntil = Date.now() + 15 * 60 * 1000;
+        const pauseUntil = Date.now() + 2 * 60 * 1000;
         firestoreQuotaCooldownUntil = pauseUntil;
         setQuotaPauseUntil(pauseUntil);
         if (!quotaWarningLogged) {
           quotaWarningLogged = true;
-          console.warn('Firestore daily write quota exceeded; continuing real-time sync via WebSocket/server relay.');
+          console.warn('Firestore write quota temporarily reached; continuing real-time sync via WebSocket/server relay.');
         }
         return;
       }
@@ -1408,10 +1481,10 @@ export const pushData = async (path: string, data: any): Promise<void> => {
     });
   }
 
-  // 4. Debounced & compact Firestore cloud write to protect free-tier daily quota
+  // 4. Debounced & compact Firestore cloud write for fast cross-device real-time sync
   pendingFirestorePayloads[path] = cleanData;
   if (firestoreWriteTimers[path]) clearTimeout(firestoreWriteTimers[path]);
-  const debounceMs = path === 'liveMatch' ? 350 : 750;
+  const debounceMs = path === 'liveMatch' ? 150 : 400;
   firestoreWriteTimers[path] = setTimeout(() => {
     delete firestoreWriteTimers[path];
     flushFirestoreWrite(path).catch(() => {});
