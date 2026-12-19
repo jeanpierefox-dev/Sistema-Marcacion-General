@@ -33,6 +33,7 @@ interface TVOverlayProps {
   onRequestSub?: (teamId: string) => void;
   onModifyRotation?: (teamId: string) => void;
   onSetServe?: (teamId: string) => void;
+  onFinishFromMvp?: (mvpPlayerId: string | null) => void;
 }
 
 const formatVarSpeedLabel = (rawSpeed?: number): string => {
@@ -1116,7 +1117,7 @@ const VarChallengeVideoViewport: React.FC<VarChallengeVideoViewportProps> = ({
         REPETICIÓN VAR · {formatVarSpeedLabel(challenge.slowMoSpeed)}
       </h3>
       <p className="text-slate-400 text-xs md:text-sm max-w-md mt-1 font-mono">
-        CÁMARA: {challenge.cameraLabel || (challenge.cameraAngle === 'attack' ? 'RED Y BLOQUEO' : challenge.cameraAngle === 'serve' ? 'LÍNEA DE SAQUE' : challenge.cameraAngle === 'timeout' ? 'TIEMPO TÉCNICO Y BANCA' : challenge.cameraAngle.toUpperCase())}
+        CÁMARA: {challenge.cameraLabel || (challenge.cameraAngle === 'attack' ? 'RED Y BLOQUEO' : challenge.cameraAngle === 'serve' ? 'LÍNEA DE SAQUE' : challenge.cameraAngle === 'timeout' ? 'TIEMPO TÉCNICO Y BANCA' : (challenge.cameraAngle || 'GENERAL').toUpperCase())}
       </p>
     </div>
   );
@@ -1141,7 +1142,8 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
   onRequestTimeout,
   onRequestSub,
   onModifyRotation,
-  onSetServe
+  onSetServe,
+  onFinishFromMvp
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const isViewer = currentUser?.role === 'VIEWER';
@@ -1225,98 +1227,6 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
   const varPeerRef = useRef<Peer | null>(null);
   const replayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cameraBuffersRef = useRef<{ [camId: string]: ImageData[] }>({});
-  const [remoteChallengeClip, setRemoteChallengeClip] = useState<VarChallengeState | null>(null);
-
-  // Sync full VAR challenge clip (with replayFrames) via WS / BroadcastChannel / HTTP relay
-  // because Firestore compaction strips replayFrames arrays to stay under 1MB.
-  useEffect(() => {
-    const isActive = Boolean(match.varChallenge?.isActive);
-    if (!isActive) {
-      setRemoteChallengeClip(null);
-      return;
-    }
-
-    const matchKey = normalizeVarMatchKey(match.matchId);
-    const origins = getRelayOriginsForAppState();
-    let closed = false;
-    let bc: BroadcastChannel | null = null;
-    try {
-      if (typeof BroadcastChannel !== 'undefined') {
-        bc = new BroadcastChannel(`jsport_var_live_${matchKey}`);
-        bc.onmessage = (ev) => {
-          const msg = ev.data;
-          if (msg?.type === 'VAR_CHALLENGE_CLIP' && msg.challenge) {
-            setRemoteChallengeClip(msg.challenge);
-          }
-        };
-      }
-    } catch {}
-
-    const fetchClip = () => {
-      if (closed) return;
-      origins.forEach((origin) => {
-        fetch(`${origin}/api/var/challenge/${encodeURIComponent(matchKey)}`, { cache: 'no-store' })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((res) => {
-            if (!closed && res?.found && res.challenge) {
-              setRemoteChallengeClip((prev) => {
-                const prevTs = Number(prev?.updatedAt || 0);
-                const nextTs = Number(res.challenge?.updatedAt || res.updatedAt || 0);
-                if (prev && prevTs > nextTs) return prev;
-                if (prev && prevTs === nextTs) {
-                  const prevLen = Array.isArray(prev.replayFrames) ? prev.replayFrames.length : 0;
-                  const nextLen = Array.isArray(res.challenge?.replayFrames) ? res.challenge.replayFrames.length : 0;
-                  if (prevLen === nextLen && (prev.replayDataUrl || '') === (res.challenge?.replayDataUrl || '')) {
-                    return prev;
-                  }
-                }
-                return res.challenge;
-              });
-            }
-          })
-          .catch(() => {});
-      });
-    };
-
-    fetchClip();
-    const pollTimer = setInterval(fetchClip, 2000);
-
-    let ws: WebSocket | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    const connectWs = () => {
-      if (closed) return;
-      try {
-        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-        ws.onmessage = (event) => {
-          try {
-            const msg = JSON.parse(event.data);
-            if (
-              msg?.type === 'VAR_CHALLENGE_CLIP' &&
-              normalizeVarMatchKey(msg.matchId || '') === matchKey &&
-              msg.challenge
-            ) {
-              setRemoteChallengeClip(msg.challenge);
-            }
-          } catch {}
-        };
-        ws.onclose = () => {
-          if (!closed) reconnectTimer = setTimeout(connectWs, 2000);
-        };
-      } catch {}
-    };
-    connectWs();
-
-    return () => {
-      closed = true;
-      clearInterval(pollTimer);
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      try { bc?.close(); } catch {}
-      try { ws?.close(); } catch {}
-    };
-  }, [match.matchId, match.varChallenge?.isActive, match.varChallenge?.updatedAt]);
-
-  const liveChallengeFrame = match.varChallenge?.replayDataUrl || remoteChallengeClip?.replayDataUrl || null;
 
   // --- HALFTIME ("MEDIO TIEMPO") LIVE CAMERA FEEDS ---
   const [halftimeFeedMap, setHalftimeFeedMap] = useState<
@@ -2266,106 +2176,303 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
         );
       })()}
 
-      {/* --- OFFICIAL VNL CHALLENGER / VAR BROADCAST DISPLAY --- */}
-      {match.varChallenge?.isActive && (() => {
-        const baseCh = match.varChallenge!;
-        const hasBaseFrames = Array.isArray(baseCh.replayFrames) && baseCh.replayFrames.length > 0;
-        const ch: VarChallengeState = {
-          ...baseCh,
-          replayFrames: hasBaseFrames
-            ? baseCh.replayFrames
-            : (remoteChallengeClip?.replayFrames || baseCh.replayFrames),
-          replayDataUrl: baseCh.replayDataUrl || remoteChallengeClip?.replayDataUrl,
-        };
-        const requestingTeam = ch.requestingTeamId === teamB.id ? teamB : teamA;
-        const matchedWirelessCam =
-          wirelessCams.find((c) => ch.assignedWirelessPeerId && c.id === ch.assignedWirelessPeerId) ||
-          wirelessCams[0];
+      {/* --- OFFICIAL MVP AWARD CEREMONY DISPLAY (TV / OBS) --- */}
+      {match.tvSettings?.mvpAward?.isActive && (() => {
+        const award = match.tvSettings.mvpAward;
+        const mvpTeam = award.teamId === teamB.id ? teamB : teamA;
+        const matchedPlayer =
+          mvpTeam.players?.find((p) => p.id === award.playerId) ||
+          teamA.players?.find((p) => p.id === award.playerId) ||
+          teamB.players?.find((p) => p.id === award.playerId);
+        const photoUrl = matchedPlayer?.profile?.photoUrl || '';
+        const teamColor = award.teamColor || mvpTeam.color || '#f59e0b';
+        const teamLogo = award.teamLogoUrl || mvpTeam.logoUrl || '';
+        const tourneyLogo = award.tournamentLogoUrl || mainLogo || '';
 
         return (
-          <div className="absolute inset-0 w-full h-full z-[85] bg-black animate-in fade-in duration-300 pointer-events-auto overflow-hidden">
-            {/* Full-screen Media Viewport: Smooth slow-motion video sequence, real-time stream, or fallback */}
-            <div className="absolute inset-0 w-full h-full flex items-center justify-center bg-black z-0">
-              <VarChallengeVideoViewport
-                matchId={match.matchId}
-                challenge={ch}
-                liveFrameUrl={liveChallengeFrame}
-                fallbackStream={matchedWirelessCam?.stream}
-              />
-            </div>
+          <div className="absolute inset-0 w-full h-full z-[92] flex items-center justify-center p-4 sm:p-8 bg-[#050814]/95 backdrop-blur-lg animate-in fade-in zoom-in-95 duration-500 pointer-events-auto overflow-hidden">
+            {/* Golden Spotlight & Team Glow */}
+            <div className="pointer-events-none absolute -top-40 left-1/2 -translate-x-1/2 w-[720px] h-[420px] rounded-full bg-amber-400/20 blur-[110px]" />
+            <div
+              className="pointer-events-none absolute -bottom-32 -left-32 w-[460px] h-[460px] rounded-full opacity-25 blur-[90px]"
+              style={{ backgroundColor: teamColor }}
+            />
+            <div
+              className="pointer-events-none absolute -bottom-32 -right-32 w-[460px] h-[460px] rounded-full opacity-20 blur-[90px]"
+              style={{ backgroundColor: '#f59e0b' }}
+            />
+            <div className="pointer-events-none absolute inset-x-0 top-0 h-2 bg-gradient-to-r from-transparent via-amber-400 to-transparent" />
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-2 bg-gradient-to-r from-transparent via-amber-400 to-transparent" />
 
-            {/* Compact Floating Top HUD */}
-            <div className="absolute top-2.5 inset-x-2.5 md:top-4 md:inset-x-6 z-20 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3 pointer-events-none">
-              <div className="flex items-center gap-2.5 sm:gap-3 bg-slate-950/80 backdrop-blur-md border border-cyan-500/35 rounded-2xl px-3 py-1.5 sm:px-3.5 sm:py-2 shadow-xl max-w-full sm:max-w-[70%] min-w-0">
-                {mainLogo ? (
-                  <img src={mainLogo} alt="Torneo" className="h-8 sm:h-9 md:h-11 object-contain shrink-0" />
-                ) : (
-                  <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-cyan-600/30 border border-cyan-400/40 flex items-center justify-center text-cyan-300 font-black text-xs shrink-0">
-                    VAR
-                  </div>
+            {/* Admin Controls */}
+            {(isAdmin || onFinishFromMvp) && (
+              <div className="absolute top-4 right-4 z-30 flex flex-wrap items-center justify-end gap-2">
+                {onFinishFromMvp && (
+                  <button
+                    type="button"
+                    onClick={() => onFinishFromMvp(award.playerId)}
+                    className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs px-4 py-2.5 rounded-xl uppercase tracking-wider shadow-[0_0_25px_rgba(16,185,129,0.45)] transition cursor-pointer"
+                  >
+                    ✅ Finalizar e Ir al Fixture
+                  </button>
                 )}
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-                    <span className="w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full bg-red-600 animate-ping shrink-0"></span>
-                    <span className="bg-red-600 text-white font-black text-[9px] md:text-[10px] px-2 py-0.5 rounded uppercase tracking-widest">
-                      DESAFÍO VAR EN VIVO
-                    </span>
-                    <span className="text-cyan-300 font-mono text-[9px] sm:text-[10px] font-bold uppercase truncate">
-                      {ch.cameraLabel || ch.cameraAngle.toUpperCase()} · {formatVarSpeedLabel(ch.slowMoSpeed)}
-                    </span>
-                  </div>
-                  <h1 className="text-xs sm:text-sm md:text-xl font-black text-white uppercase italic tracking-wider truncate mt-0.5 drop-shadow">
-                    {ch.challengeLabel || 'REVISIÓN DE JUGADA'}
-                  </h1>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2 bg-slate-950/80 backdrop-blur-md border border-white/15 rounded-2xl px-2.5 py-1.5 sm:px-3 sm:py-2 shadow-xl shrink-0 ml-auto">
-                {requestingTeam.logoUrl && (
-                  <img src={requestingTeam.logoUrl} alt={requestingTeam.name} className="w-6 h-6 sm:w-8 sm:h-8 object-contain" />
-                )}
-                <div className="text-right">
-                  <span className="text-[7px] sm:text-[8px] font-bold text-slate-400 uppercase tracking-widest block">
-                    SOLICITADO POR
-                  </span>
-                  <span className="text-[11px] sm:text-xs md:text-sm font-black text-white uppercase truncate max-w-[100px] sm:max-w-[140px] block">
-                    {requestingTeam.name}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* Compact Floating Bottom Verdict HUD */}
-            <div className="absolute bottom-3 inset-x-3 md:bottom-4 md:inset-x-6 z-20 flex justify-center pointer-events-none">
-              <div className="w-full max-w-3xl flex items-center justify-between gap-3 bg-slate-950/80 backdrop-blur-md border border-white/20 rounded-2xl px-4 py-2.5 shadow-2xl pointer-events-auto">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <span className="text-xl shrink-0">
-                    {ch.verdict === 'BALL_IN' ? '🟢' : ch.verdict === 'BALL_OUT' ? '🔴' : ch.verdict === 'CONFIRMED' ? '✅' : ch.verdict === 'TOUCH_NET' ? '🏐' : ch.verdict === 'OVERTURNED' ? '❌' : '⏳'}
-                  </span>
-                  <div className="min-w-0">
-                    <span className="text-[8px] font-mono text-slate-400 uppercase tracking-widest block">
-                      DECISIÓN ARBITRAL
-                    </span>
-                    <h3 className="text-sm md:text-lg font-black text-white uppercase tracking-wide truncate">
-                      {ch.verdict === 'BALL_IN' ? 'BALÓN DENTRO - PUNTO ASIGNADO' :
-                       ch.verdict === 'BALL_OUT' ? 'BALÓN FUERA - PUNTO ASIGNADO' :
-                       ch.verdict === 'CONFIRMED' ? 'DECISIÓN ORIGINAL CONFIRMADA' :
-                       ch.verdict === 'TOUCH_NET' ? 'INFRACCIÓN: TOQUE DE RED' :
-                       ch.verdict === 'TOUCH_BLOCK' ? 'INFRACCIÓN: TOQUE DE BLOQUEO' :
-                       ch.verdict === 'OVERTURNED' ? 'DECISIÓN ARBITRAL REVOCADA' :
-                       'REVISIÓN EN PROCESO POR LA MESA DE CONTROL...'}
-                    </h3>
-                  </div>
-                </div>
-
                 {onUpdateMatch && (
                   <button
-                    onClick={() => onUpdateMatch({ varChallenge: { ...ch, isActive: false } })}
-                    className="bg-red-600 hover:bg-red-500 text-white font-black text-xs px-3.5 py-2 rounded-xl uppercase tracking-wider transition cursor-pointer shrink-0"
+                    type="button"
+                    onClick={() =>
+                      onUpdateMatch({
+                        tvSettings: {
+                          ...(match.tvSettings || { style: 'horizontal' }),
+                          mvpAward: { ...award, isActive: false },
+                        },
+                      })
+                    }
+                    className="bg-white/10 hover:bg-white/20 text-white border border-white/20 font-black text-xs px-4 py-2.5 rounded-xl uppercase tracking-wider transition cursor-pointer"
                   >
                     ✕ Cerrar
                   </button>
                 )}
+              </div>
+            )}
+
+            {/* Main Award Stage */}
+            <div className="relative z-10 w-full max-w-5xl rounded-3xl border-2 border-amber-400/60 bg-gradient-to-b from-slate-900/90 via-[#0b1224]/95 to-black/95 shadow-[0_0_90px_rgba(245,158,11,0.28)] overflow-hidden p-6 sm:p-10 md:p-12">
+              <div className="flex flex-col md:flex-row items-center justify-center gap-8 md:gap-12">
+                {/* Player Photo / GIF Showcase */}
+                <div className="relative shrink-0 flex flex-col items-center">
+                  <div className="absolute inset-0 rounded-full bg-amber-400/20 blur-2xl scale-110 pointer-events-none" />
+                  <div className="relative w-52 h-52 sm:w-64 sm:h-64 md:w-72 md:h-72 rounded-3xl border-2 border-amber-300/70 bg-gradient-to-b from-amber-500/15 via-slate-900/80 to-black/90 flex items-center justify-center overflow-hidden shadow-[0_20px_50px_rgba(0,0,0,0.85)]">
+                    {photoUrl ? (
+                      <img
+                        src={photoUrl}
+                        alt={award.playerName}
+                        className="w-full h-full object-contain p-2 drop-shadow-[0_12px_30px_rgba(0,0,0,0.85)]"
+                      />
+                    ) : (
+                      <span className="text-7xl sm:text-8xl font-black italic text-amber-300/85">
+                        #{award.playerNumber}
+                      </span>
+                    )}
+                    <div className="absolute top-3 left-3 bg-amber-400 text-slate-950 font-black text-sm sm:text-base px-3 py-1 rounded-xl shadow-lg">
+                      #{award.playerNumber}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Award Details */}
+                <div className="flex-1 text-center md:text-left min-w-0 space-y-4">
+                  <div className="flex flex-wrap items-center justify-center md:justify-start gap-3">
+                    {tourneyLogo && (
+                      <img
+                        src={tourneyLogo}
+                        alt={award.tournamentName || 'Torneo'}
+                        className="h-10 sm:h-12 object-contain"
+                      />
+                    )}
+                    <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-amber-400/20 border border-amber-300/50 text-amber-300 font-black text-xs sm:text-sm uppercase tracking-[0.22em]">
+                      <span>🏆</span>
+                      <span>MVP DEL PARTIDO</span>
+                    </div>
+                  </div>
+
+                  <div>
+                    <h1 className="text-3xl sm:text-5xl md:text-6xl font-black italic uppercase tracking-tight text-white leading-[0.95] drop-shadow-[0_8px_25px_rgba(0,0,0,0.85)] break-words">
+                      {award.playerName}
+                    </h1>
+                    {award.playerRole && (
+                      <p className="text-amber-300/90 text-xs sm:text-sm font-black uppercase tracking-[0.25em] mt-2">
+                        {award.playerRole}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Team Badge + Final Score */}
+                  <div className="flex flex-wrap items-center justify-center md:justify-start gap-3">
+                    <div className="inline-flex items-center gap-2.5 px-4 py-2 rounded-2xl bg-white/[0.06] border border-white/15">
+                      {teamLogo && (
+                        <img src={teamLogo} alt={award.teamName} className="w-8 h-8 object-contain" />
+                      )}
+                      <span className="text-sm sm:text-lg font-black uppercase tracking-wider text-white">
+                        {award.teamName}
+                      </span>
+                    </div>
+                    {award.resultString && (
+                      <div className="px-4 py-2 rounded-2xl bg-black/50 border border-amber-400/35 text-amber-200 font-mono font-black text-sm sm:text-lg tracking-widest">
+                        FINAL {award.resultString}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Stats Strip */}
+                  <div className="grid grid-cols-3 gap-3 pt-2 max-w-md mx-auto md:mx-0">
+                    <div className="rounded-2xl bg-amber-400/15 border border-amber-300/35 px-3 py-3 text-center">
+                      <div className="text-2xl sm:text-4xl font-mono font-black text-amber-300 tabular-nums">
+                        {award.points}
+                      </div>
+                      <div className="text-[10px] font-black uppercase tracking-widest text-amber-100/80">
+                        Puntos
+                      </div>
+                    </div>
+                    <div className="rounded-2xl bg-white/[0.06] border border-white/15 px-3 py-3 text-center">
+                      <div className="text-2xl sm:text-4xl font-mono font-black text-emerald-300 tabular-nums">
+                        {award.blocks}
+                      </div>
+                      <div className="text-[10px] font-black uppercase tracking-widest text-slate-300">
+                        Bloqueos
+                      </div>
+                    </div>
+                    <div className="rounded-2xl bg-white/[0.06] border border-white/15 px-3 py-3 text-center">
+                      <div className="text-2xl sm:text-4xl font-mono font-black text-cyan-300 tabular-nums">
+                        {award.aces}
+                      </div>
+                      <div className="text-[10px] font-black uppercase tracking-widest text-slate-300">
+                        Aces
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* --- BROADCAST EMPHASIS TITLE OVERLAY FOR CHALLENGES (NO VIDEO FEED) --- */}
+      {match.varChallenge?.isActive && (() => {
+        const ch = match.varChallenge!;
+        const requestingTeam = ch.requestingTeamId === teamB.id ? teamB : teamA;
+        const accentColor = requestingTeam.color || '#06b6d4';
+
+        const verdictMeta: Record<string, { label: string; icon: string; badgeClass: string; borderClass: string }> = {
+          BALL_IN: {
+            label: 'BALÓN DENTRO · PUNTO ASIGNADO',
+            icon: '🟢',
+            badgeClass: 'bg-emerald-500 text-slate-950',
+            borderClass: 'border-emerald-400/70 shadow-[0_0_70px_rgba(16,185,129,0.35)]',
+          },
+          BALL_OUT: {
+            label: 'BALÓN FUERA · PUNTO ASIGNADO',
+            icon: '🔴',
+            badgeClass: 'bg-red-600 text-white',
+            borderClass: 'border-red-400/70 shadow-[0_0_70px_rgba(239,68,68,0.35)]',
+          },
+          TOUCH_NET: {
+            label: 'INFRACCIÓN · TOQUE DE RED',
+            icon: '🏐',
+            badgeClass: 'bg-orange-500 text-slate-950',
+            borderClass: 'border-orange-400/70 shadow-[0_0_70px_rgba(249,115,22,0.35)]',
+          },
+          TOUCH_BLOCK: {
+            label: 'INFRACCIÓN · TOQUE DE BLOQUEO',
+            icon: '✋',
+            badgeClass: 'bg-amber-400 text-slate-950',
+            borderClass: 'border-amber-300/70 shadow-[0_0_70px_rgba(251,191,36,0.35)]',
+          },
+          CONFIRMED: {
+            label: 'DECISIÓN ORIGINAL CONFIRMADA',
+            icon: '✅',
+            badgeClass: 'bg-emerald-600 text-white',
+            borderClass: 'border-emerald-400/70 shadow-[0_0_70px_rgba(16,185,129,0.35)]',
+          },
+          OVERTURNED: {
+            label: 'DECISIÓN ARBITRAL REVOCADA',
+            icon: '❌',
+            badgeClass: 'bg-rose-600 text-white',
+            borderClass: 'border-rose-400/70 shadow-[0_0_70px_rgba(244,63,94,0.35)]',
+          },
+          IN_PROGRESS: {
+            label: 'EN REVISIÓN',
+            icon: '⏳',
+            badgeClass: 'bg-red-600 text-white',
+            borderClass: 'border-cyan-400/60 shadow-[0_0_70px_rgba(6,182,212,0.28)]',
+          },
+        };
+
+        const currentVerdict = verdictMeta[ch.verdict || 'IN_PROGRESS'] || verdictMeta.IN_PROGRESS;
+        const isDecided = Boolean(ch.verdict && ch.verdict !== 'IN_PROGRESS');
+
+        return (
+          <div className="absolute inset-0 w-full h-full z-[85] flex items-center justify-center p-4 sm:p-8 bg-slate-950/88 backdrop-blur-md animate-in fade-in zoom-in-95 duration-300 pointer-events-auto overflow-hidden">
+            {/* Subtle Broadcast Accent Beams */}
+            <div
+              className="pointer-events-none absolute -top-32 -left-32 w-[480px] h-[480px] rounded-full opacity-20 blur-3xl"
+              style={{ backgroundColor: accentColor }}
+            />
+            <div
+              className="pointer-events-none absolute -bottom-32 -right-32 w-[480px] h-[480px] rounded-full opacity-15 blur-3xl bg-amber-500"
+            />
+            <div className="pointer-events-none absolute inset-x-0 top-0 h-1.5 bg-gradient-to-r from-transparent via-amber-400 to-transparent" />
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1.5 bg-gradient-to-r from-transparent via-cyan-400 to-transparent" />
+
+            {/* Close button for admin */}
+            {onUpdateMatch && (
+              <button
+                type="button"
+                onClick={() => onUpdateMatch({ varChallenge: { ...ch, isActive: false } })}
+                className="absolute top-4 right-4 z-30 bg-red-600 hover:bg-red-500 text-white font-black text-xs px-4 py-2 rounded-xl uppercase tracking-wider shadow-xl transition cursor-pointer"
+              >
+                ✕ Cerrar
+              </button>
+            )}
+
+            {/* Central Emphasis Title Card */}
+            <div
+              className={`relative z-10 w-full max-w-4xl rounded-3xl bg-gradient-to-b from-slate-900/95 via-slate-950/95 to-black/95 border-2 ${currentVerdict.borderClass} px-6 py-8 sm:px-12 sm:py-12 text-center overflow-hidden`}
+            >
+              {/* Top Brand + Status */}
+              <div className="flex flex-col items-center gap-3 mb-5 sm:mb-7">
+                {mainLogo && (
+                  <img
+                    src={mainLogo}
+                    alt="Torneo"
+                    className="h-12 sm:h-16 md:h-20 object-contain drop-shadow-[0_4px_20px_rgba(255,255,255,0.2)]"
+                  />
+                )}
+                <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-white/5 border border-white/15">
+                  {!isDecided && (
+                    <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-ping" />
+                  )}
+                  <span className="text-[11px] sm:text-xs font-black uppercase tracking-[0.28em] text-amber-300">
+                    DESAFÍO SOLICITADO
+                  </span>
+                </div>
+              </div>
+
+              {/* Giant Emphasis Challenge Title */}
+              <h1 className="text-4xl sm:text-6xl md:text-7xl lg:text-8xl font-black italic uppercase tracking-tight leading-[0.95] text-white drop-shadow-[0_8px_30px_rgba(0,0,0,0.85)] break-words">
+                {ch.challengeLabel || 'REVISIÓN DE JUGADA'}
+              </h1>
+
+              {/* Accent Divider */}
+              <div className="mx-auto my-6 sm:my-8 h-1 w-28 sm:w-44 rounded-full bg-gradient-to-r from-transparent via-cyan-400 to-transparent" />
+
+              {/* Requesting Team Crest & Name */}
+              <div className="inline-flex items-center justify-center gap-3 sm:gap-4 px-5 py-2.5 sm:px-7 sm:py-3 rounded-2xl bg-white/[0.06] border border-white/15">
+                {requestingTeam.logoUrl && (
+                  <img
+                    src={requestingTeam.logoUrl}
+                    alt={requestingTeam.name}
+                    className="w-10 h-10 sm:w-14 sm:h-14 object-contain shrink-0"
+                  />
+                )}
+                <div className="text-left">
+                  <span className="text-[9px] sm:text-[10px] font-bold uppercase tracking-[0.22em] text-slate-400 block">
+                    EQUIPO QUE SOLICITA
+                  </span>
+                  <span className="text-lg sm:text-2xl md:text-3xl font-black uppercase tracking-wide text-white">
+                    {requestingTeam.name}
+                  </span>
+                </div>
+              </div>
+
+              {/* Verdict / Status Banner */}
+              <div className="mt-6 sm:mt-8 flex justify-center">
+                <div
+                  className={`inline-flex items-center gap-2.5 px-5 py-2.5 sm:px-7 sm:py-3 rounded-2xl font-black text-xs sm:text-base md:text-lg uppercase tracking-[0.15em] shadow-xl ${currentVerdict.badgeClass}`}
+                >
+                  <span className="text-base sm:text-xl">{currentVerdict.icon}</span>
+                  <span>{currentVerdict.label}</span>
+                </div>
               </div>
             </div>
           </div>

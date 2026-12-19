@@ -65,18 +65,30 @@ export const formatGroupPreview = (totalTeams: number): string => {
   return `${totalTeams} equipos (${parityLabel}) → ${groupSummary} (${breakdown}) · 2 partidos por equipo`;
 };
 
+export const formatKnockoutPreview = (totalTeams: number): string => {
+  if (totalTeams < 2) return 'Selecciona al menos 2 equipos para armar la llave.';
+  if (totalTeams === 2) return '2 equipos → Gran Final directa';
+  if (totalTeams === 3) return '3 equipos → 1 Semifinal + Gran Final (1 equipo pasa directo)';
+  if (totalTeams === 4) return '4 equipos → Semifinales + 3er Puesto + Gran Final';
+  if (totalTeams <= 8) {
+    const byes = 8 - totalTeams;
+    return `${totalTeams} equipos → Cuartos + Semifinales + 3er Puesto + Gran Final${byes > 0 ? ` (${byes} pase${byes > 1 ? 's' : ''} directo${byes > 1 ? 's' : ''})` : ''}`;
+  }
+  const byes = Math.max(0, 16 - totalTeams);
+  return `${totalTeams} equipos → Octavos + Cuartos + Semifinales + 3er Puesto + Gran Final${byes > 0 ? ` (${byes} pase${byes > 1 ? 's' : ''} directo${byes > 1 ? 's' : ''})` : ''}`;
+};
+
 export const generateSmartFixture = async (
   teams: Team[],
   startDate: string,
   endDate: string,
   matchDays: string[] = [],
-  config: { format: 'LEAGUE' | 'GROUPS' | 'KNOCKOUT_4', knockout: 'SEMIS' | 'FINAL' | 'NONE' } = { format: 'LEAGUE', knockout: 'SEMIS' }
+  config: { format: 'LEAGUE' | 'GROUPS' | 'KNOCKOUT' | 'KNOCKOUT_4', knockout: 'SEMIS' | 'FINAL' | 'NONE' } = { format: 'LEAGUE', knockout: 'SEMIS' }
 ): Promise<{ groups: any, fixtures: any[] }> => {
   
   try {
-    // Always use the deterministic scheduler for GROUPS so even/odd team counts
-    // form balanced groups with exactly 2 matches per team.
-    if (config.format === 'GROUPS') {
+    // Use deterministic scheduler for GROUPS and direct KNOCKOUT brackets
+    if (config.format === 'GROUPS' || config.format === 'KNOCKOUT' || config.format === 'KNOCKOUT_4') {
       return generateBasicFixture(teams, startDate, endDate, matchDays, config);
     }
 
@@ -95,23 +107,17 @@ export const generateSmartFixture = async (
       The tournament runs from ${startDate} to ${endDate}.
       
       CONFIGURATION:
-      - Format: ${config.format === 'LEAGUE' ? 'SINGLE LEAGUE (Round Robin - Everyone plays everyone)' : 'KNOCKOUT_4 (Direct Semifinals and Final)'}.
+      - Format: SINGLE LEAGUE (Round Robin - Everyone plays everyone).
       - Knockout Phase: ${config.knockout}.
 
       IMPORTANT RULES:
-      1. ${config.format === 'LEAGUE' ? 'Put ALL teams in a single group called "Fase Regular".' : 'No group phase. Direct knockout.'}
+      1. Put ALL teams in a single group called "Fase Regular".
       2. Generate a RANDOMIZED match schedule ensuring teams play according to the format. Do NOT keep teams in alphabetical or input order.
       3. **CRITICAL**: Matches MUST ONLY be scheduled on the following days of the week: ${daysString}.
       4. Distribute matches evenly across the available dates.
 
       **KNOCKOUT PHASE INSTRUCTIONS:**
-      ${config.format === 'KNOCKOUT_4' ? `
-      - Schedule 2 Semifinal matches FIRST.
-      - Semifinal 1: Random Pair from the 4 teams.
-      - Semifinal 2: Random Pair of the remaining 2 teams.
-      - Final: "PLACEHOLDER_FINAL_A" vs "PLACEHOLDER_FINAL_B" (Winners of SF).
-      - Set the 'group' property for Semifinals to "Semifinal" and Final to "Final".
-      ` : config.knockout === 'SEMIS' ? `
+      ${config.knockout === 'SEMIS' ? `
       - Schedule 2 Semifinal matches AFTER the regular phase.
       - Semifinal 1: "PLACEHOLDER_SF1_A" (1st Place) vs "PLACEHOLDER_SF1_B" (4th Place/2nd Group B).
       - Semifinal 2: "PLACEHOLDER_SF2_A" (2nd Place) vs "PLACEHOLDER_SF2_B" (3rd Place/2nd Group A).
@@ -241,7 +247,7 @@ export const generateBasicFixture = (
   startDate: string, 
   endDate: string, 
   matchDays: string[],
-  config: { format: 'LEAGUE' | 'GROUPS' | 'KNOCKOUT_4', knockout: 'SEMIS' | 'FINAL' | 'NONE' } = { format: 'LEAGUE', knockout: 'SEMIS' }
+  config: { format: 'LEAGUE' | 'GROUPS' | 'KNOCKOUT' | 'KNOCKOUT_4', knockout: 'SEMIS' | 'FINAL' | 'NONE' } = { format: 'LEAGUE', knockout: 'SEMIS' }
 ) => {
   const groups: Record<string, string[]> = {};
   const fixtures: any[] = [];
@@ -284,35 +290,178 @@ export const generateBasicFixture = (
   if (dates.length === 0) dates.push(startDate);
 
   // 2. Generate Randomized Matches
-  if (config.format === 'KNOCKOUT_4' && teams.length >= 4) {
-      // KNOCKOUT_4 LOGIC
-      const shuffledTeams = shuffleArray(teams);
+  if ((config.format === 'KNOCKOUT' || config.format === 'KNOCKOUT_4') && teams.length >= 2) {
+      // DIRECT ELIMINATION BRACKET FROM THE START (2 to 16 teams, automatic byes)
+      const shuffledTeams = shuffleArray(teams).slice(0, 16);
       groups["Eliminatoria"] = shuffledTeams.map(t => t.id);
 
-      // Semifinals
-      const semiDate = dates[0];
-      const finalDate = dates.length > 1 ? dates[dates.length - 1] : dates[0];
+      const getDateAt = (roundIdx: number, totalRounds: number) => {
+        if (dates.length <= 1) return dates[0];
+        const pos = Math.round((roundIdx / Math.max(1, totalRounds - 1)) * (dates.length - 1));
+        return dates[Math.min(dates.length - 1, Math.max(0, pos))];
+      };
 
-      fixtures.push({
+      const n = shuffledTeams.length;
+
+      if (n === 2) {
+        fixtures.push({
+          date: getDateAt(0, 1),
+          teamAId: shuffledTeams[0].id,
+          teamBId: shuffledTeams[1].id,
+          group: 'Final'
+        });
+      } else if (n === 3) {
+        // 1 Semifinal + 1 team with bye directly to Final
+        fixtures.push({
+          date: getDateAt(0, 2),
+          teamAId: shuffledTeams[0].id,
+          teamBId: shuffledTeams[1].id,
+          group: 'Semifinal'
+        });
+        fixtures.push({
+          date: getDateAt(1, 2),
+          teamAId: 'PLACEHOLDER_FINAL_A',
+          teamBId: shuffledTeams[2].id,
+          group: 'Final'
+        });
+      } else if (n === 4) {
+        const semiDate = getDateAt(0, 2);
+        const finalDate = getDateAt(1, 2);
+        fixtures.push({
           date: semiDate,
           teamAId: shuffledTeams[0].id,
           teamBId: shuffledTeams[1].id,
           group: 'Semifinal'
-      });
-      fixtures.push({
+        });
+        fixtures.push({
           date: semiDate,
           teamAId: shuffledTeams[2].id,
           teamBId: shuffledTeams[3].id,
           group: 'Semifinal'
-      });
-
-      // Final Placeholder
-      fixtures.push({
+        });
+        if (config.knockout !== 'FINAL') {
+          fixtures.push({
+            date: finalDate,
+            teamAId: 'PLACEHOLDER_3RD_A',
+            teamBId: 'PLACEHOLDER_3RD_B',
+            group: 'Tercer Puesto'
+          });
+        }
+        fixtures.push({
           date: finalDate,
           teamAId: 'PLACEHOLDER_FINAL_A',
           teamBId: 'PLACEHOLDER_FINAL_B',
           group: 'Final'
-      });
+        });
+      } else if (n <= 8) {
+        // 5-8 teams -> Cuartos de Final (with automatic byes straight into Semis)
+        const qfDate = getDateAt(0, 3);
+        const sfDate = getDateAt(1, 3);
+        const finalDate = getDateAt(2, 3);
+        const byeCount = 8 - n; // 0..3 teams advance directly to Semis
+        const sfSlots = ['PLACEHOLDER_QF1', 'PLACEHOLDER_QF2', 'PLACEHOLDER_QF3', 'PLACEHOLDER_QF4'];
+        const qfMatchesNeeded = 4 - byeCount;
+        let teamCursor = 0;
+
+        for (let q = 0; q < qfMatchesNeeded; q++) {
+          const teamA = shuffledTeams[teamCursor++];
+          const teamB = shuffledTeams[teamCursor++];
+          fixtures.push({
+            date: qfDate,
+            teamAId: teamA.id,
+            teamBId: teamB.id,
+            group: 'Cuartos de Final'
+          });
+          sfSlots[q] = `PLACEHOLDER_QF${q + 1}_W`;
+        }
+        // Remaining teams receive a direct BYE into the Semifinals
+        for (let s = qfMatchesNeeded; s < 4; s++) {
+          sfSlots[s] = shuffledTeams[teamCursor++].id;
+        }
+
+        fixtures.push({
+          date: sfDate,
+          teamAId: sfSlots[0],
+          teamBId: sfSlots[1],
+          group: 'Semifinal'
+        });
+        fixtures.push({
+          date: sfDate,
+          teamAId: sfSlots[2],
+          teamBId: sfSlots[3],
+          group: 'Semifinal'
+        });
+        fixtures.push({
+          date: finalDate,
+          teamAId: 'PLACEHOLDER_3RD_A',
+          teamBId: 'PLACEHOLDER_3RD_B',
+          group: 'Tercer Puesto'
+        });
+        fixtures.push({
+          date: finalDate,
+          teamAId: 'PLACEHOLDER_FINAL_A',
+          teamBId: 'PLACEHOLDER_FINAL_B',
+          group: 'Final'
+        });
+      } else {
+        // 9-16 teams -> Octavos de Final (with automatic byes straight into Cuartos)
+        const ofDate = getDateAt(0, 4);
+        const qfDate = getDateAt(1, 4);
+        const sfDate = getDateAt(2, 4);
+        const finalDate = getDateAt(3, 4);
+        const byeCount = 16 - n;
+        const qfSlots: string[] = [];
+        const ofMatchesNeeded = 8 - byeCount;
+        let teamCursor = 0;
+
+        for (let o = 0; o < ofMatchesNeeded; o++) {
+          const teamA = shuffledTeams[teamCursor++];
+          const teamB = shuffledTeams[teamCursor++];
+          fixtures.push({
+            date: ofDate,
+            teamAId: teamA.id,
+            teamBId: teamB.id,
+            group: 'Octavos de Final'
+          });
+          qfSlots.push(`PLACEHOLDER_OF${o + 1}_W`);
+        }
+        while (qfSlots.length < 8) {
+          qfSlots.push(shuffledTeams[teamCursor++].id);
+        }
+
+        for (let q = 0; q < 4; q++) {
+          fixtures.push({
+            date: qfDate,
+            teamAId: qfSlots[q * 2],
+            teamBId: qfSlots[q * 2 + 1],
+            group: 'Cuartos de Final'
+          });
+        }
+        fixtures.push({
+          date: sfDate,
+          teamAId: 'PLACEHOLDER_QF1_W',
+          teamBId: 'PLACEHOLDER_QF2_W',
+          group: 'Semifinal'
+        });
+        fixtures.push({
+          date: sfDate,
+          teamAId: 'PLACEHOLDER_QF3_W',
+          teamBId: 'PLACEHOLDER_QF4_W',
+          group: 'Semifinal'
+        });
+        fixtures.push({
+          date: finalDate,
+          teamAId: 'PLACEHOLDER_3RD_A',
+          teamBId: 'PLACEHOLDER_3RD_B',
+          group: 'Tercer Puesto'
+        });
+        fixtures.push({
+          date: finalDate,
+          teamAId: 'PLACEHOLDER_FINAL_A',
+          teamBId: 'PLACEHOLDER_FINAL_B',
+          group: 'Final'
+        });
+      }
 
   } else {
       // ROUND ROBIN / GROUPS LOGIC

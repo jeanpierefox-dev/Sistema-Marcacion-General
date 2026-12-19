@@ -6,7 +6,8 @@ import { Login } from './components/Login';
 import TVOverlay from './components/TVOverlay';
 import { VARTransmitter } from './components/VARTransmitter';
 import { RotationView } from './components/RotationView';
-import { VARConsole } from './components/VARConsole';
+import { ChallengeButtonsPanel } from './components/ChallengeButtonsPanel';
+import { HighlightPickerModal } from './components/HighlightPickerModal';
 import { UserManagement } from './components/UserManagement';
 import { SetStatsModal } from './components/SetStatsModal';
 import { CloudConfig } from './components/CloudConfig';
@@ -21,7 +22,8 @@ import {
   Player, PlayerRole, MatchSet, RequestItem, User, MatchConfig,
   RouletteState
 } from './types';
-import { generateSmartFixture, generateBasicFixture, computeGroupSizes, formatGroupPreview } from './services/geminiService';
+import { generateSmartFixture, generateBasicFixture, computeGroupSizes, formatGroupPreview, formatKnockoutPreview } from './services/geminiService';
+import { downloadFixtureImage } from './utils/fixtureExport';
 import { 
   initCloud, syncData, pushData, loadConfig, checkForSyncLink, resetCloudData,
   sanitizeSyncCode, extractSyncCodeFromUrl, isHttpUrl, getShareableOrigins,
@@ -157,9 +159,23 @@ export const App: React.FC = () => {
   const [swapSides, setSwapSides] = useState(false);
   const [tvMode, setTvMode] = useState(false);
   const [isTransmitterMode, setIsTransmitterMode] = useState(false);
-  const [showVarConsole, setShowVarConsole] = useState(false);
+  const [showChallengesPanel, setShowChallengesPanel] = useState(false);
+  const [showHighlightPicker, setShowHighlightPicker] = useState(false);
   const [showBracket, setShowBracket] = useState(false);
   const [fixtureGroupFilter, setFixtureGroupFilter] = useState<string>('ALL');
+  const [fixtureEditMode, setFixtureEditMode] = useState<'none' | 'teams' | 'manual'>('none');
+  const [confirmRandomDrawMode, setConfirmRandomDrawMode] = useState<'NONE' | 'LEAGUE' | 'GROUPS' | 'KNOCKOUT'>('NONE');
+  const [confirmClearFixtures, setConfirmClearFixtures] = useState(false);
+  const [confirmRemoveTeamId, setConfirmRemoveTeamId] = useState<string | null>(null);
+  const [manualMatchDraft, setManualMatchDraft] = useState({
+    teamAId: '',
+    teamBId: '',
+    group: 'Grupo A',
+    customGroup: '',
+    date: new Date().toISOString().split('T')[0],
+    time: '',
+  });
+  const [selectedMvpPlayerId, setSelectedMvpPlayerId] = useState<string | null>(null);
   const [showStreamGuide, setShowStreamGuide] = useState(false);
   const [editingPlayer, setEditingPlayer] = useState<Player | null>(null);
   const [isVertical, setIsVertical] = useState(false);
@@ -183,6 +199,7 @@ export const App: React.FC = () => {
 
   // Create Tournament Modal State
   const [showCreateTourneyModal, setShowCreateTourneyModal] = useState(false);
+  const [isDownloadingFixture, setIsDownloadingFixture] = useState(false);
   const [newTourneyData, setNewTourneyData] = useState({
       name: '',
       startDate: new Date().toISOString().split('T')[0],
@@ -190,7 +207,7 @@ export const App: React.FC = () => {
       logoUrl: '',
       secondaryLogoUrl: '',
       matchDays: [] as string[],
-      format: 'LEAGUE' as 'LEAGUE' | 'GROUPS' | 'KNOCKOUT_4',
+      format: 'LEAGUE' as 'LEAGUE' | 'GROUPS' | 'KNOCKOUT',
       knockout: 'SEMIS' as 'SEMIS' | 'FINAL' | 'NONE'
   });
   const [selectedTeamIds, setSelectedTeamIds] = useState<string[]>([]);
@@ -829,11 +846,6 @@ export const App: React.FC = () => {
     try {
         if (!currentUser) return;
         if (selectedTeamIds.length < 2) { alert("Debes seleccionar al menos 2 equipos para el torneo."); return; }
-        if (newTourneyData.format === 'KNOCKOUT_4' && selectedTeamIds.length !== 4) {
-            alert("Para el formato 'Eliminatoria (4 Equipos)', debes seleccionar exactamente 4 equipos.");
-            return;
-        }
-        
         if (!newTourneyData.name.trim()) { alert("Ingresa un nombre para el torneo"); return; }
 
         setLoading(true);
@@ -874,19 +886,24 @@ export const App: React.FC = () => {
               endDate: newTourneyData.endDate,
               teams: tournamentTeams,
               groups,
-              format: newTourneyData.format === 'GROUPS' ? 'GROUPS' : 'LEAGUE',
+              format: newTourneyData.format,
               knockout: newTourneyData.knockout,
               fixtures: fixtures.map((f: any, i: number) => ({ ...f, id: `fix-${i}-${Date.now()}`, status: 'scheduled' }))
             };
             updateTournaments([...tournaments, newTournament]);
             setActiveTournamentId(newTournament.id);
             setFixtureGroupFilter('ALL');
-            if (newTourneyData.format === 'GROUPS') {
+            if (newTourneyData.format === 'KNOCKOUT') {
+              setShowBracket(true);
+              setCurrentView('fixture');
+            } else if (newTourneyData.format === 'GROUPS') {
               setShowBracket(false);
+              setCurrentView('dashboard');
+            } else {
+              setCurrentView('dashboard');
             }
             
             setShowCreateTourneyModal(false);
-            setCurrentView('dashboard');
             
             setNewTourneyData({
                 name: '',
@@ -1161,72 +1178,198 @@ export const App: React.FC = () => {
       }
   };
 
+  const computeFinalMatchSummary = (matchObj: LiveMatchState) => {
+      const sets = [...(matchObj.sets || [])];
+      let winsA = sets.filter(s => s.scoreA > s.scoreB).length;
+      let winsB = sets.filter(s => s.scoreB > s.scoreA).length;
+      // Fallback if match is ended manually before closing the first set
+      if (winsA === 0 && winsB === 0 && (matchObj.scoreA > 0 || matchObj.scoreB > 0)) {
+          if (matchObj.scoreA > matchObj.scoreB) winsA = 1;
+          else if (matchObj.scoreB > matchObj.scoreA) winsB = 1;
+      }
+      return { sets, winsA, winsB, resultString: `${winsA}-${winsB}` };
+  };
+
+  const getPlayerMatchStats = (matchObj: LiveMatchState, playerId: string) => {
+      const allHistory = (matchObj.sets || []).flatMap(s => s.history || []);
+      const actions = allHistory.filter(h => h.playerId === playerId);
+      const points = actions.filter(h => h.type === 'attack' || h.type === 'block' || h.type === 'ace').length;
+      const aces = actions.filter(h => h.type === 'ace').length;
+      const blocks = actions.filter(h => h.type === 'block').length;
+      return { points, aces, blocks, totalActions: actions.length };
+  };
+
   const handleOpenMvpSelection = () => {
       if (!liveMatch || !activeTournament || !canControlMatch) return;
-      if (!confirm("¿Confirmar y Guardar Resultado Final?")) return;
+      // Default selection to highest scorer across both teams
+      const fixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
+      const tA = activeTournament.teams.find(t => t.id === fixture?.teamAId);
+      const tB = activeTournament.teams.find(t => t.id === fixture?.teamBId);
+      const allPlayers = [...(tA?.players || []), ...(tB?.players || [])];
+      let topPlayerId: string | null = liveMatch.tvSettings?.mvpAward?.playerId || null;
+      if (!topPlayerId && allPlayers.length > 0) {
+          let bestPts = -1;
+          for (const p of allPlayers) {
+              const pts = getPlayerMatchStats(liveMatch, p.id).points;
+              if (pts > bestPts) {
+                  bestPts = pts;
+                  topPlayerId = p.id;
+              }
+          }
+      }
+      setSelectedMvpPlayerId(topPlayerId);
       setShowMvpModal(true);
+  };
+
+  const handleShowMvpAwardOnTV = (mvpPlayerId: string) => {
+      if (!liveMatch || !activeTournament) return;
+      const fixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
+      const tA = activeTournament.teams.find(t => t.id === fixture?.teamAId);
+      const tB = activeTournament.teams.find(t => t.id === fixture?.teamBId);
+      const mvpTeam =
+        tA?.players?.some(p => p.id === mvpPlayerId) ? tA :
+        tB?.players?.some(p => p.id === mvpPlayerId) ? tB : null;
+      const player = mvpTeam?.players?.find(p => p.id === mvpPlayerId);
+      if (!mvpTeam || !player) return;
+
+      const stats = getPlayerMatchStats(liveMatch, player.id);
+      const { resultString } = computeFinalMatchSummary(liveMatch);
+
+      updateLiveMatch(prev => prev ? {
+          ...prev,
+          tvSettings: {
+              ...(prev.tvSettings || { style: 'horizontal' }),
+              mvpAward: {
+                  isActive: true,
+                  playerId: player.id,
+                  playerName: player.name,
+                  playerNumber: player.number,
+                  playerRole: player.role,
+                  teamId: mvpTeam.id,
+                  teamName: mvpTeam.name,
+                  teamColor: mvpTeam.color,
+                  teamLogoUrl: mvpTeam.logoUrl,
+                  points: stats.points,
+                  aces: stats.aces,
+                  blocks: stats.blocks,
+                  resultString,
+                  tournamentName: activeTournament.name,
+                  tournamentLogoUrl: activeTournament.logoUrl,
+                  updatedAt: Date.now(),
+              },
+          },
+      } : null);
+
+      setSelectedMvpPlayerId(player.id);
+      setShowMvpModal(false);
+      setTvMode(true);
   };
 
   const handleConfirmMatchEnd = (mvpPlayerId: string | null) => {
       if (!liveMatch || !activeTournament) return;
       
-      const sets = liveMatch.sets || [];
-      const winsA = sets.filter(s => s.scoreA > s.scoreB).length;
-      const winsB = sets.filter(s => s.scoreB > s.scoreA).length;
+      const { sets, winsA, winsB, resultString } = computeFinalMatchSummary(liveMatch);
       const fixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
       
       let updatedFixtures = activeTournament.fixtures || [];
 
       if (fixture) {
           const winnerId = winsA > winsB ? fixture.teamAId : (winsB > winsA ? fixture.teamBId : undefined);
-          // Update local fixture variable
-          updatedFixtures = activeTournament.fixtures?.map(f => f.id === liveMatch.matchId ? { ...f, status: 'finished' as const, winnerId, resultString: `${winsA}-${winsB}` } : f) || [];
+          const loserId =
+            winnerId === fixture.teamAId
+              ? fixture.teamBId
+              : winnerId === fixture.teamBId
+                ? fixture.teamAId
+                : undefined;
+
+          updatedFixtures = (activeTournament.fixtures || []).map(f =>
+              f.id === liveMatch.matchId
+                  ? { ...f, status: 'finished' as const, winnerId, resultString }
+                  : f
+          );
+
+          // Automatically advance winner/loser inside elimination bracket placeholders
+          if (winnerId && isKnockoutGroupName(fixture.group)) {
+            const gLower = (fixture.group || '').toLowerCase();
+            const sameRound = updatedFixtures.filter(
+              f => (f.group || '').toLowerCase() === gLower
+            );
+            const idxInRound = sameRound.findIndex(f => f.id === fixture.id);
+            if (idxInRound >= 0) {
+              const replacePlaceholder = (token: string, realId: string) => {
+                updatedFixtures = updatedFixtures.map(f => {
+                  if (f.status === 'finished') return f;
+                  return {
+                    ...f,
+                    teamAId: f.teamAId === token ? realId : f.teamAId,
+                    teamBId: f.teamBId === token ? realId : f.teamBId,
+                  };
+                });
+              };
+              if (gLower.includes('octavo') || gLower === 'r16') {
+                replacePlaceholder(`PLACEHOLDER_OF${idxInRound + 1}_W`, winnerId);
+              } else if (gLower.includes('cuarto') || gLower === 'qf') {
+                replacePlaceholder(`PLACEHOLDER_QF${idxInRound + 1}_W`, winnerId);
+              } else if (gLower.includes('semi') || gLower === 'sf') {
+                replacePlaceholder(idxInRound === 0 ? 'PLACEHOLDER_FINAL_A' : 'PLACEHOLDER_FINAL_B', winnerId);
+                if (loserId) {
+                  replacePlaceholder(idxInRound === 0 ? 'PLACEHOLDER_3RD_A' : 'PLACEHOLDER_3RD_B', loserId);
+                }
+              }
+            }
+          }
       }
 
       const allHistory = sets.flatMap(s => s.history || []);
-      const updatedTeams = registeredTeams.map(team => {
-          const updatedPlayers = (team.players || []).map(player => {
-              const playerActions = allHistory.filter(h => h.playerId === player.id);
-              const points = playerActions.filter(h => h.type === 'attack' || h.type === 'block' || h.type === 'ace').length;
-              const aces = playerActions.filter(h => h.type === 'ace').length;
-              const blocks = playerActions.filter(h => h.type === 'block').length;
-              const yellowCards = playerActions.filter(h => h.type === 'yellow_card').length;
-              const redCards = playerActions.filter(h => h.type === 'red_card').length;
-              
-              const isMvp = player.id === mvpPlayerId;
+      const applyPlayerStatsToTeams = (teamsList: Team[]) =>
+          teamsList.map(team => {
+              const updatedPlayers = (team.players || []).map(player => {
+                  const playerActions = allHistory.filter(h => h.playerId === player.id);
+                  const points = playerActions.filter(h => h.type === 'attack' || h.type === 'block' || h.type === 'ace').length;
+                  const aces = playerActions.filter(h => h.type === 'ace').length;
+                  const blocks = playerActions.filter(h => h.type === 'block').length;
+                  const yellowCards = playerActions.filter(h => h.type === 'yellow_card').length;
+                  const redCards = playerActions.filter(h => h.type === 'red_card').length;
+                  const isMvp = player.id === mvpPlayerId;
 
-              if (points > 0 || playerActions.length > 0 || isMvp) {
-                  return {
-                      ...player,
-                      stats: {
-                          ...player.stats,
-                          matchesPlayed: player.stats.matchesPlayed + 1,
-                          points: player.stats.points + points,
-                          aces: player.stats.aces + aces,
-                          blocks: player.stats.blocks + blocks,
-                          mvps: player.stats.mvps + (isMvp ? 1 : 0),
-                          yellowCards: (player.stats.yellowCards || 0) + yellowCards,
-                          redCards: (player.stats.redCards || 0) + redCards
-                      }
-                  };
-              }
-              return player;
+                  if (points > 0 || playerActions.length > 0 || isMvp) {
+                      return {
+                          ...player,
+                          stats: {
+                              ...player.stats,
+                              matchesPlayed: (player.stats?.matchesPlayed || 0) + 1,
+                              points: (player.stats?.points || 0) + points,
+                              aces: (player.stats?.aces || 0) + aces,
+                              blocks: (player.stats?.blocks || 0) + blocks,
+                              mvps: (player.stats?.mvps || 0) + (isMvp ? 1 : 0),
+                              yellowCards: (player.stats?.yellowCards || 0) + yellowCards,
+                              redCards: (player.stats?.redCards || 0) + redCards
+                          }
+                      };
+                  }
+                  return player;
+              });
+              return { ...team, players: updatedPlayers };
           });
-          return { ...team, players: updatedPlayers };
-      });
-      
-      // Update global teams pool
-      updateTeams(updatedTeams);
 
-      // Perform ATOMIC update to tournament: Fixtures AND Teams (to prevent race conditions)
+      // Update global teams pool
+      const updatedGlobalTeams = applyPlayerStatsToTeams(registeredTeams);
+      updateTeams(updatedGlobalTeams);
+
+      // Only update teams belonging to this tournament (never re-add removed teams!)
+      const updatedTournamentTeams = applyPlayerStatsToTeams(activeTournament.teams || []);
+
+      // Perform ATOMIC update to tournament: Fixtures AND Tournament Teams
       updateActiveTournament({ 
           fixtures: updatedFixtures,
-          teams: updatedTeams // Important: Sync team stats to the tournament instance as well
+          teams: updatedTournamentTeams
       });
 
+      setSelectedMvpPlayerId(null);
       updateLiveMatch(null);
       setTvMode(false);
       setShowMvpModal(false);
+      setShowBracket(false);
       setCurrentView('fixture');
   };
 
@@ -1547,9 +1690,15 @@ export const App: React.FC = () => {
       if (teamId === 'PLACEHOLDER_SF2_B') return { name: '2º Grupo A', id: teamId, logoUrl: '' };
       if (teamId === 'PLACEHOLDER_FINAL_A') return { name: 'Ganador SF1', id: teamId, logoUrl: '' };
       if (teamId === 'PLACEHOLDER_FINAL_B') return { name: 'Ganador SF2', id: teamId, logoUrl: '' };
+      if (teamId === 'PLACEHOLDER_3RD_A') return { name: 'Perdedor SF1', id: teamId, logoUrl: '' };
+      if (teamId === 'PLACEHOLDER_3RD_B') return { name: 'Perdedor SF2', id: teamId, logoUrl: '' };
+      const qfMatch = /^PLACEHOLDER_QF(\d+)_W$/.exec(teamId);
+      if (qfMatch) return { name: `Ganador CF${qfMatch[1]}`, id: teamId, logoUrl: '' };
+      const ofMatch = /^PLACEHOLDER_OF(\d+)_W$/.exec(teamId);
+      if (ofMatch) return { name: `Ganador OF${ofMatch[1]}`, id: teamId, logoUrl: '' };
       
       // Generic fallback for unknown placeholders
-      if (teamId.startsWith('PLACEHOLDER')) return { name: 'TBD', id: teamId, logoUrl: '' };
+      if (teamId.startsWith('PLACEHOLDER')) return { name: 'Por Definir', id: teamId, logoUrl: '' };
 
       return undefined;
   };
@@ -1565,7 +1714,7 @@ export const App: React.FC = () => {
       logoUrl: '',
       secondaryLogoUrl: '',
       matchDays: [] as string[],
-      format: 'LEAGUE' as 'LEAGUE' | 'GROUPS',
+      format: 'LEAGUE' as 'LEAGUE' | 'GROUPS' | 'KNOCKOUT',
       knockout: 'SEMIS' as 'SEMIS' | 'FINAL' | 'NONE'
   });
 
@@ -1690,6 +1839,140 @@ export const App: React.FC = () => {
   };
 
   // --- RENDER HELPERS ---
+  const handleUpdateFixtureTime = (tournamentId: string, fixtureId: string, time: string) => {
+    const cleanTime = time.trim();
+    const updatedList = tournaments.map((t) => {
+      if (t.id !== tournamentId) return t;
+      return {
+        ...t,
+        fixtures: (t.fixtures || []).map((f) =>
+          f.id === fixtureId ? { ...f, time: cleanTime || undefined } : f
+        ),
+      };
+    });
+    updateTournaments(updatedList);
+  };
+
+  const handleRemoveTeamFromTournament = (teamId: string) => {
+    if (!activeTournament) return;
+    const nextTeams = (activeTournament.teams || []).filter((t) => t.id !== teamId);
+    const nextFixtures = (activeTournament.fixtures || []).filter(
+      (f) => f.teamAId !== teamId && f.teamBId !== teamId
+    );
+    const nextGroups: { [key: string]: string[] } = {};
+    Object.entries(activeTournament.groups || {}).forEach(([gName, ids]) => {
+      const filtered = (ids || []).filter((id) => id !== teamId);
+      if (filtered.length > 0 || isKnockoutGroupName(gName)) {
+        nextGroups[gName] = filtered;
+      }
+    });
+    updateActiveTournament({
+      teams: nextTeams,
+      fixtures: nextFixtures,
+      groups: nextGroups,
+    });
+    setConfirmRemoveTeamId(null);
+    if (manualMatchDraft.teamAId === teamId) {
+      setManualMatchDraft((prev) => ({ ...prev, teamAId: '' }));
+    }
+    if (manualMatchDraft.teamBId === teamId) {
+      setManualMatchDraft((prev) => ({ ...prev, teamBId: '' }));
+    }
+  };
+
+  const handleAddTeamToTournament = (team: Team) => {
+    if (!activeTournament) return;
+    if ((activeTournament.teams || []).some((t) => t.id === team.id)) return;
+    updateActiveTournament({
+      teams: [...(activeTournament.teams || []), team],
+    });
+  };
+
+  const handleRunRandomFixtureDraw = (targetFormat: 'GROUPS' | 'LEAGUE' | 'KNOCKOUT') => {
+    if (!activeTournament || activeTournament.teams.length < 2) return;
+    const newData = generateBasicFixture(
+      activeTournament.teams,
+      activeTournament.startDate,
+      activeTournament.endDate,
+      [],
+      { format: targetFormat, knockout: activeTournament.knockout || 'SEMIS' }
+    );
+    const updatedTournament: Tournament = {
+      ...activeTournament,
+      format: targetFormat,
+      knockout: activeTournament.knockout || 'SEMIS',
+      groups: newData.groups,
+      fixtures: newData.fixtures.map((f, i) => ({
+        ...f,
+        id: `${activeTournament.id}_fix_${Date.now()}_${i}`,
+        status: 'scheduled' as const,
+      })),
+    };
+    const updatedList = tournaments.map((t) =>
+      t.id === updatedTournament.id ? updatedTournament : t
+    );
+    setTournaments(updatedList);
+    setActiveTournamentId(updatedTournament.id);
+    setFixtureGroupFilter('ALL');
+    setShowBracket(targetFormat === 'KNOCKOUT');
+    setConfirmRandomDrawMode('NONE');
+    pushData('tournaments', updatedList);
+  };
+
+  const handleDownloadFixturePng = async () => {
+    if (!activeTournament || (activeTournament.fixtures || []).length === 0) return;
+    setIsDownloadingFixture(true);
+    try {
+      await downloadFixtureImage(activeTournament, resolveTeam);
+    } catch (err) {
+      console.error('Error exporting fixture PNG:', err);
+    } finally {
+      setIsDownloadingFixture(false);
+    }
+  };
+
+  const handleAddManualFixture = () => {
+    if (!activeTournament) return;
+    const { teamAId, teamBId, group, customGroup, date, time } = manualMatchDraft;
+    if (!teamAId || !teamBId || teamAId === teamBId) return;
+    const finalGroup = (group === '__CUSTOM__' ? customGroup.trim() : group.trim()) || 'Fase Única';
+    const newFix = {
+      id: `${activeTournament.id}_man_${Date.now()}`,
+      date: date || new Date().toISOString().split('T')[0],
+      time: time.trim() || undefined,
+      teamAId,
+      teamBId,
+      group: finalGroup,
+      status: 'scheduled' as const,
+    };
+    const nextFixtures = [...(activeTournament.fixtures || []), newFix];
+    const nextGroups = { ...(activeTournament.groups || {}) };
+    if (!isKnockoutGroupName(finalGroup)) {
+      const currentIds = new Set(nextGroups[finalGroup] || []);
+      if (!teamAId.startsWith('PLACEHOLDER')) currentIds.add(teamAId);
+      if (!teamBId.startsWith('PLACEHOLDER')) currentIds.add(teamBId);
+      nextGroups[finalGroup] = Array.from(currentIds);
+    }
+    updateActiveTournament({
+      fixtures: nextFixtures,
+      groups: nextGroups,
+    });
+    setManualMatchDraft((prev) => ({ ...prev, teamBId: '' }));
+  };
+
+  const handleDeleteFixture = (fixtureId: string) => {
+    if (!activeTournament) return;
+    const nextFixtures = (activeTournament.fixtures || []).filter((f) => f.id !== fixtureId);
+    updateActiveTournament({ fixtures: nextFixtures });
+  };
+
+  const handleClearAllFixtures = () => {
+    if (!activeTournament) return;
+    updateActiveTournament({ fixtures: [], groups: {} });
+    setConfirmClearFixtures(false);
+    setFixtureGroupFilter('ALL');
+  };
+
   const renderGroupedFixtureView = (tournament: Tournament, mode: 'dashboard' | 'fixture') => {
     const allFixtures = tournament.fixtures || [];
     const groupMap = tournament.groups || {};
@@ -1772,19 +2055,50 @@ export const App: React.FC = () => {
             key={fix.id}
             className={`bg-black/30 border ${isLive ? 'border-red-500/50 shadow-[0_0_20px_rgba(239,68,68,0.2)]' : 'border-white/10'} rounded-lg p-3.5 sm:p-4 flex flex-col md:flex-row items-center justify-between gap-3 sm:gap-4 group transition hover:bg-white/5`}
           >
-            <div className="flex items-center justify-between md:justify-start gap-3 w-full md:w-1/4">
-              <div className="flex items-center gap-3">
+            <div className="flex items-center justify-between md:justify-start gap-3 w-full md:w-[30%] min-w-0">
+              <div className="flex items-center gap-2.5 flex-wrap">
                 <div className="text-center w-11 shrink-0 bg-black/40 py-1 rounded">
                   <div className="text-xs font-bold text-slate-300 uppercase">{localDate.getDate()}</div>
                   <div className="text-[9px] font-black text-slate-500 uppercase">
                     {localDate.toLocaleString('es-ES', { month: 'short' })}
                   </div>
                 </div>
-                <span className="text-[10px] font-bold text-vnl-accent/90 uppercase tracking-widest">
-                  {fix.group}
-                </span>
+                <div className="flex flex-col gap-1">
+                  <span className="text-[10px] font-bold text-vnl-accent/90 uppercase tracking-widest leading-tight">
+                    {fix.group}
+                  </span>
+                  {canControlMatch ? (
+                    <div className="flex items-center gap-1">
+                      <span className="text-[10px] text-amber-300" title="Hora del partido">🕒</span>
+                      <input
+                        type="time"
+                        value={fix.time || ''}
+                        onChange={(e) => handleUpdateFixtureTime(tournament.id, fix.id, e.target.value)}
+                        aria-label={`Hora del partido ${teamA.name} vs ${teamB.name}`}
+                        className="bg-black/60 border border-white/15 focus:border-amber-400 rounded-md px-1.5 py-0.5 text-[11px] font-mono font-bold text-amber-200 outline-none w-[92px] [color-scheme:dark]"
+                      />
+                      {fix.time && (
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateFixtureTime(tournament.id, fix.id, '')}
+                          className="text-[10px] text-slate-500 hover:text-red-400 px-1"
+                          title="Quitar hora"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    fix.time && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-mono font-bold text-amber-300 bg-amber-500/10 border border-amber-400/25 rounded px-1.5 py-0.5 w-fit">
+                        <span>🕒</span>
+                        <span>{fix.time}</span>
+                      </span>
+                    )
+                  )}
+                </div>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 shrink-0">
                 {isLive && (
                   <span className="bg-red-600 text-white text-[9px] px-1.5 py-0.5 rounded font-black uppercase animate-pulse">
                     EN VIVO
@@ -1798,7 +2112,7 @@ export const App: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex items-center justify-center gap-2 sm:gap-4 w-full md:w-1/2">
+            <div className="flex items-center justify-center gap-2 sm:gap-4 w-full md:w-[50%]">
               <div className={`flex-1 flex items-center justify-end gap-2 min-w-0 ${fix.winnerId === teamA.id ? 'text-yellow-400' : 'text-white'}`}>
                 <span className="font-bold uppercase text-xs sm:text-base text-right truncate">{teamA.name}</span>
                 {teamA.logoUrl && <img src={teamA.logoUrl} className="w-7 h-7 sm:w-8 sm:h-8 object-contain shrink-0" />}
@@ -1810,10 +2124,48 @@ export const App: React.FC = () => {
               </div>
             </div>
 
-            <div className="w-full md:w-1/4 flex justify-center md:justify-end gap-2">
-              <span className="bg-black/40 px-3 py-1 rounded text-base sm:text-xl font-black font-mono text-white tracking-widest">
+            <div className="w-full md:w-[24%] flex flex-wrap items-center justify-center md:justify-end gap-2">
+              <span className="bg-black/40 px-3 py-1 rounded text-base sm:text-lg font-black font-mono text-white tracking-widest">
                 {isLive || isFinished ? fix.resultString || '0-0' : '-'}
               </span>
+              {canControlMatch && !isPlaceholder && (
+                isLive ? (
+                  <button
+                    type="button"
+                    onClick={() => handleInitiateMatch(fix.id, 'control')}
+                    className="bg-green-600 hover:bg-green-500 text-white px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wider shadow transition animate-pulse"
+                  >
+                    Continuar
+                  </button>
+                ) : isFinished ? (
+                  <button
+                    type="button"
+                    onClick={() => handleResetMatch(fix.id)}
+                    className="text-[10px] font-bold text-slate-400 hover:text-red-400 uppercase tracking-wider px-2.5 py-1.5 border border-white/10 hover:border-red-500/30 rounded-lg transition"
+                  >
+                    Reiniciar
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleInitiateMatch(fix.id, 'control')}
+                    className="bg-vnl-accent hover:bg-cyan-400 text-slate-950 px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wider shadow transition"
+                  >
+                    Iniciar
+                  </button>
+                )
+              )}
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => handleDeleteFixture(fix.id)}
+                  className="w-8 h-8 rounded-lg bg-red-500/10 hover:bg-red-600/30 border border-red-500/25 text-red-300 text-xs flex items-center justify-center transition"
+                  title="Quitar este partido del fixture"
+                  aria-label="Eliminar partido"
+                >
+                  🗑️
+                </button>
+              )}
             </div>
           </div>
         );
@@ -1824,17 +2176,38 @@ export const App: React.FC = () => {
           key={fix.id}
           className={`bg-corp-panel border ${isLive ? 'border-red-500/50 shadow-[0_0_20px_rgba(239,68,68,0.2)]' : 'border-white/10'} rounded-xl p-3.5 sm:p-4 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 sm:gap-4 group transition hover:bg-white/5`}
         >
-          <div className="flex items-center justify-between md:justify-start gap-3 w-full md:w-1/4">
-            <div className="flex items-center gap-3">
+          <div className="flex items-center justify-between md:justify-start gap-3 w-full md:w-[28%] min-w-0">
+            <div className="flex items-center gap-2.5 flex-wrap">
               <div className="text-center w-10 shrink-0 bg-black/30 py-1 rounded">
                 <div className="text-xs font-bold text-slate-400 uppercase">{localDate.getDate()}</div>
                 <div className="text-[9px] font-black text-slate-500 uppercase">
                   {localDate.toLocaleString('es-ES', { month: 'short' })}
                 </div>
               </div>
-              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{fix.group}</span>
+              <div className="flex flex-col gap-1">
+                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest leading-tight">{fix.group}</span>
+                {canControlMatch ? (
+                  <div className="flex items-center gap-1">
+                    <span className="text-[10px] text-amber-300" title="Hora del partido">🕒</span>
+                    <input
+                      type="time"
+                      value={fix.time || ''}
+                      onChange={(e) => handleUpdateFixtureTime(tournament.id, fix.id, e.target.value)}
+                      aria-label={`Hora del partido ${teamA.name} vs ${teamB.name}`}
+                      className="bg-black/50 border border-white/15 focus:border-amber-400 rounded-md px-1.5 py-0.5 text-[11px] font-mono font-bold text-amber-200 outline-none w-[92px] [color-scheme:dark]"
+                    />
+                  </div>
+                ) : (
+                  fix.time && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-mono font-bold text-amber-300 bg-amber-500/10 border border-amber-400/25 rounded px-1.5 py-0.5 w-fit">
+                      <span>🕒</span>
+                      <span>{fix.time}</span>
+                    </span>
+                  )
+                )}
+              </div>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 shrink-0">
               {isLive && <span className="bg-red-600 text-white text-[9px] px-2 py-0.5 rounded font-black uppercase animate-pulse">EN VIVO</span>}
               {isFinished && <span className="bg-slate-700 text-white text-[9px] px-2 py-0.5 rounded font-black uppercase">FINAL</span>}
             </div>
@@ -2292,6 +2665,7 @@ export const App: React.FC = () => {
             onRequestSub={initiateSubRequest}
             onModifyRotation={initiateRotationCheck}
             onSetServe={handleSetServe}
+            onFinishFromMvp={canControlMatch ? (mvpId) => handleConfirmMatchEnd(mvpId) : undefined}
           />
 
           {/* Substitution Modal (TV Mode) */}
@@ -2505,19 +2879,18 @@ export const App: React.FC = () => {
                              <button onClick={toggleFullScreen} className="bg-white/5 hover:bg-white/10 text-slate-300 px-3 py-1.5 rounded-lg text-xs font-bold uppercase tracking-wider border border-white/10 focus:ring-2 focus:ring-vnl-accent/50 outline-none hidden md:block shrink-0">Pantalla Completa</button>
                              <button onClick={() => setSwapSides(!swapSides)} className="bg-white/5 hover:bg-white/10 text-slate-300 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider border border-white/10 focus:ring-2 focus:ring-vnl-accent/50 outline-none shrink-0 min-h-[38px]">⇄ Lado</button>
                              
-                             {/* Botón Consola VAR / Challenger en la ventana de marcación */}
+                             {/* Botón Desafíos (solo títulos de énfasis para En Vivo) */}
                              <button 
-                                 onClick={() => setShowVarConsole(prev => !prev)} 
+                                 onClick={() => setShowChallengesPanel(prev => !prev)} 
                                  className={`px-3 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow transition-all shrink-0 min-h-[38px] ${
-                                     showVarConsole || liveMatch.varChallenge?.isActive
+                                     showChallengesPanel || liveMatch.varChallenge?.isActive
                                          ? 'bg-red-600 text-white shadow-[0_0_15px_rgba(239,68,68,0.5)] border border-red-400 animate-pulse' 
-                                         : 'bg-slate-800 text-red-400 hover:bg-slate-700 border border-red-500/30'
+                                         : 'bg-slate-800 text-amber-300 hover:bg-slate-700 border border-amber-500/35'
                                  }`}
-                                 title="Consola VAR, Grabación de 5 Minutos y Desafíos Challenger"
+                                 title="Mostrar títulos de desafío como énfasis en el En Vivo"
                              >
-                                 <span>📹</span>
-                                 <span className="hidden sm:inline">Desafío VAR</span>
-                                 <span className="sm:hidden">VAR</span>
+                                 <span>🚩</span>
+                                 <span>Desafíos</span>
                                  {liveMatch.varChallenge?.isActive && (
                                      <span className="w-2 h-2 rounded-full bg-white animate-ping ml-0.5"></span>
                                  )}
@@ -2635,8 +3008,8 @@ export const App: React.FC = () => {
                          </div>
                      </div>
                      
-                     {/* SECCIÓN DE DESAFÍO VAR / CHALLENGER CON BÚFER DE 5 MINUTOS */}
-                     {showVarConsole && (() => {
+                     {/* SECCIÓN DE BOTONES DE DESAFÍO (ÉNFASIS DE TÍTULOS EN VIVO) */}
+                     {showChallengesPanel && (() => {
                          const fixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
                          const tA = activeTournament.teams.find(t => t.id === fixture?.teamAId);
                          const tB = activeTournament.teams.find(t => t.id === fixture?.teamBId);
@@ -2644,13 +3017,13 @@ export const App: React.FC = () => {
 
                          return (
                              <div className="mb-4">
-                                 <VARConsole 
+                                 <ChallengeButtonsPanel 
                                      match={liveMatch}
                                      teamA={tA}
                                      teamB={tB}
-                                     tournament={activeTournament}
                                      onUpdateMatch={(updates) => updateLiveMatch(prev => prev ? { ...prev, ...updates } : null)}
-                                     onClose={() => setShowVarConsole(false)}
+                                     onOpenHighlights={() => setShowHighlightPicker(true)}
+                                     onClose={() => setShowChallengesPanel(false)}
                                  />
                              </div>
                          );
@@ -3853,89 +4226,416 @@ export const App: React.FC = () => {
                   </h2>
               </div>
               <div className="bg-corp-panel border border-white/10 rounded-xl p-4 flex flex-col gap-6">
-                 {/* Top Actions */}
-                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4">
-                     <div className="flex items-center gap-2 sm:gap-3">
-                         <button onClick={() => setShowBracket(false)} className={`px-4 py-2 rounded text-xs font-bold uppercase tracking-widest transition ${!showBracket ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 border border-slate-700'}`}>
-                             {!showBracket ? '✓ Modo Lista' : 'Modo Lista'}
-                         </button>
-                         <button onClick={() => setShowBracket(true)} className={`px-4 py-2 rounded text-xs font-bold uppercase tracking-widest transition ${showBracket ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 border border-slate-700'}`}>
-                             {showBracket ? '✓ Bracket / Llaves' : 'Bracket / Llaves'}
-                         </button>
-                     </div>
-                     {isAdmin && activeTournament.teams.length >= 2 && (() => {
-                         const sizes = computeGroupSizes(activeTournament.teams.length);
-                         const allEqual = sizes.every(s => s === sizes[0]);
-                         const currentGroupCount = Object.keys(activeTournament.groups || {}).filter(g => !isKnockoutGroupName(g)).length;
-                         const needsGroupSplit =
-                           activeTournament.teams.length >= 4 &&
-                           (currentGroupCount !== sizes.length || activeTournament.format !== 'GROUPS');
-                         const splitLabel = allEqual
-                           ? `Sortear en ${sizes.length} Grupos de ${sizes[0]}`
-                           : `Sortear en ${sizes.length} Grupos`;
+                  {/* Top Actions */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4">
+                      <div className="flex flex-wrap items-center gap-2">
+                          <button onClick={() => setShowBracket(false)} className={`px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition ${!showBracket ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 border border-slate-700'}`}>
+                              {!showBracket ? '✓ Modo Lista' : 'Modo Lista'}
+                          </button>
+                          <button onClick={() => setShowBracket(true)} className={`px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition ${showBracket ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 border border-slate-700'}`}>
+                              {showBracket ? '✓ Bracket / Llaves' : 'Bracket / Llaves'}
+                          </button>
+                          {!showBracket && (activeTournament.fixtures || []).length > 0 && (
+                            <button
+                              type="button"
+                              onClick={handleDownloadFixturePng}
+                              disabled={isDownloadingFixture}
+                              className="px-3.5 py-2 rounded-lg text-xs font-black uppercase tracking-wider bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-md transition disabled:opacity-60 flex items-center gap-1.5"
+                            >
+                              <span>📥</span>
+                              <span>{isDownloadingFixture ? 'Generando PNG...' : 'Descargar Fixture (PNG)'}</span>
+                            </button>
+                          )}
+                          {isAdmin && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFixtureEditMode(prev => prev === 'teams' ? 'none' : 'teams');
+                                  setConfirmRemoveTeamId(null);
+                                }}
+                                className={`px-3.5 py-2 rounded-lg text-xs font-black uppercase tracking-wider border transition ${
+                                  fixtureEditMode === 'teams'
+                                    ? 'bg-amber-500 text-slate-950 border-amber-300'
+                                    : 'bg-white/5 hover:bg-white/10 text-amber-300 border-amber-400/35'
+                                }`}
+                              >
+                                👥 Equipos ({activeTournament.teams.length})
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFixtureEditMode(prev => prev === 'manual' ? 'none' : 'manual');
+                                  setConfirmClearFixtures(false);
+                                }}
+                                className={`px-3.5 py-2 rounded-lg text-xs font-black uppercase tracking-wider border transition ${
+                                  fixtureEditMode === 'manual'
+                                    ? 'bg-emerald-500 text-slate-950 border-emerald-300'
+                                    : 'bg-white/5 hover:bg-white/10 text-emerald-300 border-emerald-400/35'
+                                }`}
+                              >
+                                ✏️ Armar Manual
+                              </button>
+                            </>
+                          )}
+                      </div>
+                      {isAdmin && activeTournament.teams.length >= 2 && (() => {
+                          const sizes = computeGroupSizes(activeTournament.teams.length);
+                          const allEqual = sizes.every(s => s === sizes[0]);
+                          const currentGroupCount = Object.keys(activeTournament.groups || {}).filter(g => !isKnockoutGroupName(g)).length;
+                          const needsGroupSplit =
+                            activeTournament.teams.length >= 4 &&
+                            activeTournament.format !== 'KNOCKOUT' &&
+                            (currentGroupCount !== sizes.length || activeTournament.format !== 'GROUPS');
+                          const splitLabel = allEqual
+                            ? `Sortear en ${sizes.length} Grupos de ${sizes[0]}`
+                            : `Sortear en ${sizes.length} Grupos`;
 
-                         const runRandomDraw = (targetFormat: 'GROUPS' | 'LEAGUE') => {
-                           const previewText =
-                             targetFormat === 'GROUPS'
-                               ? formatGroupPreview(activeTournament.teams.length)
-                               : `${activeTournament.teams.length} equipos en orden aleatorio`;
-                           if (!window.confirm(`¿Realizar nuevo sorteo aleatorio para "${activeTournament.name}" (${previewText})? Se reiniciarán los resultados actuales.`)) return;
-                           const newData = generateBasicFixture(
-                             activeTournament.teams,
-                             activeTournament.startDate,
-                             activeTournament.endDate,
-                             [],
-                             { format: targetFormat, knockout: activeTournament.knockout || 'SEMIS' }
-                           );
-                           const updatedTournament: Tournament = {
-                             ...activeTournament,
-                             format: targetFormat,
-                             knockout: activeTournament.knockout || 'SEMIS',
-                             groups: newData.groups,
-                             fixtures: newData.fixtures.map((f, i) => ({
-                               ...f,
-                               id: `${activeTournament.id}_fix_${Date.now()}_${i}`,
-                               status: 'scheduled' as const
-                             }))
-                           };
-                           const updatedList = tournaments.map(t => t.id === updatedTournament.id ? updatedTournament : t);
-                           setTournaments(updatedList);
-                           setActiveTournamentId(updatedTournament.id);
-                           setFixtureGroupFilter('ALL');
-                           setShowBracket(false);
-                           pushData('tournaments', updatedList);
-                         };
+                          return (
+                            <div className="flex flex-wrap items-center gap-2">
+                              {confirmRandomDrawMode !== 'NONE' ? (
+                                <div className="flex items-center gap-2 bg-red-950/60 border border-red-400/40 rounded-lg px-3 py-1.5">
+                                  <span className="text-[11px] font-bold text-red-200">
+                                    {confirmRandomDrawMode === 'KNOCKOUT'
+                                      ? `¿Crear llave directa (${activeTournament.teams.length} equipos)?`
+                                      : `¿Rehacer fixture (${activeTournament.teams.length} equipos)?`}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRunRandomFixtureDraw(confirmRandomDrawMode)}
+                                    className="px-2.5 py-1 rounded bg-vnl-accent text-slate-950 text-[10px] font-black uppercase"
+                                  >
+                                    Sí, generar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmRandomDrawMode('NONE')}
+                                    className="px-2 py-1 rounded bg-white/10 text-slate-200 text-[10px] font-bold uppercase"
+                                  >
+                                    Cancelar
+                                  </button>
+                                </div>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmRandomDrawMode('KNOCKOUT')}
+                                    className="px-3.5 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider bg-amber-500/15 hover:bg-amber-500 text-amber-300 hover:text-slate-950 border border-amber-400/40 transition"
+                                  >
+                                    🏆 Llave desde Inicio
+                                  </button>
+                                  {needsGroupSplit && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmRandomDrawMode('GROUPS')}
+                                      className="px-3.5 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider bg-cyan-950/60 hover:bg-vnl-accent text-vnl-accent hover:text-black border border-vnl-accent/40 transition"
+                                    >
+                                      🎲 {splitLabel}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmRandomDrawMode(activeTournament.format === 'GROUPS' ? 'GROUPS' : activeTournament.format === 'KNOCKOUT' ? 'KNOCKOUT' : 'LEAGUE')}
+                                    className="px-3.5 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider bg-white/10 hover:bg-white/20 text-white border border-white/20 transition"
+                                  >
+                                    🎲 Sortear de Nuevo
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          );
+                      })()}
+                  </div>
 
-                         return (
-                           <div className="flex flex-wrap items-center gap-2">
-                             {needsGroupSplit && (
-                               <button
-                                 type="button"
-                                 onClick={() => runRandomDraw('GROUPS')}
-                                 className="px-3.5 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider bg-cyan-950/60 hover:bg-vnl-accent text-vnl-accent hover:text-black border border-vnl-accent/40 transition"
-                               >
-                                 🎲 {splitLabel}
-                               </button>
-                             )}
-                             <button
-                               type="button"
-                               onClick={() => runRandomDraw(activeTournament.format === 'GROUPS' ? 'GROUPS' : 'LEAGUE')}
-                               className="px-3.5 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider bg-white/10 hover:bg-white/20 text-white border border-white/20 transition"
-                             >
-                               🎲 Sortear de Nuevo
-                             </button>
-                           </div>
-                         );
-                     })()}
-                 </div>
-                 
-                 {showBracket ? (
-                     <TournamentBracket tournament={activeTournament} resolveTeam={resolveTeam} />
-                 ) : (
-                     renderGroupedFixtureView(activeTournament, 'fixture')
-                 )}
-              </div>
-          </div>
+                  {/* PANEL 1: Gestión de Equipos del Fixture (quitar equipos ausentes / volver a agregar) */}
+                  {isAdmin && fixtureEditMode === 'teams' && (() => {
+                    const availableToAdd = registeredTeams.filter(
+                      rt => !activeTournament.teams.some(t => t.id === rt.id)
+                    );
+                    return (
+                      <div className="bg-black/40 border border-amber-400/35 rounded-2xl p-4 sm:p-5 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
+                          <div>
+                            <h3 className="text-sm font-black text-amber-300 uppercase tracking-wider">
+                              Equipos en este Fixture ({activeTournament.teams.length})
+                            </h3>
+                            <p className="text-[11px] text-slate-400">
+                              Quita los equipos que no participarán antes de sortear otro fixture aleatorio o armarlo manualmente.
+                            </p>
+                          </div>
+                          {activeTournament.teams.length >= 2 && (
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleRunRandomFixtureDraw('LEAGUE')}
+                                className="px-3 py-1.5 rounded-lg bg-vnl-accent hover:bg-cyan-400 text-slate-950 text-[11px] font-black uppercase tracking-wider transition"
+                              >
+                                🎲 Aleatorio (Liga)
+                              </button>
+                              {activeTournament.teams.length >= 4 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRunRandomFixtureDraw('GROUPS')}
+                                  className="px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-[11px] font-black uppercase tracking-wider transition"
+                                >
+                                  🎲 Aleatorio (Grupos)
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                          {activeTournament.teams.map(team => {
+                            const isConfirming = confirmRemoveTeamId === team.id;
+                            return (
+                              <div
+                                key={team.id}
+                                className="flex items-center justify-between gap-2.5 bg-white/[0.04] border border-white/10 rounded-xl px-3 py-2.5"
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  {team.logoUrl ? (
+                                    <img src={team.logoUrl} alt={team.name} className="w-8 h-8 object-contain shrink-0" />
+                                  ) : (
+                                    <div className="w-8 h-8 rounded-lg bg-slate-800 flex items-center justify-center text-xs font-black text-slate-400 shrink-0">
+                                      {team.name.slice(0, 2).toUpperCase()}
+                                    </div>
+                                  )}
+                                  <div className="min-w-0">
+                                    <div className="text-xs font-black text-white uppercase truncate">{team.name}</div>
+                                    <div className="text-[10px] text-slate-400">{(team.players || []).length} jugadores</div>
+                                  </div>
+                                </div>
+                                {isConfirming ? (
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveTeamFromTournament(team.id)}
+                                      className="px-2 py-1 rounded-lg bg-red-600 text-white text-[10px] font-black uppercase"
+                                    >
+                                      Sí, quitar
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmRemoveTeamId(null)}
+                                      className="px-2 py-1 rounded-lg bg-white/10 text-slate-300 text-[10px] font-bold"
+                                    >
+                                      No
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmRemoveTeamId(team.id)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-red-500/15 hover:bg-red-600/35 border border-red-500/35 text-red-300 text-[10px] font-black uppercase tracking-wider shrink-0 transition"
+                                  >
+                                    Quitar
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {availableToAdd.length > 0 && (
+                          <div className="pt-3 border-t border-white/10 space-y-2">
+                            <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block">
+                              Agregar equipo disponible al torneo
+                            </span>
+                            <div className="flex flex-wrap gap-2">
+                              {availableToAdd.map(team => (
+                                <button
+                                  key={team.id}
+                                  type="button"
+                                  onClick={() => handleAddTeamToTournament(team)}
+                                  className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/30 border border-emerald-400/35 text-emerald-200 text-xs font-bold transition"
+                                >
+                                  <span>+</span>
+                                  {team.logoUrl && (
+                                    <img src={team.logoUrl} alt={team.name} className="w-4 h-4 object-contain" />
+                                  )}
+                                  <span>{team.name}</span>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* PANEL 2: Constructor Manual de Fixture */}
+                  {isAdmin && fixtureEditMode === 'manual' && (() => {
+                    const existingGroups = Array.from(
+                      new Set([
+                        ...Object.keys(activeTournament.groups || {}),
+                        ...(activeTournament.fixtures || []).map(f => f.group).filter(Boolean),
+                        'Grupo A',
+                        'Grupo B',
+                        'Grupo C',
+                        'Fase Única',
+                        'Cuartos de Final',
+                        'Semifinal',
+                        'Tercer Puesto',
+                        'Final',
+                      ])
+                    );
+                    const canAddManual =
+                      Boolean(manualMatchDraft.teamAId) &&
+                      Boolean(manualMatchDraft.teamBId) &&
+                      manualMatchDraft.teamAId !== manualMatchDraft.teamBId;
+
+                    return (
+                      <div className="bg-black/40 border border-emerald-400/35 rounded-2xl p-4 sm:p-5 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
+                          <div>
+                            <h3 className="text-sm font-black text-emerald-300 uppercase tracking-wider">
+                              Armar Fixture Manualmente
+                            </h3>
+                            <p className="text-[11px] text-slate-400">
+                              Elige los equipos, grupo/fase, fecha y hora para agregar partidos uno por uno. También puedes quitar partidos abajo con 🗑️.
+                            </p>
+                          </div>
+                          {(activeTournament.fixtures || []).length > 0 && (
+                            confirmClearFixtures ? (
+                              <div className="flex items-center gap-2 bg-red-950/60 border border-red-400/40 rounded-lg px-3 py-1.5">
+                                <span className="text-[10px] font-bold text-red-200">¿Vaciar todo?</span>
+                                <button
+                                  type="button"
+                                  onClick={handleClearAllFixtures}
+                                  className="px-2 py-1 rounded bg-red-600 text-white text-[10px] font-black uppercase"
+                                >
+                                  Sí, vaciar
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmClearFixtures(false)}
+                                  className="px-2 py-1 rounded bg-white/10 text-slate-200 text-[10px] font-bold"
+                                >
+                                  No
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmClearFixtures(true)}
+                                className="px-3 py-1.5 rounded-lg bg-red-500/15 hover:bg-red-600/30 border border-red-500/30 text-red-300 text-[11px] font-black uppercase tracking-wider transition"
+                              >
+                                🗑️ Vaciar Fixture
+                              </button>
+                            )
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 items-end">
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Equipo A</label>
+                            <select
+                              value={manualMatchDraft.teamAId}
+                              onChange={(e) => setManualMatchDraft(prev => ({ ...prev, teamAId: e.target.value }))}
+                              className="w-full p-2.5 rounded-xl bg-slate-900 border border-white/15 text-white text-xs font-bold outline-none focus:border-emerald-400"
+                            >
+                              <option value="">Elegir...</option>
+                              {activeTournament.teams.map(t => (
+                                <option key={t.id} value={t.id}>{t.name}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Equipo B</label>
+                            <select
+                              value={manualMatchDraft.teamBId}
+                              onChange={(e) => setManualMatchDraft(prev => ({ ...prev, teamBId: e.target.value }))}
+                              className="w-full p-2.5 rounded-xl bg-slate-900 border border-white/15 text-white text-xs font-bold outline-none focus:border-emerald-400"
+                            >
+                              <option value="">Elegir...</option>
+                              {activeTournament.teams.map(t => (
+                                <option key={t.id} value={t.id} disabled={t.id === manualMatchDraft.teamAId}>
+                                  {t.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Grupo / Fase</label>
+                            <select
+                              value={manualMatchDraft.group}
+                              onChange={(e) => setManualMatchDraft(prev => ({ ...prev, group: e.target.value }))}
+                              className="w-full p-2.5 rounded-xl bg-slate-900 border border-white/15 text-white text-xs font-bold outline-none focus:border-emerald-400"
+                            >
+                              {existingGroups.map(g => (
+                                <option key={g} value={g}>{g}</option>
+                              ))}
+                              <option value="__CUSTOM__">+ Personalizado...</option>
+                            </select>
+                          </div>
+
+                          {manualMatchDraft.group === '__CUSTOM__' ? (
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Nombre Fase</label>
+                              <input
+                                type="text"
+                                value={manualMatchDraft.customGroup}
+                                onChange={(e) => setManualMatchDraft(prev => ({ ...prev, customGroup: e.target.value }))}
+                                placeholder="Ej: Grupo D"
+                                className="w-full p-2.5 rounded-xl bg-slate-900 border border-white/15 text-white text-xs font-bold outline-none focus:border-emerald-400"
+                              />
+                            </div>
+                          ) : (
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Fecha</label>
+                              <input
+                                type="date"
+                                value={manualMatchDraft.date}
+                                onChange={(e) => setManualMatchDraft(prev => ({ ...prev, date: e.target.value }))}
+                                className="w-full p-2.5 rounded-xl bg-slate-900 border border-white/15 text-white text-xs font-bold outline-none focus:border-emerald-400 [color-scheme:dark]"
+                              />
+                            </div>
+                          )}
+
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Hora</label>
+                            <input
+                              type="time"
+                              value={manualMatchDraft.time}
+                              onChange={(e) => setManualMatchDraft(prev => ({ ...prev, time: e.target.value }))}
+                              className="w-full p-2.5 rounded-xl bg-slate-900 border border-white/15 text-white text-xs font-bold outline-none focus:border-emerald-400 [color-scheme:dark]"
+                            />
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={!canAddManual}
+                            onClick={handleAddManualFixture}
+                            className="w-full py-2.5 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-black text-xs uppercase tracking-wider transition min-h-[40px]"
+                          >
+                            + Agregar Partido
+                          </button>
+                        </div>
+                        {manualMatchDraft.group === '__CUSTOM__' && (
+                          <div className="max-w-[200px]">
+                            <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Fecha del Partido</label>
+                            <input
+                              type="date"
+                              value={manualMatchDraft.date}
+                              onChange={(e) => setManualMatchDraft(prev => ({ ...prev, date: e.target.value }))}
+                              className="w-full p-2 rounded-xl bg-slate-900 border border-white/15 text-white text-xs font-bold outline-none focus:border-emerald-400 [color-scheme:dark]"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                  
+                  {showBracket ? (
+                      <TournamentBracket tournament={activeTournament} resolveTeam={resolveTeam} />
+                  ) : (
+                      renderGroupedFixtureView(activeTournament, 'fixture')
+                  )}
+               </div>
+           </div>
       )}
 
       {/* 6. STANDINGS VIEW */}
@@ -3994,72 +4694,119 @@ export const App: React.FC = () => {
           })()
       )}
       
-      {/* MVP Selection Modal */}
-      {showMvpModal && liveMatch && activeTournament && (
-          <div className="fixed inset-0 bg-black/95 z-[120] flex items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto">
-              <div className="bg-vnl-panel border border-white/20 p-5 sm:p-6 w-full max-w-4xl shadow-[0_0_50px_rgba(255,215,0,0.2)] rounded-2xl max-h-[92vh] overflow-y-auto">
-                  <h3 className="text-3xl font-black text-yellow-400 uppercase italic tracking-tighter mb-2 text-center">🌟 Elegir MVP del Partido 🌟</h3>
-                  <p className="text-center text-slate-400 text-sm mb-8 uppercase tracking-widest">Selecciona al jugador más valioso para finalizar el encuentro</p>
-                  
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-                      {/* Team A */}
-                      <div>
-                          <h4 className="text-xl font-bold text-white uppercase border-b border-white/10 pb-2 mb-4 text-center">
-                              {activeTournament.teams.find(t => t.id === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId)?.name}
-                          </h4>
-                          <div className="grid grid-cols-2 gap-2">
-                              {activeTournament.teams.find(t => t.id === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId)?.players.map(p => {
-                                   const matchPoints = liveMatch.sets.flatMap(s => s.history).filter(h => h.playerId === p.id && (h.type === 'attack' || h.type === 'block' || h.type === 'ace')).length;
-                                   return (
-                                      <button 
-                                          key={p.id}
-                                          onClick={() => handleConfirmMatchEnd(p.id)}
-                                          className="bg-white/5 hover:bg-yellow-500/20 hover:border-yellow-500/50 border border-white/10 p-3 rounded flex flex-col items-center gap-1 transition group"
-                                      >
-                                          <span className="text-2xl font-black text-slate-700 group-hover:text-yellow-400 transition">#{p.number}</span>
-                                          <span className="text-xs font-bold text-white uppercase truncate w-full text-center">{p.name}</span>
-                                          <span className="text-[10px] bg-white/10 px-2 py-0.5 rounded text-slate-300 group-hover:bg-yellow-500 group-hover:text-black transition">{matchPoints} Pts</span>
-                                      </button>
-                                   );
-                              })}
-                          </div>
-                      </div>
+      {/* MVP Selection & Award Ceremony Modal */}
+      {showMvpModal && liveMatch && activeTournament && (() => {
+          const fixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
+          const teamA = activeTournament.teams.find(t => t.id === fixture?.teamAId);
+          const teamB = activeTournament.teams.find(t => t.id === fixture?.teamBId);
+          const { resultString, winsA, winsB } = computeFinalMatchSummary(liveMatch);
 
-                      {/* Team B */}
-                      <div>
-                          <h4 className="text-xl font-bold text-white uppercase border-b border-white/10 pb-2 mb-4 text-center">
-                              {activeTournament.teams.find(t => t.id === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId)?.name}
-                          </h4>
-                          <div className="grid grid-cols-2 gap-2">
-                              {activeTournament.teams.find(t => t.id === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId)?.players.map(p => {
-                                   const matchPoints = liveMatch.sets.flatMap(s => s.history).filter(h => h.playerId === p.id && (h.type === 'attack' || h.type === 'block' || h.type === 'ace')).length;
-                                   return (
-                                      <button 
-                                          key={p.id}
-                                          onClick={() => handleConfirmMatchEnd(p.id)}
-                                          className="bg-white/5 hover:bg-yellow-500/20 hover:border-yellow-500/50 border border-white/10 p-3 rounded flex flex-col items-center gap-1 transition group"
-                                      >
-                                          <span className="text-2xl font-black text-slate-700 group-hover:text-yellow-400 transition">#{p.number}</span>
-                                          <span className="text-xs font-bold text-white uppercase truncate w-full text-center">{p.name}</span>
-                                          <span className="text-[10px] bg-white/10 px-2 py-0.5 rounded text-slate-300 group-hover:bg-yellow-500 group-hover:text-black transition">{matchPoints} Pts</span>
-                                      </button>
-                                   );
-                              })}
-                          </div>
-                      </div>
-                  </div>
-
-                  <div className="mt-8 flex justify-center gap-8">
-                      <button onClick={() => handleConfirmMatchEnd(null)} className="text-slate-500 text-xs font-bold uppercase tracking-widest hover:text-white transition">
-                          Finalizar sin MVP
+          const renderTeamMvpGrid = (team?: Team) => {
+            if (!team) return null;
+            return (
+              <div>
+                <div className="flex items-center justify-center gap-2 border-b border-white/10 pb-2 mb-3">
+                  {team.logoUrl && <img src={team.logoUrl} alt={team.name} className="w-6 h-6 object-contain" />}
+                  <h4 className="text-base sm:text-lg font-black text-white uppercase truncate">{team.name}</h4>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {(team.players || []).map(p => {
+                    const stats = getPlayerMatchStats(liveMatch, p.id);
+                    const isSelected = selectedMvpPlayerId === p.id;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => setSelectedMvpPlayerId(p.id)}
+                        className={`p-2.5 rounded-xl border flex flex-col items-center gap-1.5 transition group ${
+                          isSelected
+                            ? 'bg-amber-400/20 border-amber-300 ring-2 ring-amber-400/60 shadow-[0_0_20px_rgba(251,191,36,0.3)]'
+                            : 'bg-white/5 hover:bg-amber-500/15 hover:border-amber-400/50 border-white/10'
+                        }`}
+                      >
+                        <div className="w-12 h-12 rounded-xl bg-black/50 border border-white/10 flex items-center justify-center overflow-hidden">
+                          {p.profile?.photoUrl ? (
+                            <img src={p.profile.photoUrl} alt={p.name} className="w-full h-full object-contain" />
+                          ) : (
+                            <span className={`text-xl font-black ${isSelected ? 'text-amber-300' : 'text-slate-500 group-hover:text-amber-300'}`}>
+                              #{p.number}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] font-black text-white uppercase truncate w-full text-center">
+                          #{p.number} {p.name.split(' ')[0]}
+                        </span>
+                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${isSelected ? 'bg-amber-400 text-slate-950' : 'bg-white/10 text-slate-300'}`}>
+                          {stats.points} Pts{stats.blocks > 0 ? ` · ${stats.blocks} Blq` : ''}{stats.aces > 0 ? ` · ${stats.aces} Ace` : ''}
+                        </span>
                       </button>
-                      <button onClick={() => setShowMvpModal(false)} className="text-red-500 text-xs font-bold uppercase tracking-widest hover:text-red-400 transition">
-                          Cancelar
-                      </button>
-                  </div>
+                    );
+                  })}
+                </div>
               </div>
-          </div>
-      )}
+            );
+          };
+
+          return (
+            <div className="fixed inset-0 bg-black/95 z-[120] flex items-center justify-center p-3 sm:p-6 backdrop-blur-md overflow-y-auto">
+              <div className="bg-vnl-panel border border-amber-400/40 p-5 sm:p-6 w-full max-w-4xl shadow-[0_0_60px_rgba(245,158,11,0.22)] rounded-2xl max-h-[92vh] overflow-y-auto space-y-6">
+                <div className="text-center space-y-1.5">
+                  <h3 className="text-2xl sm:text-3xl font-black text-amber-400 uppercase italic tracking-tighter">
+                    🏆 Finalizar Partido y Premiar MVP
+                  </h3>
+                  <div className="inline-flex items-center gap-3 px-4 py-1.5 rounded-full bg-black/50 border border-white/15 text-xs sm:text-sm font-black uppercase text-white">
+                    <span className={winsA > winsB ? 'text-amber-300' : 'text-slate-300'}>{teamA?.name || 'Equipo A'}</span>
+                    <span className="font-mono text-amber-300 text-base">{resultString}</span>
+                    <span className={winsB > winsA ? 'text-amber-300' : 'text-slate-300'}>{teamB?.name || 'Equipo B'}</span>
+                  </div>
+                  <p className="text-slate-400 text-xs uppercase tracking-widest">
+                    1) Selecciona al jugador MVP · 2) Muéstralo en pantalla o finaliza e ir al fixture
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                  {renderTeamMvpGrid(teamA)}
+                  {renderTeamMvpGrid(teamB)}
+                </div>
+
+                <div className="pt-4 border-t border-white/10 flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={!selectedMvpPlayerId}
+                    onClick={() => selectedMvpPlayerId && handleShowMvpAwardOnTV(selectedMvpPlayerId)}
+                    className="px-5 py-3 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-black text-xs uppercase tracking-wider shadow-[0_0_20px_rgba(251,191,36,0.35)] transition min-h-[46px]"
+                  >
+                    📺 Mostrar MVP en Pantalla (Premiación)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmMatchEnd(selectedMvpPlayerId)}
+                    className="px-5 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs uppercase tracking-wider shadow-[0_0_20px_rgba(16,185,129,0.35)] transition min-h-[46px]"
+                  >
+                    ✅ Finalizar e Ir al Fixture
+                  </button>
+                </div>
+
+                <div className="flex justify-center gap-6">
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmMatchEnd(null)}
+                    className="text-slate-400 text-xs font-bold uppercase tracking-widest hover:text-white transition"
+                  >
+                    Finalizar sin MVP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowMvpModal(false)}
+                    className="text-red-400 text-xs font-bold uppercase tracking-widest hover:text-red-300 transition"
+                  >
+                    Cancelar
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+      })()}
 
       {/* Edit Tournament Modal */}
       {showEditTourneyModal && (
@@ -4128,6 +4875,7 @@ export const App: React.FC = () => {
                               >
                                   <option value="LEAGUE">Liga (Todos contra Todos)</option>
                                   <option value="GROUPS">Fase de Grupos</option>
+                                  <option value="KNOCKOUT">🏆 Eliminación Directa (Llaves desde el inicio)</option>
                               </select>
                           </div>
                           <div className="min-w-0">
@@ -4149,6 +4897,11 @@ export const App: React.FC = () => {
                               {formatGroupPreview(activeTournament?.teams.length || 0)}
                           </div>
                       )}
+                      {editTourneyData.format === 'KNOCKOUT' && (
+                          <div className="bg-amber-950/40 border border-amber-400/35 rounded-lg px-3 py-2.5 text-xs text-amber-200 font-bold">
+                              {formatKnockoutPreview(activeTournament?.teams.length || 0)}
+                          </div>
+                      )}
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                           <div className="min-w-0">
@@ -4161,23 +4914,86 @@ export const App: React.FC = () => {
                           </div>
                       </div>
                       
+                      {/* Equipos participantes (quitar ausentes antes de regenerar) */}
+                      {activeTournament && (
+                        <div className="bg-black/35 border border-white/10 rounded-xl p-3 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] font-black text-amber-300 uppercase tracking-widest">
+                              Equipos Participantes ({activeTournament.teams.length})
+                            </span>
+                            <span className="text-[10px] text-slate-400">Quita los que no jugarán</span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto">
+                            {activeTournament.teams.map(team => (
+                              <div
+                                key={team.id}
+                                className="inline-flex items-center gap-1.5 pl-2 pr-1 py-1 rounded-lg bg-white/5 border border-white/15 text-[11px] font-bold text-white"
+                              >
+                                {team.logoUrl && <img src={team.logoUrl} alt={team.name} className="w-4 h-4 object-contain" />}
+                                <span className="max-w-[120px] truncate">{team.name}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveTeamFromTournament(team.id)}
+                                  className="w-5 h-5 rounded bg-red-500/25 hover:bg-red-600 text-red-200 hover:text-white flex items-center justify-center text-[10px] font-black transition"
+                                  title={`Quitar a ${team.name}`}
+                                >
+                                  ✕
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                          {registeredTeams.filter(rt => !activeTournament.teams.some(t => t.id === rt.id)).length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 pt-1.5 border-t border-white/10">
+                              {registeredTeams
+                                .filter(rt => !activeTournament.teams.some(t => t.id === rt.id))
+                                .map(team => (
+                                  <button
+                                    key={team.id}
+                                    type="button"
+                                    onClick={() => handleAddTeamToTournament(team)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/30 border border-emerald-400/30 text-emerald-200 text-[10px] font-bold"
+                                  >
+                                    <span>+</span>
+                                    <span>{team.name}</span>
+                                  </button>
+                                ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       <div className="bg-red-900/20 border border-red-500/30 p-3 rounded text-xs text-red-300 font-bold">
-                          ⚠️ Advertencia: Cambiar el formato o las fechas regenerará todo el fixture y borrará los resultados existentes.
+                          ⚠️ Advertencia: Cambiar el formato o regenerar el fixture borrará los resultados actuales.
                       </div>
 
                       <button onClick={() => handleUpdateTournament(false)} disabled={loading} className="w-full bg-vnl-accent hover:bg-cyan-400 text-black font-black py-3.5 rounded-xl uppercase tracking-widest text-xs shadow-lg transition mt-4 flex items-center justify-center gap-2 min-h-[44px]">
                           {loading ? 'Actualizando...' : 'Guardar Cambios'}
                       </button>
-                      {editTourneyData.format === 'GROUPS' && (
-                          <button
-                            type="button"
-                            onClick={() => handleUpdateTournament(true)}
-                            disabled={loading}
-                            className="w-full bg-cyan-950/60 hover:bg-cyan-900/70 text-cyan-200 border border-vnl-accent/40 font-black py-3 rounded-xl uppercase tracking-widest text-[11px] transition min-h-[42px]"
-                          >
-                            Regenerar Fixture por Grupos
-                          </button>
-                      )}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleRunRandomFixtureDraw(editTourneyData.format);
+                            setShowEditTourneyModal(false);
+                          }}
+                          disabled={loading || (activeTournament?.teams.length || 0) < 2}
+                          className="w-full bg-cyan-950/60 hover:bg-cyan-900/70 disabled:opacity-40 text-cyan-200 border border-vnl-accent/40 font-black py-3 rounded-xl uppercase tracking-widest text-[11px] transition min-h-[42px]"
+                        >
+                          🎲 Regenerar Aleatorio
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowEditTourneyModal(false);
+                            setFixtureEditMode('manual');
+                            setShowBracket(false);
+                            setCurrentView('fixture');
+                          }}
+                          className="w-full bg-emerald-950/60 hover:bg-emerald-900/70 text-emerald-200 border border-emerald-400/40 font-black py-3 rounded-xl uppercase tracking-widest text-[11px] transition min-h-[42px]"
+                        >
+                          ✏️ Armar Manual
+                        </button>
+                      </div>
                       <button onClick={() => setShowEditTourneyModal(false)} className="w-full text-slate-400 text-xs font-bold uppercase tracking-widest hover:text-white transition py-2.5 min-h-[40px]">Cancelar</button>
                   </div>
               </div>
@@ -4247,12 +5063,12 @@ export const App: React.FC = () => {
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Formato</label>
                               <select 
                                 value={newTourneyData.format} 
-                                onChange={e => setNewTourneyData({...newTourneyData, format: e.target.value as 'LEAGUE' | 'GROUPS' | 'KNOCKOUT_4'})} 
+                                onChange={e => setNewTourneyData({...newTourneyData, format: e.target.value as 'LEAGUE' | 'GROUPS' | 'KNOCKOUT'})} 
                                 className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]"
                               >
                                   <option value="LEAGUE">Liga (Todos contra Todos)</option>
                                   <option value="GROUPS">Fase de Grupos</option>
-                                  <option value="KNOCKOUT_4">Eliminatoria (4 Equipos)</option>
+                                  <option value="KNOCKOUT">🏆 Eliminación Directa (Llaves desde el inicio)</option>
                               </select>
                           </div>
                           <div className="min-w-0">
@@ -4271,6 +5087,11 @@ export const App: React.FC = () => {
                       {newTourneyData.format === 'GROUPS' && (
                           <div className="bg-cyan-950/40 border border-vnl-accent/30 rounded-lg px-3 py-2.5 text-xs text-cyan-200 font-bold">
                               {formatGroupPreview(selectedTeamIds.length)}
+                          </div>
+                      )}
+                      {newTourneyData.format === 'KNOCKOUT' && (
+                          <div className="bg-amber-950/40 border border-amber-400/35 rounded-lg px-3 py-2.5 text-xs text-amber-200 font-bold">
+                              {formatKnockoutPreview(selectedTeamIds.length)}
                           </div>
                       )}
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -5048,6 +5869,23 @@ export const App: React.FC = () => {
         }}
         onClose={() => setTourneyLogoPickerTarget(null)}
       />
+
+      {/* HIGHLIGHT PICKER MODAL (MONSTER BLOCK / JUGADAS BUENAS) */}
+      {showHighlightPicker && liveMatch && activeTournament && (() => {
+        const fixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
+        const tA = activeTournament.teams.find(t => t.id === fixture?.teamAId);
+        const tB = activeTournament.teams.find(t => t.id === fixture?.teamBId);
+        if (!tA || !tB) return null;
+        return (
+          <HighlightPickerModal
+            match={liveMatch}
+            teamA={tA}
+            teamB={tB}
+            onUpdateMatch={(updates) => updateLiveMatch(prev => prev ? { ...prev, ...updates } : null)}
+            onClose={() => setShowHighlightPicker(false)}
+          />
+        );
+      })()}
 
         </Layout>
       </div>

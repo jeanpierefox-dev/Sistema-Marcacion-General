@@ -1,5 +1,10 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { TEAM_BADGE_PRESETS, PLAYER_AVATAR_PRESETS, SportsPreset } from '../constants/sportsAssets';
+import {
+  isAnimatedGifDataUrl,
+  processUploadedImageFile,
+  removeImageBackground,
+} from '../utils/imageUtils';
 
 interface ImageSelectorModalProps {
   isOpen: boolean;
@@ -20,216 +25,77 @@ export const ImageSelectorModal: React.FC<ImageSelectorModalProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<'upload' | 'presets' | 'url'>('upload');
   const [previewUrl, setPreviewUrl] = useState<string>(currentImage || '');
+  const [originalPreviewUrl, setOriginalPreviewUrl] = useState<string>(currentImage || '');
   const [customUrl, setCustomUrl] = useState<string>('');
   const [isProcessing, setIsProcessing] = useState(false);
   const [bgError, setBgError] = useState<string | null>(null);
+  const [bgTolerance, setBgTolerance] = useState<number>(58);
+  const [hasRemovedBg, setHasRemovedBg] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (isOpen) {
       setPreviewUrl(currentImage || '');
+      setOriginalPreviewUrl(currentImage || '');
       setBgError(null);
+      setHasRemovedBg(false);
     }
   }, [isOpen, currentImage]);
 
   if (!isOpen) return null;
 
-  const encodeTransparentCanvas = (canvas: HTMLCanvasElement): string => {
-    const webp = canvas.toDataURL('image/webp', 0.88);
-    if (webp.startsWith('data:image/webp')) return webp;
-    return canvas.toDataURL('image/png');
-  };
+  const isGifPreview = isAnimatedGifDataUrl(previewUrl);
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     setBgError(null);
+    setHasRemovedBg(false);
     setIsProcessing(true);
-    const reader = new FileReader();
-    reader.onload = () => {
-      const rawData = reader.result as string;
-      if (file.type === 'image/svg+xml' && rawData.length < 150000) {
-        setPreviewUrl(rawData);
-        setIsProcessing(false);
-        return;
+    try {
+      const result = await processUploadedImageFile(file, 320);
+      setPreviewUrl(result.url);
+      setOriginalPreviewUrl(result.url);
+      if (result.warning) {
+        setBgError(result.warning);
       }
-      const img = new Image();
-      img.onload = () => {
-        // High quality thumbnail compression preserving alpha transparency
-        const canvas = document.createElement('canvas');
-        const MAX_SIZE = 256;
-        let width = img.width;
-        let height = img.height;
-        if (width > height) {
-          if (width > MAX_SIZE) {
-            height = Math.round((height * MAX_SIZE) / width);
-            width = MAX_SIZE;
-          }
-        } else {
-          if (height > MAX_SIZE) {
-            width = Math.round((width * MAX_SIZE) / height);
-            height = MAX_SIZE;
-          }
-        }
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.clearRect(0, 0, width, height);
-          ctx.drawImage(img, 0, 0, width, height);
-          setPreviewUrl(encodeTransparentCanvas(canvas));
-        } else {
-          setPreviewUrl(rawData);
-        }
-        setIsProcessing(false);
-      };
-      img.onerror = () => {
-        setPreviewUrl(rawData);
-        setIsProcessing(false);
-      };
-      img.src = rawData;
-    };
-    reader.readAsDataURL(file);
+    } catch (err: any) {
+      setBgError(err?.message || 'No se pudo cargar la imagen.');
+    } finally {
+      setIsProcessing(false);
+      e.target.value = '';
+    }
   };
 
-  const handleRemoveBackground = () => {
-    if (!previewUrl) return;
+  const handleRemoveBackground = async (toleranceOverride?: number) => {
+    const sourceUrl = originalPreviewUrl || previewUrl;
+    if (!sourceUrl) return;
     setBgError(null);
     setIsProcessing(true);
 
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      try {
-        const canvas = document.createElement('canvas');
-        const MAX_SIZE = 256;
-        let width = img.width || 256;
-        let height = img.height || 256;
-        if (width > height) {
-          if (width > MAX_SIZE) {
-            height = Math.round((height * MAX_SIZE) / width);
-            width = MAX_SIZE;
-          }
-        } else if (height > MAX_SIZE) {
-          width = Math.round((width * MAX_SIZE) / height);
-          height = MAX_SIZE;
-        }
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          setIsProcessing(false);
-          return;
-        }
-        ctx.clearRect(0, 0, width, height);
-        ctx.drawImage(img, 0, 0, width, height);
-        const imageData = ctx.getImageData(0, 0, width, height);
-        const data = imageData.data;
-
-        const corners = [
-          0,
-          (width - 1) * 4,
-          (height - 1) * width * 4,
-          ((height - 1) * width + (width - 1)) * 4,
-        ];
-
-        const opaqueCorners = corners.filter((idx) => data[idx + 3] >= 30);
-        if (opaqueCorners.length === 0) {
-          setBgError('Esta imagen ya tiene fondo transparente.');
-          setIsProcessing(false);
-          return;
-        }
-
-        let bgR = 0;
-        let bgG = 0;
-        let bgB = 0;
-        opaqueCorners.forEach((idx) => {
-          bgR += data[idx];
-          bgG += data[idx + 1];
-          bgB += data[idx + 2];
-        });
-        bgR = Math.round(bgR / opaqueCorners.length);
-        bgG = Math.round(bgG / opaqueCorners.length);
-        bgB = Math.round(bgB / opaqueCorners.length);
-
-        const totalPixels = width * height;
-        const visited = new Uint8Array(totalPixels);
-        const queue = new Int32Array(totalPixels);
-        let head = 0;
-        let tail = 0;
-
-        const colorDist = (pIdx: number) => {
-          const i = pIdx * 4;
-          const dr = data[i] - bgR;
-          const dg = data[i + 1] - bgG;
-          const db = data[i + 2] - bgB;
-          return Math.sqrt(dr * dr + dg * dg + db * db);
-        };
-
-        const HARD_TOLERANCE = 58;
-        const SOFT_TOLERANCE = 86;
-
-        const trySeed = (x: number, y: number) => {
-          const pIdx = y * width + x;
-          if (visited[pIdx]) return;
-          if (data[pIdx * 4 + 3] < 20 || colorDist(pIdx) <= HARD_TOLERANCE) {
-            visited[pIdx] = 1;
-            queue[tail++] = pIdx;
-          }
-        };
-
-        for (let x = 0; x < width; x++) {
-          trySeed(x, 0);
-          trySeed(x, height - 1);
-        }
-        for (let y = 0; y < height; y++) {
-          trySeed(0, y);
-          trySeed(width - 1, y);
-        }
-
-        while (head < tail) {
-          const pIdx = queue[head++];
-          const i = pIdx * 4;
-          data[i + 3] = 0;
-
-          const x = pIdx % width;
-          const y = (pIdx - x) / width;
-          const neighbors = [
-            x > 0 ? pIdx - 1 : -1,
-            x < width - 1 ? pIdx + 1 : -1,
-            y > 0 ? pIdx - width : -1,
-            y < height - 1 ? pIdx + width : -1,
-          ];
-
-          for (let n = 0; n < 4; n++) {
-            const np = neighbors[n];
-            if (np < 0 || visited[np]) continue;
-            const d = colorDist(np);
-            if (data[np * 4 + 3] < 20 || d <= HARD_TOLERANCE) {
-              visited[np] = 1;
-              queue[tail++] = np;
-            } else if (d <= SOFT_TOLERANCE) {
-              visited[np] = 1;
-              const factor = (d - HARD_TOLERANCE) / (SOFT_TOLERANCE - HARD_TOLERANCE);
-              data[np * 4 + 3] = Math.round(data[np * 4 + 3] * factor);
-            }
-          }
-        }
-
-        ctx.putImageData(imageData, 0, 0);
-        setPreviewUrl(encodeTransparentCanvas(canvas));
-      } catch {
-        setBgError('No se pudo procesar esta URL externa por restricciones del navegador. Sube el archivo directamente.');
-      } finally {
-        setIsProcessing(false);
+    try {
+      const usedTolerance = typeof toleranceOverride === 'number' ? toleranceOverride : bgTolerance;
+      const result = await removeImageBackground(sourceUrl, usedTolerance, 360);
+      setPreviewUrl(result.url);
+      setHasRemovedBg(true);
+      if (result.alreadyTransparent) {
+        setBgError('Esta imagen ya tiene fondo transparente.');
+      } else if (isAnimatedGifDataUrl(sourceUrl)) {
+        setBgError('Al quitar el fondo de un GIF animado se guarda como imagen fija transparente. Pulsa "Original" para conservar el movimiento.');
       }
-    };
-    img.onerror = () => {
-      setBgError('No se pudo cargar la imagen para quitar el fondo.');
+    } catch (err: any) {
+      setBgError(err?.message || 'No se pudo quitar el fondo de esta imagen.');
+    } finally {
       setIsProcessing(false);
-    };
-    img.src = previewUrl;
+    }
+  };
+
+  const handleRestoreOriginal = () => {
+    if (!originalPreviewUrl) return;
+    setPreviewUrl(originalPreviewUrl);
+    setHasRemovedBg(false);
+    setBgError(null);
   };
 
   const handleApply = () => {
@@ -259,7 +125,7 @@ export const ImageSelectorModal: React.FC<ImageSelectorModalProps> = ({
             </div>
             <div>
               <h3 className="text-base sm:text-lg font-black text-white uppercase italic tracking-tight">{title}</h3>
-              <p className="text-[11px] text-slate-400 font-medium">Sube una foto (con transparencia PNG/WEBP) o escoge de la galería</p>
+              <p className="text-[11px] text-slate-400 font-medium">Sube una imagen sola, GIF animado o quítale el fondo fácilmente</p>
             </div>
           </div>
           <button 
@@ -336,28 +202,74 @@ export const ImageSelectorModal: React.FC<ImageSelectorModalProps> = ({
             <div className="flex-grow min-w-0">
               <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">Vista Previa Seleccionada</span>
               <p className="text-xs text-white truncate font-medium">
-                {previewUrl ? (previewUrl.startsWith('data:') ? 'Imagen cargada y optimizada' : previewUrl) : 'Ninguna imagen seleccionada'}
+                {previewUrl
+                  ? isGifPreview
+                    ? 'GIF animado cargado'
+                    : previewUrl.startsWith('data:')
+                      ? hasRemovedBg
+                        ? 'Imagen con fondo removido (transparente)'
+                        : 'Imagen cargada (tal cual)'
+                      : previewUrl
+                  : 'Ninguna imagen seleccionada'}
               </p>
               {bgError && (
-                <p className="text-[11px] text-amber-300 mt-1">{bgError}</p>
+                <p className="text-[11px] text-amber-300 mt-1 leading-snug">{bgError}</p>
               )}
               {previewUrl && (
-                <div className="mt-2 flex flex-wrap items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={handleRemoveBackground}
-                    disabled={isProcessing}
-                    className="px-2.5 py-1 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-400/40 text-[10px] font-black text-indigo-200 uppercase tracking-wider flex items-center gap-1 transition"
-                  >
-                    <span>🪄</span> Quitar fondo
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => { setPreviewUrl(''); setBgError(null); }}
-                    className="text-[10px] font-bold text-red-400 hover:text-red-300 uppercase tracking-wider flex items-center gap-1"
-                  >
-                    ✕ Quitar imagen
-                  </button>
+                <div className="mt-2 space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveBackground()}
+                      disabled={isProcessing}
+                      className="px-2.5 py-1 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-400/40 text-[10px] font-black text-indigo-200 uppercase tracking-wider flex items-center gap-1 transition disabled:opacity-50"
+                    >
+                      <span>🪄</span> {isProcessing ? 'Procesando...' : 'Quitar fondo'}
+                    </button>
+                    {hasRemovedBg && (
+                      <button
+                        type="button"
+                        onClick={handleRestoreOriginal}
+                        disabled={isProcessing}
+                        className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 border border-white/20 text-[10px] font-black text-slate-200 uppercase tracking-wider flex items-center gap-1 transition"
+                      >
+                        <span>↺</span> Original
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPreviewUrl('');
+                        setOriginalPreviewUrl('');
+                        setHasRemovedBg(false);
+                        setBgError(null);
+                      }}
+                      className="text-[10px] font-bold text-red-400 hover:text-red-300 uppercase tracking-wider flex items-center gap-1"
+                    >
+                      ✕ Quitar imagen
+                    </button>
+                  </div>
+                  {hasRemovedBg && (
+                    <div className="flex items-center gap-2 pt-0.5">
+                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider shrink-0">
+                        Sensibilidad: {bgTolerance}
+                      </span>
+                      <input
+                        type="range"
+                        min={20}
+                        max={130}
+                        step={5}
+                        value={bgTolerance}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          setBgTolerance(val);
+                        }}
+                        onMouseUp={(e) => handleRemoveBackground(Number((e.target as HTMLInputElement).value))}
+                        onTouchEnd={(e) => handleRemoveBackground(Number((e.target as HTMLInputElement).value))}
+                        className="flex-1 accent-indigo-400 h-1.5 cursor-pointer"
+                      />
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -369,7 +281,7 @@ export const ImageSelectorModal: React.FC<ImageSelectorModalProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*"
+                accept="image/*,.gif"
                 onChange={handleFileUpload}
                 className="hidden"
                 id="imageModalFileInput"
@@ -383,10 +295,10 @@ export const ImageSelectorModal: React.FC<ImageSelectorModalProps> = ({
                 </div>
                 <div>
                   <h4 className="text-sm font-bold text-white uppercase tracking-wider">
-                    {isProcessing ? 'Procesando imagen...' : 'Toca para elegir desde tu cámara o galería'}
+                    {isProcessing ? 'Procesando imagen...' : 'Toca para elegir imagen o GIF animado'}
                   </h4>
                   <p className="text-xs text-slate-400 mt-1">
-                    Formatos soportados: JPG, PNG, WEBP. Se optimiza automáticamente para no saturar memoria.
+                    Formatos soportados: JPG, PNG, WEBP, GIF animado. Puedes dejar la imagen sola o pulsar &quot;Quitar fondo&quot;.
                   </p>
                 </div>
                 <button
@@ -412,7 +324,12 @@ export const ImageSelectorModal: React.FC<ImageSelectorModalProps> = ({
                     <button
                       key={preset.id}
                       type="button"
-                      onClick={() => setPreviewUrl(preset.url)}
+                      onClick={() => {
+                        setPreviewUrl(preset.url);
+                        setOriginalPreviewUrl(preset.url);
+                        setHasRemovedBg(false);
+                        setBgError(null);
+                      }}
                       className={`p-2.5 rounded-xl border flex flex-col items-center gap-2 transition text-center group ${
                         isSelected 
                           ? 'border-vnl-accent bg-vnl-accent/20 ring-2 ring-vnl-accent shadow-lg' 
@@ -449,7 +366,13 @@ export const ImageSelectorModal: React.FC<ImageSelectorModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    if (customUrl.trim()) setPreviewUrl(customUrl.trim());
+                    const url = customUrl.trim();
+                    if (url) {
+                      setPreviewUrl(url);
+                      setOriginalPreviewUrl(url);
+                      setHasRemovedBg(false);
+                      setBgError(null);
+                    }
                   }}
                   className="px-4 py-3 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-bold uppercase transition"
                 >
@@ -457,7 +380,7 @@ export const ImageSelectorModal: React.FC<ImageSelectorModalProps> = ({
                 </button>
               </div>
               <p className="text-[11px] text-slate-500">
-                Pega el enlace directo a una imagen PNG, JPG o SVG alojada en la web.
+                Pega el enlace directo a una imagen PNG, JPG, GIF o SVG alojada en la web.
               </p>
             </div>
           )}

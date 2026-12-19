@@ -85,13 +85,14 @@ export interface Tournament {
   teams: Team[];
   groups: { [key: string]: string[] }; // Group Name -> Array of Team IDs
   fixtures: MatchFixture[];
-  format?: 'LEAGUE' | 'GROUPS';
+  format?: 'LEAGUE' | 'GROUPS' | 'KNOCKOUT';
   knockout?: 'SEMIS' | 'FINAL' | 'NONE';
 }
 
 export interface MatchFixture {
   id: string;
   date: string;
+  time?: string; // Optional "HH:MM" match time
   teamAId: string;
   teamBId: string;
   group: string;
@@ -183,9 +184,29 @@ export interface LiveMatchState {
     halftimeRightCamId?: string;
     halftimeSubtitle?: string;
     roulette?: RouletteState;
+    mvpAward?: MvpAwardState;
     showScoreboard?: boolean;
     showDigitalScoreboard?: boolean;
   };
+}
+
+export interface MvpAwardState {
+  isActive: boolean;
+  playerId: string;
+  playerName: string;
+  playerNumber: number;
+  playerRole?: string;
+  teamId: string;
+  teamName: string;
+  teamColor?: string;
+  teamLogoUrl?: string;
+  points: number;
+  aces: number;
+  blocks: number;
+  resultString: string;
+  tournamentName?: string;
+  tournamentLogoUrl?: string;
+  updatedAt?: number;
 }
 
 export interface RouletteState {
@@ -216,12 +237,21 @@ export interface RouletteState {
 
 export interface VarChallengeState {
   isActive: boolean;
+  emphasisOnly?: boolean;
   requestingTeamId?: string;
   requestingTeamName?: string;
-  challengeType: 'attack_touch' | 'net_touch' | 'in_out' | 'serve_foot' | 'general';
+  challengeType:
+    | 'attack_touch'
+    | 'net_touch'
+    | 'in_out'
+    | 'serve_foot'
+    | 'invasion'
+    | 'four_touches'
+    | 'general'
+    | string;
   challengeLabel: string;
   sectionId?: string;
-  cameraAngle: 'attack' | 'serve' | 'halcon' | 'crowd' | 'wireless' | 'timeout' | string;
+  cameraAngle?: 'attack' | 'serve' | 'halcon' | 'crowd' | 'wireless' | 'timeout' | 'title' | string;
   cameraLabel?: string;
   assignedWirelessPeerId?: string;
   replayDataUrl?: string;
@@ -230,7 +260,7 @@ export interface VarChallengeState {
   liveStreamMode?: 'replay' | 'live';
   selectedRegion?: { x: number; y: number; w: number; h: number } | null;
   verdict?: 'IN_PROGRESS' | 'BALL_IN' | 'BALL_OUT' | 'TOUCH_NET' | 'TOUCH_BLOCK' | 'CONFIRMED' | 'OVERTURNED' | null;
-  slowMoSpeed: number;
+  slowMoSpeed?: number;
   replayFrameIndex?: number;
   simulatedIn?: boolean;
   updatedAt?: number;

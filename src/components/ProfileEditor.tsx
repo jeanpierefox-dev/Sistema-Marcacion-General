@@ -2,6 +2,11 @@ import React, { useState } from 'react';
 import { Player, PlayerProfileDetails, User, PlayerRole } from '../types';
 import { ImageSelectorModal } from './ImageSelectorModal';
 import { PLAYER_AVATAR_PRESETS } from '../constants/sportsAssets';
+import {
+  isAnimatedGifDataUrl,
+  processUploadedImageFile,
+  removeImageBackground,
+} from '../utils/imageUtils';
 
 interface ProfileEditorProps {
   player: Player;
@@ -28,50 +33,66 @@ export const ProfileEditor: React.FC<ProfileEditorProps> = ({ player, currentUse
   const [isCaptain, setIsCaptain] = useState(player.isCaptain || false);
   const [jerseyNumber, setJerseyNumber] = useState(player.number || 1);
   const [showImageModal, setShowImageModal] = useState(false);
+  const [originalPhotoUrl, setOriginalPhotoUrl] = useState<string>(player.profile?.photoUrl || '');
+  const [isProcessingPhoto, setIsProcessingPhoto] = useState(false);
+  const [photoMsg, setPhotoMsg] = useState<string | null>(null);
+  const [bgTolerance, setBgTolerance] = useState<number>(58);
+  const [hasRemovedBg, setHasRemovedBg] = useState<boolean>(false);
 
   const handleChange = (field: keyof PlayerProfileDetails, value: any) => {
     setFormData(prev => ({ ...prev, [field]: value }));
   };
 
-  const handleImageUploadDirect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImageUploadDirect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const rawData = reader.result as string;
-        const img = new Image();
-        img.onload = () => {
-          const canvas = document.createElement('canvas');
-          const MAX_SIZE = 256;
-          let width = img.width;
-          let height = img.height;
-          if (width > height) {
-            if (width > MAX_SIZE) {
-              height = Math.round((height * MAX_SIZE) / width);
-              width = MAX_SIZE;
-            }
-          } else {
-            if (height > MAX_SIZE) {
-              width = Math.round((width * MAX_SIZE) / height);
-              height = MAX_SIZE;
-            }
-          }
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(img, 0, 0, width, height);
-            const compressed = canvas.toDataURL('image/jpeg', 0.75);
-            handleChange('photoUrl', compressed);
-          } else {
-            handleChange('photoUrl', rawData);
-          }
-        };
-        img.onerror = () => handleChange('photoUrl', rawData);
-        img.src = rawData;
-      };
-      reader.readAsDataURL(file);
+    if (!file) return;
+    setPhotoMsg(null);
+    setHasRemovedBg(false);
+    setIsProcessingPhoto(true);
+    try {
+      const result = await processUploadedImageFile(file, 320);
+      handleChange('photoUrl', result.url);
+      setOriginalPhotoUrl(result.url);
+      if (result.warning) {
+        setPhotoMsg(result.warning);
+      } else if (result.isGif) {
+        setPhotoMsg('GIF animado cargado correctamente.');
+      }
+    } catch (err: any) {
+      setPhotoMsg(err?.message || 'No se pudo cargar la imagen.');
+    } finally {
+      setIsProcessingPhoto(false);
+      e.target.value = '';
     }
+  };
+
+  const handleRemovePlayerBg = async (toleranceOverride?: number) => {
+    const sourceUrl = originalPhotoUrl || formData.photoUrl;
+    if (!sourceUrl) return;
+    setPhotoMsg(null);
+    setIsProcessingPhoto(true);
+    try {
+      const usedTolerance = typeof toleranceOverride === 'number' ? toleranceOverride : bgTolerance;
+      const result = await removeImageBackground(sourceUrl, usedTolerance, 360);
+      handleChange('photoUrl', result.url);
+      setHasRemovedBg(true);
+      if (result.alreadyTransparent) {
+        setPhotoMsg('Esta imagen ya tiene fondo transparente.');
+      } else if (isAnimatedGifDataUrl(sourceUrl)) {
+        setPhotoMsg('Fondo removido (imagen fija). Pulsa "Original" si quieres conservar el GIF animado.');
+      }
+    } catch (err: any) {
+      setPhotoMsg(err?.message || 'No se pudo quitar el fondo de la foto.');
+    } finally {
+      setIsProcessingPhoto(false);
+    }
+  };
+
+  const handleRestoreOriginalPhoto = () => {
+    if (!originalPhotoUrl) return;
+    handleChange('photoUrl', originalPhotoUrl);
+    setHasRemovedBg(false);
+    setPhotoMsg(null);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -126,12 +147,19 @@ export const ProfileEditor: React.FC<ProfileEditorProps> = ({ player, currentUse
               <div className="w-full md:w-1/3 flex flex-col items-center">
                 <div 
                   onClick={() => canEdit && setShowImageModal(true)}
-                  className={`w-32 h-32 sm:w-36 sm:h-36 rounded-2xl bg-black overflow-hidden shadow-2xl mb-4 border-2 border-white/20 relative group ${canEdit ? 'cursor-pointer hover:border-vnl-accent' : ''}`}
+                  className={`w-32 h-32 sm:w-36 sm:h-36 rounded-2xl overflow-hidden shadow-2xl mb-4 border-2 border-white/20 relative group ${canEdit ? 'cursor-pointer hover:border-vnl-accent' : ''}`}
+                  style={{
+                    backgroundImage:
+                      'linear-gradient(45deg, #1e293b 25%, transparent 25%), linear-gradient(-45deg, #1e293b 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #1e293b 75%), linear-gradient(-45deg, transparent 75%, #1e293b 75%)',
+                    backgroundSize: '14px 14px',
+                    backgroundPosition: '0 0, 0 7px, 7px -7px, -7px 0',
+                    backgroundColor: '#0f172a',
+                  }}
                 >
                   <img 
                     src={formData.photoUrl || DEFAULT_AVATAR} 
                     alt={name} 
-                    className="w-full h-full object-cover"
+                    className="w-full h-full object-contain"
                   />
                   {canEdit && (
                     <div className="absolute inset-0 bg-black/60 flex flex-col items-center justify-center opacity-0 group-hover:opacity-100 transition backdrop-blur-xs">
@@ -149,23 +177,72 @@ export const ProfileEditor: React.FC<ProfileEditorProps> = ({ player, currentUse
                       className="w-full py-2.5 px-3 rounded-xl bg-vnl-accent/20 hover:bg-vnl-accent/30 border border-vnl-accent/40 text-vnl-accent font-bold text-xs uppercase tracking-wider transition flex items-center justify-center gap-2 min-h-[44px]"
                     >
                       <span>📸</span>
-                      <span>Subir / Elegir Avatar</span>
+                      <span>Subir / Galería / GIF</span>
                     </button>
                     <div className="relative">
                       <input 
                         type="file" 
-                        accept="image/*"
+                        accept="image/*,.gif"
                         id="playerFileDirect"
                         className="hidden"
                         onChange={handleImageUploadDirect}
                       />
                       <label 
                         htmlFor="playerFileDirect"
-                        className="block w-full py-2 px-3 text-center rounded-xl bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white text-[10px] font-bold uppercase tracking-wider transition cursor-pointer border border-white/10"
+                        className="block w-full py-2 px-3 text-center rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white text-[10px] font-bold uppercase tracking-wider transition cursor-pointer border border-white/10"
                       >
-                        Subir desde archivo local
+                        {isProcessingPhoto ? 'Procesando...' : 'Imagen sola o GIF desde PC/Celular'}
                       </label>
                     </div>
+                    {formData.photoUrl && (
+                      <div className="space-y-1.5 pt-0.5">
+                        <div className="flex gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleRemovePlayerBg()}
+                            disabled={isProcessingPhoto}
+                            className="flex-1 py-2 px-2.5 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-400/40 text-indigo-200 text-[10px] font-black uppercase tracking-wider transition flex items-center justify-center gap-1 disabled:opacity-50"
+                          >
+                            <span>🪄</span>
+                            <span>Quitar fondo</span>
+                          </button>
+                          {hasRemovedBg && (
+                            <button
+                              type="button"
+                              onClick={handleRestoreOriginalPhoto}
+                              disabled={isProcessingPhoto}
+                              className="py-2 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 text-slate-200 text-[10px] font-black uppercase tracking-wider transition"
+                              title="Restaurar imagen original"
+                            >
+                              ↺
+                            </button>
+                          )}
+                        </div>
+                        {hasRemovedBg && (
+                          <div className="flex items-center gap-2 px-1">
+                            <span className="text-[9px] font-bold text-slate-400 uppercase shrink-0">
+                              Ajuste: {bgTolerance}
+                            </span>
+                            <input
+                              type="range"
+                              min={20}
+                              max={130}
+                              step={5}
+                              value={bgTolerance}
+                              onChange={(e) => setBgTolerance(Number(e.target.value))}
+                              onMouseUp={(e) => handleRemovePlayerBg(Number((e.target as HTMLInputElement).value))}
+                              onTouchEnd={(e) => handleRemovePlayerBg(Number((e.target as HTMLInputElement).value))}
+                              className="flex-1 accent-indigo-400 h-1.5 cursor-pointer"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {photoMsg && (
+                      <p className="text-[10px] text-amber-300 text-center leading-snug px-1">
+                        {photoMsg}
+                      </p>
+                    )}
                   </div>
                 ) : (
                   <div className="text-center mb-4">
@@ -405,10 +482,15 @@ export const ProfileEditor: React.FC<ProfileEditorProps> = ({ player, currentUse
       {/* Embedded Image Selector for Player Photo */}
       <ImageSelectorModal
         isOpen={showImageModal}
-        title="Foto / Avatar del Jugador"
+        title="Foto / GIF / Avatar del Jugador"
         currentImage={formData.photoUrl}
         targetType="player"
-        onSelectImage={(url) => handleChange('photoUrl', url)}
+        onSelectImage={(url) => {
+          handleChange('photoUrl', url);
+          setOriginalPhotoUrl(url);
+          setHasRemovedBg(false);
+          setPhotoMsg(null);
+        }}
         onClose={() => setShowImageModal(false)}
       />
     </>
