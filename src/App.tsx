@@ -22,7 +22,7 @@ import {
   Player, PlayerRole, MatchSet, RequestItem, User, MatchConfig,
   RouletteState
 } from './types';
-import { generateSmartFixture, generateBasicFixture, computeGroupSizes, formatGroupPreview, formatKnockoutPreview } from './services/geminiService';
+import { generateSmartFixture, generateBasicFixture, computeGroupSizes, formatGroupPreview, formatKnockoutPreview, redistributeFixtureDates } from './services/geminiService';
 import { downloadFixtureImage } from './utils/fixtureExport';
 import { 
   initCloud, syncData, pushData, loadConfig, checkForSyncLink, resetCloudData,
@@ -62,6 +62,13 @@ const getAssignedRole = (index: number): PlayerRole => {
 const DEFAULT_ADMIN: User = { id: 'admin', username: 'admin', password: '1234', role: 'ADMIN' };
 
 const DAYS_OF_WEEK = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo'];
+
+const toLocalDateInputString = (date: Date = new Date()): string => {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+};
 
 const parseFixtureDate = (dateStr?: string): Date => {
   if (!dateStr) return new Date();
@@ -172,7 +179,7 @@ export const App: React.FC = () => {
     teamBId: '',
     group: 'Grupo A',
     customGroup: '',
-    date: new Date().toISOString().split('T')[0],
+    date: toLocalDateInputString(),
     time: '',
   });
   const [selectedMvpPlayerId, setSelectedMvpPlayerId] = useState<string | null>(null);
@@ -202,8 +209,8 @@ export const App: React.FC = () => {
   const [isDownloadingFixture, setIsDownloadingFixture] = useState(false);
   const [newTourneyData, setNewTourneyData] = useState({
       name: '',
-      startDate: new Date().toISOString().split('T')[0],
-      endDate: new Date(Date.now() + 30*24*60*60*1000).toISOString().split('T')[0],
+      startDate: toLocalDateInputString(),
+      endDate: toLocalDateInputString(new Date(Date.now() + 30*24*60*60*1000)),
       logoUrl: '',
       secondaryLogoUrl: '',
       matchDays: [] as string[],
@@ -854,11 +861,15 @@ export const App: React.FC = () => {
         // Filter teams
         const tournamentTeams = registeredTeams.filter(t => selectedTeamIds.includes(t.id));
 
+        const normalizedStart = newTourneyData.startDate || toLocalDateInputString();
+        const rawEnd = newTourneyData.endDate || normalizedStart;
+        const normalizedEnd = rawEnd < normalizedStart ? normalizedStart : rawEnd;
+
         try {
             fixtureData = await generateSmartFixture(
                 tournamentTeams, 
-                newTourneyData.startDate, 
-                newTourneyData.endDate,
+                normalizedStart, 
+                normalizedEnd,
                 newTourneyData.matchDays,
                 { format: newTourneyData.format, knockout: newTourneyData.knockout }
             );
@@ -866,8 +877,8 @@ export const App: React.FC = () => {
             console.error("Smart Fixture Generation Failed, forcing basic fallback", e);
             fixtureData = generateBasicFixture(
                 tournamentTeams, 
-                newTourneyData.startDate, 
-                newTourneyData.endDate, 
+                normalizedStart, 
+                normalizedEnd, 
                 newTourneyData.matchDays,
                 { format: newTourneyData.format, knockout: newTourneyData.knockout }
             );
@@ -882,8 +893,8 @@ export const App: React.FC = () => {
               logoUrl: newTourneyData.logoUrl,
               secondaryLogoUrl: newTourneyData.secondaryLogoUrl || undefined,
               emphasisLogos: [newTourneyData.logoUrl, newTourneyData.secondaryLogoUrl].filter(Boolean),
-              startDate: newTourneyData.startDate,
-              endDate: newTourneyData.endDate,
+              startDate: normalizedStart,
+              endDate: normalizedEnd,
               teams: tournamentTeams,
               groups,
               format: newTourneyData.format,
@@ -907,8 +918,8 @@ export const App: React.FC = () => {
             
             setNewTourneyData({
                 name: '',
-                startDate: new Date().toISOString().split('T')[0],
-                endDate: new Date(Date.now() + 30*24*60*60*1000).toISOString().split('T')[0],
+                startDate: toLocalDateInputString(),
+                endDate: toLocalDateInputString(new Date(Date.now() + 30*24*60*60*1000)),
                 logoUrl: '',
                 secondaryLogoUrl: '',
                 matchDays: [],
@@ -1265,7 +1276,38 @@ export const App: React.FC = () => {
       setTvMode(true);
   };
 
-  const handleConfirmMatchEnd = (mvpPlayerId: string | null) => {
+  const findNextReadyFixture = (
+      fixturesList: NonNullable<Tournament['fixtures']>,
+      finishedMatchId: string,
+      teamsList: Team[]
+  ) => {
+      const isReady = (f: NonNullable<Tournament['fixtures']>[number]) =>
+        f.id !== finishedMatchId &&
+        f.status !== 'finished' &&
+        Boolean(f.teamAId && f.teamBId) &&
+        !f.teamAId.startsWith('PLACEHOLDER') &&
+        !f.teamBId.startsWith('PLACEHOLDER') &&
+        teamsList.some(t => t.id === f.teamAId) &&
+        teamsList.some(t => t.id === f.teamBId);
+
+      // Prefer any match already marked live
+      const alreadyLive = fixturesList.find(f => f.status === 'live' && isReady(f));
+      if (alreadyLive) return alreadyLive;
+
+      // Otherwise look after the current fixture index, then wrap around
+      const currentIdx = fixturesList.findIndex(f => f.id === finishedMatchId);
+      if (currentIdx >= 0) {
+          for (let i = currentIdx + 1; i < fixturesList.length; i++) {
+              if (isReady(fixturesList[i])) return fixturesList[i];
+          }
+          for (let i = 0; i < currentIdx; i++) {
+              if (isReady(fixturesList[i])) return fixturesList[i];
+          }
+      }
+      return fixturesList.find(isReady) || null;
+  };
+
+  const handleConfirmMatchEnd = (mvpPlayerId: string | null, goToNextLive: boolean = true) => {
       if (!liveMatch || !activeTournament) return;
       
       const { sets, winsA, winsB, resultString } = computeFinalMatchSummary(liveMatch);
@@ -1359,7 +1401,67 @@ export const App: React.FC = () => {
       // Only update teams belonging to this tournament (never re-add removed teams!)
       const updatedTournamentTeams = applyPlayerStatsToTeams(activeTournament.teams || []);
 
-      // Perform ATOMIC update to tournament: Fixtures AND Tournament Teams
+      // Check for the next ready match so we can seamlessly continue live
+      const nextFixture = goToNextLive
+        ? findNextReadyFixture(updatedFixtures, liveMatch.matchId, updatedTournamentTeams)
+        : null;
+
+      if (nextFixture) {
+          const nextTeamA = updatedTournamentTeams.find(t => t.id === nextFixture.teamAId);
+          const nextTeamB = updatedTournamentTeams.find(t => t.id === nextFixture.teamBId);
+          if (nextTeamA && nextTeamB) {
+              const fixturesWithNextLive = updatedFixtures.map(f =>
+                f.id === nextFixture.id ? { ...f, status: 'live' as const } : f
+              );
+
+              // Atomic update: mark current finished, advance bracket, save MVP/stats, mark next live
+              updateActiveTournament({
+                fixtures: fixturesWithNextLive,
+                teams: updatedTournamentTeams
+              });
+
+              const initialSet: MatchSet = { scoreA: 0, scoreB: 0, history: [], durationMinutes: 0 };
+              const rotationA = (nextTeamA.players || []).slice(0, 6);
+              const rotationB = (nextTeamB.players || []).slice(0, 6);
+              const prevTv = liveMatch.tvSettings || { style: 'horizontal' as const };
+
+              updateLiveMatch({
+                matchId: nextFixture.id,
+                config: liveMatch.config || matchConfig,
+                status: 'warmup',
+                currentSet: 1,
+                sets: [initialSet],
+                rotationA,
+                rotationB,
+                benchA: (nextTeamA.players || []).filter(p => !rotationA.find(r => r.id === p.id)),
+                benchB: (nextTeamB.players || []).filter(p => !rotationB.find(r => r.id === p.id)),
+                servingTeamId: nextTeamA.id,
+                scoreA: 0,
+                scoreB: 0,
+                timeoutsA: 0,
+                timeoutsB: 0,
+                substitutionsA: 0,
+                substitutionsB: 0,
+                requests: [],
+                tvSettings: {
+                  ...prevTv,
+                  halftimeActive: false,
+                  showDigitalScoreboard: false,
+                  mvpAward: undefined,
+                },
+              });
+
+              setSelectedMvpPlayerId(null);
+              setShowMvpModal(false);
+              setShowBracket(false);
+              setSwapSides(false);
+              setCurrentView('match');
+              setTvMode(true);
+              return;
+          }
+      }
+
+      // No more ready matches (or user explicitly chose Fixture): finalize and go to Fixture
       updateActiveTournament({ 
           fixtures: updatedFixtures,
           teams: updatedTournamentTeams
@@ -1781,14 +1883,21 @@ export const App: React.FC = () => {
 
       setLoading(true);
 
+      const normalizedStart = editTourneyData.startDate || activeTournament.startDate;
+      const rawEnd = editTourneyData.endDate || normalizedStart;
+      const normalizedEnd = rawEnd < normalizedStart ? normalizedStart : rawEnd;
+      const datesChanged =
+        normalizedStart !== activeTournament.startDate ||
+        normalizedEnd !== activeTournament.endDate;
+
       let newFixtureData = { groups: activeTournament.groups, fixtures: activeTournament.fixtures };
       
       if (structureChanged) {
           try {
             newFixtureData = await generateSmartFixture(
                 activeTournament.teams,
-                editTourneyData.startDate,
-                editTourneyData.endDate,
+                normalizedStart,
+                normalizedEnd,
                 editTourneyData.matchDays,
                 { format: editTourneyData.format, knockout: editTourneyData.knockout }
             );
@@ -1796,31 +1905,37 @@ export const App: React.FC = () => {
              console.error("Failed to regenerate fixture", e);
              newFixtureData = generateBasicFixture(
                 activeTournament.teams,
-                editTourneyData.startDate,
-                editTourneyData.endDate,
+                normalizedStart,
+                normalizedEnd,
                 editTourneyData.matchDays,
                 { format: editTourneyData.format, knockout: editTourneyData.knockout }
              );
           }
       }
 
+      const nextFixtures = structureChanged
+        ? newFixtureData.fixtures.map((f, i) => ({
+            ...f,
+            id: `${activeTournament.id}_fix_${Date.now()}_${i}`,
+            status: 'scheduled' as const
+          }))
+        : datesChanged
+          ? redistributeFixtureDates(activeTournament.fixtures || [], normalizedStart, normalizedEnd, editTourneyData.matchDays)
+          : activeTournament.fixtures;
+
       const updatedTournament: Tournament = {
           ...activeTournament,
           name: editTourneyData.name,
-          startDate: editTourneyData.startDate,
-          endDate: editTourneyData.endDate,
+          startDate: normalizedStart,
+          endDate: normalizedEnd,
           logoUrl: editTourneyData.logoUrl,
           secondaryLogoUrl: editTourneyData.secondaryLogoUrl || undefined,
           emphasisLogos: [editTourneyData.logoUrl, editTourneyData.secondaryLogoUrl].filter(Boolean),
           format: editTourneyData.format,
           knockout: editTourneyData.knockout,
-          // Only update groups/fixtures if structure changed, otherwise keep existing
+          // Only update groups if structure changed; remap dates when only Inicio/Fin changed
           groups: structureChanged ? newFixtureData.groups : activeTournament.groups,
-          fixtures: structureChanged ? newFixtureData.fixtures.map((f, i) => ({
-              ...f,
-              id: `${activeTournament.id}_fix_${Date.now()}_${i}`,
-              status: 'scheduled'
-          })) : activeTournament.fixtures
+          fixtures: nextFixtures
       };
 
       const updatedList = tournaments.map(t => t.id === updatedTournament.id ? updatedTournament : t);
@@ -1828,9 +1943,7 @@ export const App: React.FC = () => {
       setActiveTournamentId(updatedTournament.id); // Refresh active
       if (structureChanged) {
         setFixtureGroupFilter('ALL');
-        if (editTourneyData.format === 'GROUPS') {
-          setShowBracket(false);
-        }
+        setShowBracket(editTourneyData.format === 'KNOCKOUT');
       }
       pushData('tournaments', updatedList);
       
@@ -1888,17 +2001,27 @@ export const App: React.FC = () => {
     });
   };
 
-  const handleRunRandomFixtureDraw = (targetFormat: 'GROUPS' | 'LEAGUE' | 'KNOCKOUT') => {
+  const handleRunRandomFixtureDraw = (
+    targetFormat: 'GROUPS' | 'LEAGUE' | 'KNOCKOUT',
+    overrideStartDate?: string,
+    overrideEndDate?: string,
+    overrideMatchDays: string[] = []
+  ) => {
     if (!activeTournament || activeTournament.teams.length < 2) return;
+    const normalizedStart = overrideStartDate || activeTournament.startDate || toLocalDateInputString();
+    const rawEnd = overrideEndDate || activeTournament.endDate || normalizedStart;
+    const normalizedEnd = rawEnd < normalizedStart ? normalizedStart : rawEnd;
     const newData = generateBasicFixture(
       activeTournament.teams,
-      activeTournament.startDate,
-      activeTournament.endDate,
-      [],
+      normalizedStart,
+      normalizedEnd,
+      overrideMatchDays,
       { format: targetFormat, knockout: activeTournament.knockout || 'SEMIS' }
     );
     const updatedTournament: Tournament = {
       ...activeTournament,
+      startDate: normalizedStart,
+      endDate: normalizedEnd,
       format: targetFormat,
       knockout: activeTournament.knockout || 'SEMIS',
       groups: newData.groups,
@@ -1938,7 +2061,7 @@ export const App: React.FC = () => {
     const finalGroup = (group === '__CUSTOM__' ? customGroup.trim() : group.trim()) || 'Fase Única';
     const newFix = {
       id: `${activeTournament.id}_man_${Date.now()}`,
-      date: date || new Date().toISOString().split('T')[0],
+      date: date || activeTournament.startDate || toLocalDateInputString(),
       time: time.trim() || undefined,
       teamAId,
       teamBId,
@@ -2665,7 +2788,7 @@ export const App: React.FC = () => {
             onRequestSub={initiateSubRequest}
             onModifyRotation={initiateRotationCheck}
             onSetServe={handleSetServe}
-            onFinishFromMvp={canControlMatch ? (mvpId) => handleConfirmMatchEnd(mvpId) : undefined}
+            onFinishFromMvp={canControlMatch ? (mvpId) => handleConfirmMatchEnd(mvpId, true) : undefined}
           />
 
           {/* Substitution Modal (TV Mode) */}
@@ -2784,7 +2907,7 @@ export const App: React.FC = () => {
                                   <h3 className="text-lg sm:text-xl font-black text-white uppercase italic tracking-tight truncate">{t.name}</h3>
                                   <p className="text-xs text-slate-400 font-bold uppercase mt-1">{t.teams.length} Equipos • {t.fixtures?.length || 0} Partidos</p>
                                   <div className="mt-4 flex justify-between items-center">
-                                      <span className="text-[10px] bg-white/10 px-2 py-1 rounded text-slate-300">{new Date(t.startDate).toLocaleDateString()}</span>
+                                      <span className="text-[10px] bg-white/10 px-2 py-1 rounded text-slate-300">{parseFixtureDate(t.startDate).toLocaleDateString()}</span>
                                       <span className="text-vnl-accent text-xs font-bold uppercase tracking-widest group-hover:translate-x-1 transition">Ver Panel →</span>
                                   </div>
                               </div>
@@ -4760,7 +4883,7 @@ export const App: React.FC = () => {
                     <span className={winsB > winsA ? 'text-amber-300' : 'text-slate-300'}>{teamB?.name || 'Equipo B'}</span>
                   </div>
                   <p className="text-slate-400 text-xs uppercase tracking-widest">
-                    1) Selecciona al jugador MVP · 2) Muéstralo en pantalla o finaliza e ir al fixture
+                    1) Selecciona al jugador MVP · 2) Muéstralo en pantalla o pasa al en vivo del siguiente partido
                   </p>
                 </div>
 
@@ -4780,17 +4903,26 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleConfirmMatchEnd(selectedMvpPlayerId)}
+                    onClick={() => handleConfirmMatchEnd(selectedMvpPlayerId, true)}
                     className="px-5 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs uppercase tracking-wider shadow-[0_0_20px_rgba(16,185,129,0.35)] transition min-h-[46px]"
                   >
-                    ✅ Finalizar e Ir al Fixture
+                    {findNextReadyFixture(activeTournament.fixtures || [], liveMatch.matchId, activeTournament.teams || [])
+                      ? '▶️ Finalizar · Siguiente En Vivo'
+                      : '✅ Finalizar e Ir al Fixture'}
                   </button>
                 </div>
 
-                <div className="flex justify-center gap-6">
+                <div className="flex flex-wrap justify-center gap-6">
                   <button
                     type="button"
-                    onClick={() => handleConfirmMatchEnd(null)}
+                    onClick={() => handleConfirmMatchEnd(selectedMvpPlayerId, false)}
+                    className="text-slate-300 text-xs font-bold uppercase tracking-widest hover:text-white transition"
+                  >
+                    Solo ir al Fixture
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmMatchEnd(null, true)}
                     className="text-slate-400 text-xs font-bold uppercase tracking-widest hover:text-white transition"
                   >
                     Finalizar sin MVP
@@ -4973,7 +5105,12 @@ export const App: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => {
-                            handleRunRandomFixtureDraw(editTourneyData.format);
+                            handleRunRandomFixtureDraw(
+                              editTourneyData.format,
+                              editTourneyData.startDate,
+                              editTourneyData.endDate,
+                              editTourneyData.matchDays
+                            );
                             setShowEditTourneyModal(false);
                           }}
                           disabled={loading || (activeTournament?.teams.length || 0) < 2}

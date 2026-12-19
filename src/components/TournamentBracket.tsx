@@ -36,6 +36,16 @@ const drawRoundedRect = (
   ctx.closePath();
 };
 
+const parseFixtureDate = (dateStr?: string): Date => {
+  if (!dateStr) return new Date();
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateStr);
+  if (match) {
+    return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  }
+  const parsed = new Date(dateStr);
+  return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+};
+
 export const TournamentBracket: React.FC<BracketProps> = ({ tournament, resolveTeam }) => {
   const [isDownloading, setIsDownloading] = useState(false);
 
@@ -167,7 +177,7 @@ export const TournamentBracket: React.FC<BracketProps> = ({ tournament, resolveT
       ctx.textAlign = 'right';
       ctx.fillStyle = '#94a3b8';
       ctx.font = '600 18px sans-serif';
-      const dateSpan = `${new Date(tournament.startDate).toLocaleDateString('es-ES')} · ${new Date(tournament.endDate).toLocaleDateString('es-ES')}`;
+      const dateSpan = `${parseFixtureDate(tournament.startDate).toLocaleDateString('es-ES')} · ${parseFixtureDate(tournament.endDate).toLocaleDateString('es-ES')}`;
       ctx.fillText(dateSpan, width - 72, 88);
 
       // Divider
@@ -259,7 +269,7 @@ export const TournamentBracket: React.FC<BracketProps> = ({ tournament, resolveT
             ctx.textAlign = 'right';
             ctx.fillStyle = '#94a3b8';
             ctx.font = '600 12px sans-serif';
-            const datePart = match?.date ? new Date(match.date).toLocaleDateString('es-ES') : '';
+            const datePart = match?.date ? parseFixtureDate(match.date).toLocaleDateString('es-ES') : '';
             const timePart = match?.time ? ` ${match.time}` : '';
             ctx.fillText(`${datePart}${timePart}`.trim(), x + w - 18, y + 22);
           }
@@ -490,7 +500,7 @@ export const TournamentBracket: React.FC<BracketProps> = ({ tournament, resolveT
                 'Finalizado'
               ) : match?.date || match?.time ? (
                 <>
-                  {match?.date ? new Date(match.date).toLocaleDateString('es-ES', { day: '2-digit', month: 'short' }) : ''}
+                  {match?.date ? parseFixtureDate(match.date).toLocaleDateString('es-ES', { day: '2-digit', month: 'short' }) : ''}
                   {match?.time ? <span className="ml-1.5 text-amber-300 font-bold">{match.time}</span> : null}
                 </>
               ) : (
@@ -590,8 +600,8 @@ export const TournamentBracket: React.FC<BracketProps> = ({ tournament, resolveT
             <div className="flex items-center gap-2 text-xs text-slate-400 mt-0.5">
               <Calendar className="w-3.5 h-3.5 text-slate-500 shrink-0" />
               <span className="tabular-nums">
-                {new Date(tournament.startDate).toLocaleDateString('es-ES')} –{' '}
-                {new Date(tournament.endDate).toLocaleDateString('es-ES')}
+                {parseFixtureDate(tournament.startDate).toLocaleDateString('es-ES')} –{' '}
+                {parseFixtureDate(tournament.endDate).toLocaleDateString('es-ES')}
               </span>
             </div>
           </div>

@@ -78,6 +78,88 @@ export const formatKnockoutPreview = (totalTeams: number): string => {
   return `${totalTeams} equipos → Octavos + Cuartos + Semifinales + 3er Puesto + Gran Final${byes > 0 ? ` (${byes} pase${byes > 1 ? 's' : ''} directo${byes > 1 ? 's' : ''})` : ''}`;
 };
 
+const getLocalDateIso = (date: Date = new Date()): string => {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+};
+
+const parseStrictIsoDate = (dateStr?: string): { y: number; m: number; d: number } | null => {
+  if (!dateStr) return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateStr.trim());
+  if (!match) return null;
+  return { y: Number(match[1]), m: Number(match[2]), d: Number(match[3]) };
+};
+
+export const buildAvailableDates = (
+  startDate: string,
+  endDate: string,
+  matchDays: string[] = []
+): string[] => {
+  const startParts = parseStrictIsoDate(startDate);
+  const endParts = parseStrictIsoDate(endDate);
+  const fallbackStart = startParts ? new Date(Date.UTC(startParts.y, startParts.m - 1, startParts.d)) : (() => {
+    const now = new Date();
+    return new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+  })();
+  let fallbackEnd = endParts ? new Date(Date.UTC(endParts.y, endParts.m - 1, endParts.d)) : new Date(fallbackStart);
+  if (fallbackEnd < fallbackStart) fallbackEnd = new Date(fallbackStart);
+
+  const dayMap: Record<string, number> = {
+    'Domingo': 0, 'Lunes': 1, 'Martes': 2, 'Miércoles': 3, 'Jueves': 4, 'Viernes': 5, 'Sábado': 6
+  };
+  const allowedDayIndices = matchDays.length > 0
+    ? matchDays.map(d => dayMap[d]).filter(d => d !== undefined)
+    : null;
+
+  const dates: string[] = [];
+  const current = new Date(fallbackStart);
+  let safetyCounter = 0;
+  while (current <= fallbackEnd && safetyCounter < 365) {
+    const dayIndex = current.getUTCDay();
+    if (!allowedDayIndices || allowedDayIndices.length === 0 || allowedDayIndices.includes(dayIndex)) {
+      const y = current.getUTCFullYear();
+      const m = String(current.getUTCMonth() + 1).padStart(2, '0');
+      const d = String(current.getUTCDate()).padStart(2, '0');
+      dates.push(`${y}-${m}-${d}`);
+    }
+    current.setUTCDate(current.getUTCDate() + 1);
+    safetyCounter++;
+  }
+
+  if (dates.length === 0) {
+    const y = fallbackStart.getUTCFullYear();
+    const m = String(fallbackStart.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(fallbackStart.getUTCDate()).padStart(2, '0');
+    dates.push(`${y}-${m}-${d}`);
+  }
+  return dates;
+};
+
+export const redistributeFixtureDates = <T extends { date: string }>(
+  fixtures: T[],
+  startDate: string,
+  endDate: string,
+  matchDays: string[] = []
+): T[] => {
+  const validDates = buildAvailableDates(startDate, endDate, matchDays);
+  if (fixtures.length === 0 || validDates.length === 0) return fixtures;
+  if (validDates.length === 1) {
+    return fixtures.map((f) => ({ ...f, date: validDates[0] }));
+  }
+  const uniqueOldDates = Array.from(new Set(fixtures.map((f) => f.date))).sort();
+  if (uniqueOldDates.length <= 1) {
+    return fixtures.map((f) => ({ ...f, date: validDates[0] }));
+  }
+  return fixtures.map((f) => {
+    const oldIdx = uniqueOldDates.indexOf(f.date);
+    const ratio = oldIdx / Math.max(1, uniqueOldDates.length - 1);
+    const targetIdx = Math.min(validDates.length - 1, Math.max(0, Math.round(ratio * (validDates.length - 1))));
+    return { ...f, date: validDates[targetIdx] };
+  });
+};
+
 export const generateSmartFixture = async (
   teams: Team[],
   startDate: string,
@@ -197,13 +279,25 @@ export const generateSmartFixture = async (
                 });
             }
 
-            // Safety check for fixtures
-            const fixtures = Array.isArray(data.fixtures) ? data.fixtures : [];
+            // Safety check for fixtures and clamp AI dates strictly within [startDate, endDate]
+            const rawFixtures = Array.isArray(data.fixtures) ? data.fixtures : [];
 
-            if (fixtures.length === 0) {
+            if (rawFixtures.length === 0) {
                 console.warn("AI returned empty fixtures, using fallback");
                 return generateBasicFixture(teams, startDate, endDate, matchDays, config);
             }
+
+            const validDates = buildAvailableDates(startDate, endDate, matchDays);
+            const validDateSet = new Set(validDates);
+            const fixtures = rawFixtures.map((f: any, idx: number) => {
+                const candidate = typeof f.date === 'string' ? f.date.slice(0, 10) : '';
+                return {
+                    ...f,
+                    date: validDateSet.has(candidate)
+                        ? candidate
+                        : validDates[idx % validDates.length]
+                };
+            });
 
             return { groups: groupsMap, fixtures };
 
@@ -252,42 +346,8 @@ export const generateBasicFixture = (
   const groups: Record<string, string[]> = {};
   const fixtures: any[] = [];
   
-  // 1. Calculate available dates correctly using UTC to avoid timezone shifts
-  const dates: string[] = [];
-  // Ensure valid date objects
-  // Parse YYYY-MM-DD strings as UTC midnight to avoid timezone shifts
-  const parseDate = (d: string) => {
-      if (!d) return new Date();
-      const [y, m, day] = d.split('-').map(Number);
-      return new Date(Date.UTC(y, m - 1, day));
-  };
-
-  const start = parseDate(startDate);
-  const end = parseDate(endDate);
-  
-  // Mapping Spanish days to JS getUTCDay() (0=Sunday, 1=Monday...)
-  const dayMap: Record<string, number> = {
-      'Domingo': 0, 'Lunes': 1, 'Martes': 2, 'Miércoles': 3, 'Jueves': 4, 'Viernes': 5, 'Sábado': 6
-  };
-  
-  const allowedDayIndices = matchDays.length > 0 ? matchDays.map(d => dayMap[d]).filter(d => d !== undefined) : null;
-
-  let current = new Date(start);
-  let safetyCounter = 0;
-  
-  // Iterate dates (Safe loop limit 365 days)
-  while (current <= end && safetyCounter < 365) {
-      const dayIndex = current.getUTCDay();
-      // If no allowed days specified, allow all. Otherwise check filter.
-      if (!allowedDayIndices || allowedDayIndices.length === 0 || allowedDayIndices.includes(dayIndex)) {
-          dates.push(current.toISOString().split('T')[0]);
-      }
-      current.setUTCDate(current.getUTCDate() + 1);
-      safetyCounter++;
-  }
-  
-  // If no matching dates found (e.g. range too short or no match), fallback to start date to ensure fixture isn't empty
-  if (dates.length === 0) dates.push(startDate);
+  // 1. Calculate available dates strictly from YYYY-MM-DD (no timezone shifts)
+  const dates = buildAvailableDates(startDate || getLocalDateIso(), endDate || startDate || getLocalDateIso(), matchDays);
 
   // 2. Generate Randomized Matches
   if ((config.format === 'KNOCKOUT' || config.format === 'KNOCKOUT_4') && teams.length >= 2) {
