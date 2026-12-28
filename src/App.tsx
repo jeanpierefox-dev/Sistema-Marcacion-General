@@ -19,16 +19,14 @@ import { StreamGuideModal } from './components/StreamGuideModal';
 import { ImageSelectorModal } from './components/ImageSelectorModal';
 import { 
   Tournament, Team, LiveMatchState, 
-  Player, PlayerRole, MatchSet, RequestItem, User, MatchConfig,
-  RouletteState
+  Player, PlayerRole, MatchSet, RequestItem, User, MatchConfig
 } from './types';
 import { generateSmartFixture, generateBasicFixture, computeGroupSizes, formatGroupPreview, formatKnockoutPreview, redistributeFixtureDates } from './services/geminiService';
 import { downloadFixtureImage } from './utils/fixtureExport';
 import { 
   initCloud, syncData, pushData, loadConfig, checkForSyncLink, resetCloudData,
   sanitizeSyncCode, extractSyncCodeFromUrl, isHttpUrl, getShareableOrigins,
-  generateShortSyncCode,
-  publishRouletteSync, subscribeRouletteSync, fetchExternalRouletteData
+  generateShortSyncCode
 } from './services/cloud';
 
 // --- HELPERS ---
@@ -96,40 +94,75 @@ const isKnockoutGroupName = (groupName?: string): boolean => {
 
 export const App: React.FC = () => {
   // --- STATE ---
-  const [currentUser, setCurrentUser] = useState<User | null>(null);
-  
-  // Check for 'view', 'var', or 'ruleta' params in URL on mount
+  const [vmixMode] = useState<'none' | 'overlay' | 'control'>(() => {
+    if (typeof window === 'undefined') return 'none';
+    const params = new URLSearchParams(window.location.search);
+    const vmixParam = (params.get('vmix') || '').toLowerCase();
+    if (vmixParam === 'overlay' || params.get('overlay') === '1' || Boolean(params.get('view'))) {
+      return 'overlay';
+    }
+    if (vmixParam === 'control' || params.get('control') === '1') {
+      return 'control';
+    }
+    return 'none';
+  });
+  const [vmixChroma] = useState<'none' | 'green' | 'magenta' | 'blue'>(() => {
+    if (typeof window === 'undefined') return 'none';
+    const params = new URLSearchParams(window.location.search);
+    const c = (params.get('chroma') || '').toLowerCase();
+    if (c === 'green' || c === 'magenta' || c === 'blue' || c === 'none') return c;
+    return 'none';
+  });
+  const [vmixOrientation] = useState<'auto' | 'horizontal' | 'vertical'>(() => {
+    if (typeof window === 'undefined') return 'auto';
+    const params = new URLSearchParams(window.location.search);
+    const o = (params.get('orientation') || '').toLowerCase();
+    if (o === 'vertical' || o === 'horizontal') return o;
+    return 'auto';
+  });
+  const vmixControlAutoOpenedRef = useRef(false);
+
+  const [currentUser, setCurrentUser] = useState<User | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    const vmixParam = (params.get('vmix') || '').toLowerCase();
+    const isAutoViewer =
+      vmixParam === 'overlay' ||
+      params.get('overlay') === '1' ||
+      Boolean(params.get('view'));
+    if (isAutoViewer) {
+      return { id: 'guest-' + Date.now(), username: 'Espectador', role: 'VIEWER' };
+    }
+    return null;
+  });
+
+  // Apply true alpha transparency class on <html> for vMix/OBS Web Browser overlays
+  useEffect(() => {
+    if (vmixMode === 'overlay' && vmixChroma === 'none') {
+      document.documentElement.classList.add('vmix-overlay');
+      return () => {
+        document.documentElement.classList.remove('vmix-overlay');
+      };
+    }
+    document.documentElement.classList.remove('vmix-overlay');
+    return undefined;
+  }, [vmixMode, vmixChroma]);
+
+  // Ensure cloud sync initializes immediately for auto-viewer vMix overlays
+  useEffect(() => {
+    if (vmixMode !== 'overlay') return;
+    const saved = loadConfig();
+    if (saved?.config) {
+      initCloud(saved.config, saved.organizationId || '');
+    }
+  }, [vmixMode]);
+
+  // Check for 'var' param in URL on mount
   useEffect(() => {
       const params = new URLSearchParams(window.location.search);
-      const hashStr = window.location.hash || '';
-      const viewMatchId = params.get('view');
-      if (viewMatchId) {
-          // Create a temporary guest viewer user
-          const guestUser: User = { id: 'guest-' + Date.now(), username: 'Espectador', role: 'VIEWER' };
-          setCurrentUser(guestUser);
-      }
       const varParam = params.get('var') || params.get('var_code') || params.get('transmitter');
       if (varParam) {
           setIsTransmitterMode(true);
-      }
-      const hashRuleta = hashStr.match(/(?:ruleta|roulette)=([^&]+)/i)?.[1] || '';
-      const hashGeneric = hashStr.match(/(?:^#|&)(?:sync|code)=([^&]+)/i)?.[1] || '';
-
-      const rawRuleta = params.get('ruleta') || params.get('roulette') || hashRuleta;
-      const rawGeneric = params.get('sync') || params.get('code') || hashGeneric;
-
-      if (rawRuleta) {
-          const clean = extractSyncCodeFromUrl(rawRuleta) || sanitizeSyncCode(rawRuleta);
-          if (clean) {
-              setSyncedRouletteViewCode(clean);
-              setRouletteCodeInput(clean);
-          }
-      } else if (rawGeneric) {
-          const clean = extractSyncCodeFromUrl(rawGeneric) || sanitizeSyncCode(rawGeneric);
-          if (clean && clean.startsWith('RUL-')) {
-              setSyncedRouletteViewCode(clean);
-              setRouletteCodeInput(clean);
-          }
       }
   }, []);
 
@@ -167,6 +200,7 @@ export const App: React.FC = () => {
   const [tvMode, setTvMode] = useState(false);
   const [isTransmitterMode, setIsTransmitterMode] = useState(false);
   const [showChallengesPanel, setShowChallengesPanel] = useState(false);
+  const [showMatchupPanel, setShowMatchupPanel] = useState(false);
   const [showHighlightPicker, setShowHighlightPicker] = useState(false);
   const [showBracket, setShowBracket] = useState(false);
   const [fixtureGroupFilter, setFixtureGroupFilter] = useState<string>('ALL');
@@ -226,26 +260,6 @@ export const App: React.FC = () => {
   const [refereeRotationTab, setRefereeRotationTab] = useState<'both' | 'teamA' | 'teamB'>('both');
   const [refereePreviewMatch, setRefereePreviewMatch] = useState<{ teamA: Team; teamB: Team; rotationA: Player[]; rotationB: Player[]; servingTeamId?: string } | null>(null);
   const [mobileMatchTab, setMobileMatchTab] = useState<'scoring' | 'tv' | 'courts'>('scoring');
-  const [showRouletteModal, setShowRouletteModal] = useState(false);
-  const [showRouletteCrop, setShowRouletteCrop] = useState(false);
-  const [syncedRouletteViewCode, setSyncedRouletteViewCode] = useState<string | null>(null);
-  const [syncedRoulettePayload, setSyncedRoulettePayload] = useState<RouletteState | null>(null);
-  const [rouletteCodeInput, setRouletteCodeInput] = useState('');
-  const [rouletteImageInput, setRouletteImageInput] = useState('');
-  const [roulettePersonInput, setRoulettePersonInput] = useState('');
-  const [rouletteSyncStatus, setRouletteSyncStatus] = useState<'idle' | 'listening' | 'synced'>('idle');
-  const [rouletteConnectError, setRouletteConnectError] = useState<string | null>(null);
-  const [rouletteLoadingLink, setRouletteLoadingLink] = useState(false);
-
-  useEffect(() => {
-      if (showRouletteModal) {
-          setRouletteConnectError(null);
-          const cur = liveMatch?.tvSettings?.roulette;
-          if (!rouletteCodeInput.trim() && (cur?.externalUrl || cur?.syncCode)) {
-              setRouletteCodeInput(cur?.externalUrl || cur?.syncCode || '');
-          }
-      }
-  }, [showRouletteModal]);
   const [showCloudConfig, setShowCloudConfig] = useState(false);
   const [isCloudConnected, setIsCloudConnected] = useState(false);
 
@@ -428,268 +442,22 @@ export const App: React.FC = () => {
                   if (Array.isArray(parsed)) pool = parsed;
               }
           } catch {}
-          let resolvedTvSettings = val.tvSettings;
-          if (resolvedTvSettings?.roulette) {
-              let pref: { isVisibleOnTV: boolean; at: number } | null = null;
-              try {
-                  const rawPref = localStorage.getItem('vnl_roulette_tv_pref');
-                  if (rawPref) pref = JSON.parse(rawPref);
-              } catch {}
-              const curR = resolvedTvSettings.roulette;
-              const remoteTs = Number(curR.updatedAt || 0);
-              let resolvedVisible = Boolean(curR.isVisibleOnTV && curR.explicitlyActivatedAt);
-              if (pref && (!remoteTs || pref.at >= remoteTs)) {
-                  resolvedVisible = Boolean(pref.isVisibleOnTV);
-              }
-              resolvedTvSettings = {
-                  ...resolvedTvSettings,
-                  roulette: {
-                      ...curR,
-                      isVisibleOnTV: resolvedVisible,
-                  },
-              };
-          }
           const nextState: LiveMatchState = {
               ...val,
-              ...(resolvedTvSettings ? { tvSettings: resolvedTvSettings } : {}),
               rotationA: hydratePlayersFromPool(normalizeArray<Player>(val.rotationA), pool),
               rotationB: hydratePlayersFromPool(normalizeArray<Player>(val.rotationB), pool),
               benchA: hydratePlayersFromPool(normalizeArray<Player>(val.benchA), pool),
               benchB: hydratePlayersFromPool(normalizeArray<Player>(val.benchB), pool),
               sets: normalizeArray<MatchSet>(val.sets),
           };
+          if (typeof val.tvSettings?.swapSides === 'boolean') {
+              setSwapSides(val.tvSettings.swapSides);
+          }
           liveMatchRef.current = nextState;
           setLiveMatch(nextState);
       });
       return () => { unsubUsers(); unsubTeams(); unsubTourneys(); unsubLive(); };
   }, [isCloudConnected]);
-
-  // --- STANDALONE SYNCED ROULETTE SUBSCRIBER ---
-  useEffect(() => {
-      if (!syncedRouletteViewCode) {
-          setSyncedRoulettePayload(null);
-          return;
-      }
-      const unsub = subscribeRouletteSync<RouletteState>(syncedRouletteViewCode, (data) => {
-          if (data) setSyncedRoulettePayload(data);
-      });
-      return () => unsub();
-  }, [syncedRouletteViewCode]);
-
-  // --- EXTERNAL ROULETTE SYNC SUBSCRIBER ---
-  const areRoulettesEqual = (a?: RouletteState, b?: RouletteState): boolean => {
-      if (a === b) return true;
-      if (!a || !b) return false;
-      return (
-          (a.syncCode ?? null) === (b.syncCode ?? null) &&
-          (a.externalUrl ?? null) === (b.externalUrl ?? null) &&
-          (a.imageUrl ?? null) === (b.imageUrl ?? null) &&
-          Boolean(a.frameAllowed) === Boolean(b.frameAllowed) &&
-          (a.displayMode ?? null) === (b.displayMode ?? null) &&
-          Boolean(a.isVisibleOnTV) === Boolean(b.isVisibleOnTV) &&
-          (a.explicitlyActivatedAt ?? null) === (b.explicitlyActivatedAt ?? null) &&
-          (a.title ?? '') === (b.title ?? '') &&
-          (a.selectedPerson ?? null) === (b.selectedPerson ?? null) &&
-          (a.selectedStatus ?? null) === (b.selectedStatus ?? null) &&
-          (a.bannerPosition ?? 'bottom') === (b.bannerPosition ?? 'bottom') &&
-          (a.cropTop ?? 0) === (b.cropTop ?? 0) &&
-          (a.cropBottom ?? 0) === (b.cropBottom ?? 0) &&
-          (a.zoom ?? 1) === (b.zoom ?? 1) &&
-          Boolean(a.isSpinning) === Boolean(b.isSpinning) &&
-          (a.targetIndex ?? null) === (b.targetIndex ?? null) &&
-          (a.rotationDeg ?? 0) === (b.rotationDeg ?? 0) &&
-          (a.winner ?? null) === (b.winner ?? null) &&
-          (a.spinTrigger ?? 0) === (b.spinTrigger ?? 0) &&
-          JSON.stringify(a.eliminated || []) === JSON.stringify(b.eliminated || []) &&
-          JSON.stringify(a.items || []) === JSON.stringify(b.items || [])
-      );
-  };
-
-  const activeRouletteSyncCode = liveMatch?.tvSettings?.roulette?.syncCode || '';
-  useEffect(() => {
-      if (!activeRouletteSyncCode) {
-          setRouletteSyncStatus('idle');
-          return;
-      }
-      setRouletteSyncStatus('listening');
-      const unsub = subscribeRouletteSync<any>(activeRouletteSyncCode, (remote) => {
-          if (!remote) return;
-          setRouletteSyncStatus('synced');
-          const prev = liveMatchRef.current;
-          if (!prev) return;
-
-          const parsedItems: string[] = Array.isArray(remote.items)
-              ? remote.items.map((x: any) => (typeof x === 'string' ? x : x?.label || x?.name || String(x))).filter(Boolean)
-              : Array.isArray(remote.options)
-                  ? remote.options.map((x: any) => (typeof x === 'string' ? x : x?.label || x?.name || String(x))).filter(Boolean)
-                  : [];
-
-          const cur = prev.tvSettings?.roulette;
-          const mergedItems = parsedItems.length > 0 ? parsedItems : (cur?.items || ['Opción 1', 'Opción 2']);
-          const nextRoulette: RouletteState = {
-              syncCode: activeRouletteSyncCode,
-              externalUrl: remote.externalUrl ?? cur?.externalUrl,
-              imageUrl: remote.imageUrl ?? cur?.imageUrl,
-              frameAllowed: typeof remote.frameAllowed === 'boolean' ? remote.frameAllowed : cur?.frameAllowed,
-              displayMode: remote.displayMode || cur?.displayMode || (remote.imageUrl ? 'image' : 'embed'),
-              isVisibleOnTV: cur?.isVisibleOnTV ?? false,
-              explicitlyActivatedAt: cur?.explicitlyActivatedAt,
-              title: remote.title || cur?.title || 'RULETA SINCRONIZADA',
-              items: mergedItems,
-              selectedPerson: remote.selectedPerson ?? remote.winner ?? remote.ganador ?? cur?.selectedPerson ?? null,
-              selectedStatus: remote.selectedStatus ?? cur?.selectedStatus ?? null,
-              eliminated: Array.isArray(remote.eliminated) ? remote.eliminated : (cur?.eliminated || []),
-              bannerPosition: remote.bannerPosition || cur?.bannerPosition || 'bottom',
-              cropTop: typeof remote.cropTop === 'number' ? remote.cropTop : cur?.cropTop,
-              cropBottom: typeof remote.cropBottom === 'number' ? remote.cropBottom : cur?.cropBottom,
-              zoom: typeof remote.zoom === 'number' ? remote.zoom : cur?.zoom,
-              isSpinning: Boolean(remote.isSpinning),
-              targetIndex: typeof remote.targetIndex === 'number' ? remote.targetIndex : cur?.targetIndex,
-              rotationDeg: typeof remote.rotationDeg === 'number' ? remote.rotationDeg : (cur?.rotationDeg || 0),
-              winner: remote.winner ?? remote.ganador ?? cur?.winner ?? null,
-              spinTrigger: remote.spinTrigger ?? cur?.spinTrigger ?? 0,
-              updatedAt: remote.updatedAt ?? cur?.updatedAt ?? 0,
-          };
-          if (areRoulettesEqual(cur, nextRoulette)) {
-              return;
-          }
-          const updated: LiveMatchState = {
-              ...prev,
-              tvSettings: {
-                  ...(prev.tvSettings || { style: 'horizontal' }),
-                  roulette: nextRoulette,
-              },
-          };
-          liveMatchRef.current = updated;
-          setLiveMatch(updated);
-          if (canControlMatch) {
-              pushData('liveMatch', updated).catch(() => {});
-          }
-      });
-      return () => unsub();
-  }, [activeRouletteSyncCode, canControlMatch]);
-
-  // Poll external roulette link periodically for spun data, image, eliminations, and winner updates
-  const activeRouletteExternalUrl = liveMatch?.tvSettings?.roulette?.externalUrl || '';
-  const activeRouletteVisible = Boolean(liveMatch?.tvSettings?.roulette?.isVisibleOnTV);
-  useEffect(() => {
-      if (!activeRouletteExternalUrl || (!activeRouletteVisible && !showRouletteModal)) return;
-      let cancelled = false;
-      const pollExternal = async () => {
-          try {
-              const res = await fetchExternalRouletteData(activeRouletteExternalUrl);
-              if (cancelled || res.kind === 'error') return;
-              const prev = liveMatchRef.current;
-              if (!prev || !prev.tvSettings?.roulette) return;
-              const cur = prev.tvSettings.roulette;
-              const nextWinner = res.winner !== undefined && res.winner !== null && res.winner !== '' ? String(res.winner) : cur.winner ?? null;
-              const incomingSelected = res.selectedPerson || (nextWinner !== cur.winner ? nextWinner : null);
-              const nextSelected = incomingSelected || cur.selectedPerson || null;
-              const nextStatus = res.selectedStatus || (nextWinner && nextWinner !== cur.winner ? 'ganador' : cur.selectedStatus ?? null);
-              let nextEliminated = Array.isArray(res.eliminated) ? res.eliminated : (cur.eliminated || []);
-              if (incomingSelected && nextStatus === 'eliminado' && !nextEliminated.includes(incomingSelected)) {
-                  nextEliminated = [...nextEliminated, incomingSelected];
-              }
-              const nextItems = res.items && res.items.length > 0 ? res.items : cur.items;
-              const nextImage = res.imageUrl || cur.imageUrl;
-              const nextTitle = res.title || cur.title;
-              const nextSpinning = typeof res.isSpinning === 'boolean' ? res.isSpinning : cur.isSpinning;
-              if (
-                  nextWinner === (cur.winner ?? null) &&
-                  nextSelected === (cur.selectedPerson ?? null) &&
-                  nextStatus === (cur.selectedStatus ?? null) &&
-                  nextImage === cur.imageUrl &&
-                  nextTitle === cur.title &&
-                  nextSpinning === cur.isSpinning &&
-                  JSON.stringify(nextEliminated) === JSON.stringify(cur.eliminated || []) &&
-                  JSON.stringify(nextItems) === JSON.stringify(cur.items)
-              ) {
-                  return;
-              }
-              setRouletteSyncStatus('synced');
-              const updated: LiveMatchState = {
-                  ...prev,
-                  tvSettings: {
-                      ...(prev.tvSettings || { style: 'horizontal' }),
-                      roulette: {
-                          ...cur,
-                          title: nextTitle,
-                          imageUrl: nextImage,
-                          items: nextItems,
-                          selectedPerson: nextSelected,
-                          selectedStatus: nextStatus,
-                          eliminated: nextEliminated,
-                          winner: nextWinner,
-                          isSpinning: nextSpinning,
-                          updatedAt: Date.now(),
-                      },
-                  },
-              };
-              liveMatchRef.current = updated;
-              setLiveMatch(updated);
-              if (canControlMatch) {
-                  pushData('liveMatch', updated).catch(() => {});
-              }
-          } catch {}
-      };
-      const timer = setInterval(pollExternal, 2500);
-      return () => { cancelled = true; clearInterval(timer); };
-  }, [activeRouletteExternalUrl, activeRouletteVisible, showRouletteModal, canControlMatch]);
-
-  // Listen for postMessage events from embedded external roulette pages
-  useEffect(() => {
-      const onMessage = (ev: MessageEvent) => {
-          if (!ev.data || typeof ev.data !== 'object') return;
-          const d = ev.data as any;
-          if (d.type === 'ROULETTE_RESULT' || d.type === 'ROULETTE_STATE' || d.rouletteWinner || d.winner || d.ganador || d.eliminated || d.selected) {
-              const prev = liveMatchRef.current;
-              if (!prev || !prev.tvSettings?.roulette) return;
-              const pickedName = d.selected || d.elegido || d.winner || d.ganador || d.rouletteWinner || d.result;
-              const isElim = Boolean(d.isEliminated || d.eliminatedNow || d.status === 'eliminado' || d.status === 'eliminated');
-              const extItems = Array.isArray(d.items)
-                  ? d.items.map(String)
-                  : Array.isArray(d.options)
-                      ? d.options.map(String)
-                      : undefined;
-              const extElim = Array.isArray(d.eliminated) ? d.eliminated.map(String) : undefined;
-              const extImage = d.imageUrl || d.image || d.wheelImage;
-              const cur = prev.tvSettings.roulette;
-              let nextElim = extElim || (cur.eliminated || []);
-              if (pickedName && isElim && !nextElim.includes(String(pickedName))) {
-                  nextElim = [...nextElim, String(pickedName)];
-              }
-              const nextRoulette: RouletteState = {
-                  ...cur,
-                  ...(extItems && extItems.length > 0 ? { items: extItems } : {}),
-                  ...(extImage ? { imageUrl: String(extImage) } : {}),
-                  ...(d.title ? { title: String(d.title) } : {}),
-                  ...(typeof d.isSpinning === 'boolean' ? { isSpinning: d.isSpinning } : {}),
-                  eliminated: nextElim,
-                  ...(pickedName ? {
-                      selectedPerson: String(pickedName),
-                      selectedStatus: isElim ? 'eliminado' : 'ganador',
-                      ...(isElim ? {} : { winner: String(pickedName) }),
-                      isSpinning: false,
-                  } : {}),
-                  updatedAt: Date.now(),
-              };
-              if (areRoulettesEqual(cur, nextRoulette)) {
-                  return;
-              }
-              const updated: LiveMatchState = {
-                  ...prev,
-                  tvSettings: { ...(prev.tvSettings || { style: 'horizontal' }), roulette: nextRoulette },
-              };
-              liveMatchRef.current = updated;
-              setLiveMatch(updated);
-              if (canControlMatch) {
-                  pushData('liveMatch', updated).catch(() => {});
-              }
-          }
-      };
-      window.addEventListener('message', onMessage);
-      return () => window.removeEventListener('message', onMessage);
-  }, [canControlMatch]);
 
   // --- VIEWER AUTO-SYNC LOGIC ---
   useEffect(() => {
@@ -705,7 +473,22 @@ export const App: React.FC = () => {
           if (currentUser?.role === 'VIEWER' && currentView !== 'match') setCurrentView('match');
           if (currentUser?.role === 'VIEWER' && !tvMode) setTvMode(true);
       }
-  }, [liveMatch, currentUser, tournaments, activeTournamentId, currentView, tvMode]);
+      if (
+          vmixMode === 'control' &&
+          !vmixControlAutoOpenedRef.current &&
+          currentUser &&
+          currentUser.role !== 'VIEWER' &&
+          liveMatch &&
+          tournaments.length > 0
+      ) {
+          const foundT = tournaments.find(t => t.fixtures?.some(f => f.id === liveMatch.matchId));
+          if (foundT) {
+              setActiveTournamentId(foundT.id);
+              setCurrentView('match');
+              vmixControlAutoOpenedRef.current = true;
+          }
+      }
+  }, [liveMatch, currentUser, tournaments, activeTournamentId, currentView, tvMode, vmixMode]);
 
   // --- AUTOMATIC SET TRANSITION EFFECT & AUTO-OPEN MODAL ---
   useEffect(() => {
@@ -765,46 +548,17 @@ export const App: React.FC = () => {
       setLiveMatch(newVal);
       pushData('liveMatch', newVal);
   };
-  const setRouletteVisibilityOnTV = (nextVisible: boolean) => {
-      const now = Date.now();
-      try {
-          localStorage.setItem('vnl_roulette_tv_pref', JSON.stringify({ isVisibleOnTV: nextVisible, at: now }));
-      } catch {}
-      updateLiveMatch(prev => {
-          if (!prev) return null;
-          const cur = prev.tvSettings?.roulette;
-          const nextRoulette: RouletteState = {
-              syncCode: cur?.syncCode,
-              externalUrl: cur?.externalUrl,
-              imageUrl: cur?.imageUrl,
-              frameAllowed: cur?.frameAllowed,
-              displayMode: cur?.displayMode || (cur?.externalUrl && cur?.frameAllowed !== false ? 'embed' : 'image'),
-              title: '',
-              items: cur?.items || [],
-              selectedPerson: cur?.selectedPerson ?? null,
-              selectedStatus: cur?.selectedStatus ?? null,
-              eliminated: cur?.eliminated || [],
-              bannerPosition: cur?.bannerPosition || 'bottom',
-              cropTop: cur?.cropTop ?? 0,
-              cropBottom: cur?.cropBottom ?? 0,
-              zoom: cur?.zoom ?? 1,
-              isSpinning: cur?.isSpinning ?? false,
-              winner: cur?.winner ?? null,
-              updatedAt: now,
-              isVisibleOnTV: nextVisible,
-              ...(nextVisible ? { explicitlyActivatedAt: now } : { explicitlyActivatedAt: undefined }),
-          };
-          if (cur?.syncCode) {
-              publishRouletteSync(cur.syncCode, nextRoulette).catch(() => {});
-          }
-          return {
-              ...prev,
-              tvSettings: {
-                  ...(prev.tvSettings || { style: 'horizontal' }),
-                  roulette: nextRoulette,
-              },
-          };
-      });
+  const effectiveSwapSides = Boolean(liveMatch?.tvSettings?.swapSides ?? swapSides);
+  const handleToggleSwapSides = () => {
+      const next = !effectiveSwapSides;
+      setSwapSides(next);
+      updateLiveMatch(prev => prev ? {
+          ...prev,
+          tvSettings: {
+              ...(prev.tvSettings || { style: 'horizontal' }),
+              swapSides: next,
+          },
+      } : null);
   };
   
   const handleAddTeam = (e: React.FormEvent) => {
@@ -1531,6 +1285,10 @@ export const App: React.FC = () => {
                   ...prevTv,
                   halftimeActive: false,
                   showDigitalScoreboard: false,
+                  showStandingsLive: false,
+                  showMatchupVersus: false,
+                  matchupFixtureId: undefined,
+                  swapSides: false,
                   mvpAward: undefined,
                 },
               });
@@ -2772,124 +2530,6 @@ export const App: React.FC = () => {
       );
   }
 
-  // --- STANDALONE SYNCHRONIZED ROULETTE RECEIVER VIEW (SOLO RULETA + ELEGIDO EN ÉNFASIS) ---
-  if (syncedRouletteViewCode) {
-      const r = syncedRoulettePayload;
-      const eliminated = Array.isArray(r?.eliminated) ? r.eliminated.filter(Boolean) : [];
-      const chosenPerson = r?.selectedPerson || r?.winner || null;
-      const chosenStatus: 'eliminado' | 'ganador' | null =
-          r?.selectedStatus || (r?.winner ? 'ganador' : null);
-      const isEliminated = chosenStatus === 'eliminado';
-      const bannerPosition = r?.bannerPosition || 'bottom';
-      const cropTop = Math.max(0, Math.min(45, Number(r?.cropTop || 0)));
-      const cropBottom = Math.max(0, Math.min(45, Number(r?.cropBottom || 0)));
-      const zoom = Math.max(1, Math.min(2.4, Number(r?.zoom || 1)));
-
-      const StandaloneBanner = (chosenPerson || eliminated.length > 0) ? (
-          <div className={`w-full px-4 sm:px-6 py-3.5 ${
-              isEliminated
-                  ? 'bg-gradient-to-r from-rose-950/95 via-[#2a0912]/95 to-rose-950/95'
-                  : 'bg-gradient-to-r from-[#1a1304]/95 via-[#0e172a]/95 to-[#1a1304]/95'
-          } ${bannerPosition === 'top' ? 'border-b-2 border-amber-400/70' : 'border-t-2 border-amber-400/70'}`}>
-              {chosenPerson && (
-                  <div className={`rounded-2xl px-4 py-3 border-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 shadow-2xl ${
-                      isEliminated
-                          ? 'bg-rose-600/20 border-rose-400 shadow-[0_0_24px_rgba(244,63,94,0.4)]'
-                          : 'bg-amber-400/20 border-amber-300 shadow-[0_0_28px_rgba(251,191,36,0.5)]'
-                  }`}>
-                      <div className="flex flex-col sm:flex-row items-center justify-center sm:justify-start gap-2.5 min-w-0">
-                          <span className={`px-3 py-1 rounded-lg text-xs font-black uppercase tracking-widest shrink-0 ${
-                              isEliminated ? 'bg-rose-600 text-white' : 'bg-amber-400 text-slate-950'
-                          }`}>
-                              {isEliminated ? '✨ ELEGIDO • ❌ ELIMINADO' : '✨ ELEGIDO • 🏆 GANADOR'}
-                          </span>
-                          <span className={`text-2xl sm:text-4xl font-black uppercase tracking-wide truncate ${
-                              isEliminated ? 'text-rose-100' : 'text-amber-200'
-                          }`}>
-                              {chosenPerson}
-                          </span>
-                      </div>
-                      {r?.winner && isEliminated && (
-                          <div className="inline-flex items-center justify-center gap-1.5 px-3 py-1 rounded-xl bg-amber-400 text-slate-950 shrink-0">
-                              <span className="text-[10px] font-black uppercase">🏆 Ganador:</span>
-                              <span className="text-xs font-black uppercase">{r.winner}</span>
-                          </div>
-                      )}
-                  </div>
-              )}
-              {eliminated.length > 0 && (
-                  <div className="mt-2 pt-2 border-t border-white/10 flex flex-wrap items-center justify-center sm:justify-start gap-1.5">
-                      <span className="text-[10px] font-black uppercase tracking-wider text-rose-300 mr-1">
-                          Eliminados ({eliminated.length}):
-                      </span>
-                      {eliminated.map((person, idx) => (
-                          <span key={`${person}-${idx}`} className="px-2 py-0.5 rounded bg-rose-950/80 border border-rose-500/40 text-[11px] font-bold text-rose-200 line-through">
-                              {idx + 1}. {person}
-                          </span>
-                      ))}
-                  </div>
-              )}
-          </div>
-      ) : null;
-
-      return (
-          <div className="min-h-screen bg-[#060913] text-white flex flex-col items-center justify-center p-3 sm:p-6 relative overflow-hidden">
-              <button
-                  onClick={() => {
-                      setSyncedRouletteViewCode(null);
-                      if (window.location.search.includes('ruleta') || window.location.search.includes('roulette')) {
-                          window.history.replaceState({}, '', window.location.pathname);
-                      }
-                  }}
-                  className="fixed top-3 right-3 z-20 w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-xs font-bold flex items-center justify-center"
-                  title="Salir"
-              >
-                  ✕
-              </button>
-
-              <div className="w-full max-w-3xl bg-[#0a1324]/95 border-2 border-amber-400/75 rounded-3xl overflow-hidden shadow-2xl flex flex-col">
-                  {bannerPosition === 'top' && StandaloneBanner}
-
-                  <div className="flex-1 min-h-[380px] flex items-center justify-center bg-slate-950 relative overflow-hidden">
-                      {!r ? (
-                          <div className="p-10 text-center">
-                              <div className="text-4xl animate-pulse">🎡</div>
-                          </div>
-                      ) : r.displayMode === 'embed' && r.externalUrl ? (
-                          <div className="relative w-full h-[500px] overflow-hidden">
-                              <iframe
-                                  src={r.externalUrl}
-                                  title="Ruleta"
-                                  className="w-full bg-slate-950 border-0 absolute left-0 right-0"
-                                  style={{
-                                      height: `${100 + cropTop + cropBottom}%`,
-                                      top: `-${cropTop}%`,
-                                      transform: zoom > 1 ? `scale(${zoom})` : undefined,
-                                      transformOrigin: 'center center',
-                                  }}
-                                  allow="autoplay; fullscreen; clipboard-read; clipboard-write"
-                              />
-                          </div>
-                      ) : r.imageUrl ? (
-                          <img
-                              src={r.imageUrl}
-                              alt="Ruleta"
-                              className="max-h-[460px] w-auto object-contain p-2"
-                              style={zoom > 1 ? { transform: `scale(${zoom})` } : undefined}
-                          />
-                      ) : (
-                          <div className="p-10 text-center">
-                              <div className="text-5xl">🎡</div>
-                          </div>
-                      )}
-                  </div>
-
-                  {bannerPosition !== 'top' && StandaloneBanner}
-              </div>
-          </div>
-      );
-  }
-
   if (!currentUser) {
       return (
           <Login 
@@ -2913,6 +2553,47 @@ export const App: React.FC = () => {
 
   const isTvOverlayActive = Boolean(tvMode && liveMatch && activeTournament);
 
+  // Dedicated vMix / OBS Web Browser alpha-transparent overlay mode (no dark chrome, no login flash)
+  if (vmixMode === 'overlay') {
+    if (!liveMatch || !activeTournament) {
+      return (
+        <div
+          className="fixed inset-0 pointer-events-none"
+          style={{
+            backgroundColor:
+              vmixChroma === 'green'
+                ? '#00FF00'
+                : vmixChroma === 'magenta'
+                ? '#FF00FF'
+                : vmixChroma === 'blue'
+                ? '#0000FF'
+                : 'transparent',
+          }}
+        />
+      );
+    }
+    const vmixFixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
+    const vmixTeamA = activeTournament.teams.find(t => t.id === vmixFixture?.teamAId) || { id: 'A', name: 'Equipo A', players: [], coachName: '', color: '#ef4444' };
+    const vmixTeamB = activeTournament.teams.find(t => t.id === vmixFixture?.teamBId) || { id: 'B', name: 'Equipo B', players: [], coachName: '', color: '#3b82f6' };
+    return (
+      <TVOverlay
+        match={liveMatch}
+        teamA={vmixTeamA}
+        teamB={vmixTeamB}
+        swapSides={effectiveSwapSides}
+        tournament={activeTournament}
+        currentUser={currentUser}
+        onExit={() => {}}
+        showStatsOverlay={liveMatch.showStats}
+        showScoreboard={liveMatch.showScoreboard}
+        isCloudConnected={isCloudConnected}
+        vmixOverlayMode
+        initialChromaMode={vmixChroma}
+        forceOrientation={vmixOrientation === 'auto' ? undefined : vmixOrientation}
+      />
+    );
+  }
+
   return (
     <>
       {isTvOverlayActive && liveMatch && activeTournament && (
@@ -2921,7 +2602,7 @@ export const App: React.FC = () => {
             match={liveMatch}
             teamA={activeTournament.teams.find(t => t.id === activeTournament?.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId) || { id: 'A', name: 'Equipo A', players: [], coachName: '', color: '#ef4444' }}
             teamB={activeTournament.teams.find(t => t.id === activeTournament?.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId) || { id: 'B', name: 'Equipo B', players: [], coachName: '', color: '#3b82f6' }}
-            swapSides={swapSides}
+            swapSides={effectiveSwapSides}
             tournament={activeTournament}
             currentUser={currentUser}
             onExit={() => setTvMode(false)}
@@ -3153,7 +2834,18 @@ export const App: React.FC = () => {
                          </div>
                          <div className="flex gap-1.5 sm:gap-2 overflow-x-auto pb-0.5 sm:pb-0 sm:flex-wrap sm:justify-end items-center no-scrollbar">
                              <button onClick={toggleFullScreen} className="bg-white/5 hover:bg-white/10 text-slate-300 px-3 py-1.5 rounded-lg text-xs font-bold uppercase tracking-wider border border-white/10 focus:ring-2 focus:ring-vnl-accent/50 outline-none hidden md:block shrink-0">Pantalla Completa</button>
-                             <button onClick={() => setSwapSides(!swapSides)} className="bg-white/5 hover:bg-white/10 text-slate-300 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider border border-white/10 focus:ring-2 focus:ring-vnl-accent/50 outline-none shrink-0 min-h-[38px]">⇄ Lado</button>
+                             <button
+                                 type="button"
+                                 onClick={handleToggleSwapSides}
+                                 className={`px-3 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider border focus:ring-2 focus:ring-cyan-400 outline-none shrink-0 min-h-[38px] transition cursor-pointer ${
+                                     effectiveSwapSides
+                                         ? 'bg-cyan-500 hover:bg-cyan-400 text-slate-950 border-cyan-300 shadow-[0_0_14px_rgba(6,182,212,0.45)]'
+                                         : 'bg-white/5 hover:bg-white/10 text-slate-300 border-white/10'
+                                 }`}
+                                 title="Intercambiar lados de equipos en panel, cancha, TV y vMix"
+                             >
+                                 ⇄ {effectiveSwapSides ? 'Lado Invertido' : 'Lado'}
+                             </button>
                              
                              {/* Botón Desafíos (solo títulos de énfasis para En Vivo) */}
                              <button 
@@ -3174,29 +2866,6 @@ export const App: React.FC = () => {
 
                              {canControlMatch && (
                                  <>
-                                    <div className="inline-flex items-center shrink-0">
-                                        <button
-                                            onClick={() => setShowRouletteModal(true)}
-                                            className={`px-3 py-2 text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow transition min-h-[40px] whitespace-nowrap ${
-                                                liveMatch.tvSettings?.roulette?.isVisibleOnTV
-                                                    ? 'rounded-l-lg bg-amber-400 text-slate-950 shadow-[0_0_15px_rgba(251,191,36,0.45)]'
-                                                    : 'rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-white/10'
-                                            }`}
-                                            title={liveMatch.tvSettings?.roulette?.isVisibleOnTV ? 'Ruleta activa en vivo (clic para abrir)' : 'Ruleta desactivada (clic para configurar y activar cuando sea necesario)'}
-                                        >
-                                            <span>🎡</span>
-                                            <span>{liveMatch.tvSettings?.roulette?.isVisibleOnTV ? 'Ruleta ON' : 'Ruleta'}</span>
-                                        </button>
-                                        {liveMatch.tvSettings?.roulette?.isVisibleOnTV && (
-                                            <button
-                                                onClick={() => setRouletteVisibilityOnTV(false)}
-                                                className="px-2 py-2 rounded-r-lg bg-red-600 hover:bg-red-500 text-white text-[11px] font-black min-h-[40px] border-l border-black/20"
-                                                title="Desactivar Ruleta en Vivo"
-                                            >
-                                                ✕
-                                            </button>
-                                        )}
-                                    </div>
                                     <button
                                         type="button"
                                         onClick={() => updateLiveMatch(prev => prev ? {
@@ -3266,7 +2935,77 @@ export const App: React.FC = () => {
                                             </button>
                                         )}
                                     </div>
+                                    <div className="inline-flex items-center shrink-0">
+                                        <button
+                                            type="button"
+                                            onClick={() => updateLiveMatch(prev => {
+                                                if (!prev) return null;
+                                                const nextVal = !prev.tvSettings?.showStandingsLive;
+                                                return {
+                                                    ...prev,
+                                                    tvSettings: {
+                                                        ...(prev.tvSettings || { style: 'horizontal' }),
+                                                        showStandingsLive: nextVal,
+                                                        ...(nextVal ? { showMatchupVersus: false, halftimeActive: false, showDigitalScoreboard: false } : {}),
+                                                    },
+                                                };
+                                            })}
+                                            className={`px-3 py-2 text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow transition min-h-[40px] whitespace-nowrap shrink-0 ${
+                                                liveMatch.tvSettings?.showStandingsLive
+                                                    ? 'rounded-l-lg bg-amber-400 hover:bg-amber-300 text-slate-950 shadow-[0_0_15px_rgba(251,191,36,0.45)]'
+                                                    : 'rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/30'
+                                            }`}
+                                            title="Mostrar / ocultar Tabla de Posiciones en vivo (TV y vMix)"
+                                        >
+                                            <span>🏆</span>
+                                            <span>{liveMatch.tvSettings?.showStandingsLive ? 'Tabla ON' : 'Tabla'}</span>
+                                        </button>
+                                        {liveMatch.tvSettings?.showStandingsLive && (
+                                            <button
+                                                type="button"
+                                                onClick={() => updateLiveMatch(prev => prev ? {
+                                                    ...prev,
+                                                    tvSettings: { ...(prev.tvSettings || { style: 'horizontal' }), showStandingsLive: false },
+                                                } : null)}
+                                                className="px-2 py-2 rounded-r-lg bg-red-600 hover:bg-red-500 text-white text-[11px] font-black min-h-[40px] border-l border-black/20"
+                                                title="Quitar Tabla de TV"
+                                            >
+                                                ✕
+                                            </button>
+                                        )}
+                                    </div>
+                                    <div className="inline-flex items-center shrink-0">
+                                        <button
+                                            type="button"
+                                            onClick={() => setShowMatchupPanel(prev => !prev)}
+                                            className={`px-3 py-2 text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow transition min-h-[40px] whitespace-nowrap shrink-0 ${
+                                                liveMatch.tvSettings?.showMatchupVersus
+                                                    ? 'rounded-l-lg bg-rose-500 hover:bg-rose-400 text-white shadow-[0_0_15px_rgba(244,63,94,0.45)]'
+                                                    : showMatchupPanel
+                                                    ? 'rounded-lg bg-rose-600/30 text-rose-200 border border-rose-400/60'
+                                                    : 'rounded-lg bg-slate-800 hover:bg-slate-700 text-rose-300 border border-rose-500/30'
+                                            }`}
+                                            title="Elegir y mostrar el Versus de los equipos que van a jugar en TV y vMix"
+                                        >
+                                            <span>⚔️</span>
+                                            <span>{liveMatch.tvSettings?.showMatchupVersus ? 'Versus ON' : 'Versus'}</span>
+                                        </button>
+                                        {liveMatch.tvSettings?.showMatchupVersus && (
+                                            <button
+                                                type="button"
+                                                onClick={() => updateLiveMatch(prev => prev ? {
+                                                    ...prev,
+                                                    tvSettings: { ...(prev.tvSettings || { style: 'horizontal' }), showMatchupVersus: false },
+                                                } : null)}
+                                                className="px-2 py-2 rounded-r-lg bg-red-600 hover:bg-red-500 text-white text-[11px] font-black min-h-[40px] border-l border-black/20"
+                                                title="Quitar Versus de TV"
+                                            >
+                                                ✕
+                                            </button>
+                                        )}
+                                    </div>
                                     <button onClick={() => setTvMode(true)} className="bg-blue-600 hover:bg-blue-500 text-white px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shadow focus:ring-2 focus:ring-blue-400 outline-none shrink-0 min-h-[40px]">TV 📺</button>
+                                    <button onClick={() => setShowStreamGuide(true)} className="bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shadow border border-indigo-400/30 focus:ring-2 focus:ring-indigo-400 outline-none shrink-0 min-h-[40px]" title="Conectar y transmitir con vMix / OBS / Móvil">🎥 vMix</button>
                                     <button onClick={openEditRules} className="bg-white/5 hover:bg-white/10 text-slate-300 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider border border-white/10 focus:ring-2 focus:ring-vnl-accent/50 outline-none shrink-0 min-h-[40px]">Reglas</button>
                                     {liveMatch.status === 'playing' && <button onClick={() => {if(confirm('¿Terminar Set actual manualmente?')) handleSetOperation('FINISH', liveMatch.currentSet - 1)}} className="bg-orange-900/30 hover:bg-orange-900/50 text-orange-300 border border-orange-500/30 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shrink-0 min-h-[40px]">Fin Set</button>}
                                     <button onClick={handleOpenMvpSelection} className="bg-red-900/30 hover:bg-red-900/50 text-red-300 border border-red-500/30 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shrink-0 min-h-[40px]">Fin Partido</button>
@@ -3284,6 +3023,165 @@ export const App: React.FC = () => {
                          </div>
                      </div>
                      
+                     {/* SELECTOR RÁPIDO DE GRUPO PARA TABLA EN VIVO */}
+                     {canControlMatch && liveMatch.tvSettings?.showStandingsLive && (() => {
+                         const grpKeys = Object.keys(activeTournament.groups || {});
+                         if (grpKeys.length <= 1) return null;
+                         const currentFilter = liveMatch.tvSettings?.standingsGroupFilter || 'ALL';
+                         return (
+                             <div className="bg-slate-900/95 border border-amber-400/35 rounded-xl p-2.5 flex flex-wrap items-center gap-2 shadow-lg">
+                                 <span className="text-[11px] font-black uppercase tracking-wider text-amber-300 px-1">🏆 Tabla en Vivo:</span>
+                                 <button
+                                     type="button"
+                                     onClick={() => updateLiveMatch(prev => prev ? {
+                                         ...prev,
+                                         tvSettings: { ...(prev.tvSettings || { style: 'horizontal' }), standingsGroupFilter: 'ALL' },
+                                     } : null)}
+                                     className={`px-3 py-1.5 rounded-lg text-[11px] font-black uppercase transition cursor-pointer ${
+                                         currentFilter === 'ALL'
+                                             ? 'bg-amber-400 text-slate-950'
+                                             : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-white/10'
+                                     }`}
+                                 >
+                                     Todos
+                                 </button>
+                                 {grpKeys.map(g => (
+                                     <button
+                                         key={g}
+                                         type="button"
+                                         onClick={() => updateLiveMatch(prev => prev ? {
+                                             ...prev,
+                                             tvSettings: { ...(prev.tvSettings || { style: 'horizontal' }), standingsGroupFilter: g },
+                                         } : null)}
+                                         className={`px-3 py-1.5 rounded-lg text-[11px] font-black uppercase transition cursor-pointer ${
+                                             currentFilter === g
+                                                 ? 'bg-amber-400 text-slate-950'
+                                                 : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-white/10'
+                                         }`}
+                                     >
+                                         {g}
+                                     </button>
+                                 ))}
+                             </div>
+                         );
+                     })()}
+
+                     {/* PANEL DE VERSUS DE EQUIPOS QUE VAN A JUGAR (PARA EN VIVO / VMIX) */}
+                     {canControlMatch && showMatchupPanel && (() => {
+                         const allFixtures = activeTournament.fixtures || [];
+                         const readyFixtures = allFixtures.filter(f =>
+                             Boolean(f.teamAId && f.teamBId) &&
+                             !f.teamAId.startsWith('PLACEHOLDER') &&
+                             !f.teamBId.startsWith('PLACEHOLDER')
+                         );
+                         const sortedFixtures = [...readyFixtures].sort((a, b) => {
+                             // Put unfinished upcoming matches first, then live, then finished
+                             const rank = (f: typeof a) =>
+                                 f.id === liveMatch.matchId ? 0 : f.status !== 'finished' ? 1 : 2;
+                             const rDiff = rank(a) - rank(b);
+                             if (rDiff !== 0) return rDiff;
+                             const da = `${a.date || ''} ${a.time || ''}`;
+                             const db = `${b.date || ''} ${b.time || ''}`;
+                             return da.localeCompare(db);
+                         });
+                         const activeFxId = liveMatch.tvSettings?.matchupFixtureId;
+                         const isShowing = Boolean(liveMatch.tvSettings?.showMatchupVersus);
+                         const showFixtureOnLive = (fixtureId: string) => {
+                             updateLiveMatch(prev => prev ? {
+                                 ...prev,
+                                 tvSettings: {
+                                     ...(prev.tvSettings || { style: 'horizontal' }),
+                                     showMatchupVersus: true,
+                                     matchupFixtureId: fixtureId,
+                                     showStandingsLive: false,
+                                     halftimeActive: false,
+                                     showDigitalScoreboard: false,
+                                 },
+                             } : null);
+                         };
+
+                         return (
+                             <div className="bg-slate-900/95 border border-rose-500/35 rounded-xl p-3 space-y-2.5 shadow-xl">
+                                 <div className="flex flex-wrap items-center justify-between gap-2">
+                                     <div className="flex items-center gap-2">
+                                         <span className="text-sm font-black uppercase tracking-wider text-rose-300">
+                                             ⚔️ Versus de Equipos en Vivo
+                                         </span>
+                                         {isShowing && (
+                                             <span className="px-2 py-0.5 rounded bg-rose-600 text-white text-[10px] font-black uppercase animate-pulse">
+                                                 EN AIRE
+                                             </span>
+                                         )}
+                                     </div>
+                                     <div className="flex items-center gap-1.5">
+                                         {isShowing && (
+                                             <button
+                                                 type="button"
+                                                 onClick={() => updateLiveMatch(prev => prev ? {
+                                                     ...prev,
+                                                     tvSettings: { ...(prev.tvSettings || { style: 'horizontal' }), showMatchupVersus: false },
+                                                 } : null)}
+                                                 className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white text-[11px] font-black uppercase cursor-pointer"
+                                             >
+                                                 Quitar de TV
+                                             </button>
+                                         )}
+                                         <button
+                                             type="button"
+                                             onClick={() => setShowMatchupPanel(false)}
+                                             className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-slate-300 text-[11px] font-bold uppercase cursor-pointer"
+                                         >
+                                             Cerrar
+                                         </button>
+                                     </div>
+                                 </div>
+                                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-60 overflow-y-auto pr-0.5">
+                                     {sortedFixtures.map(fix => {
+                                         const tA = activeTournament.teams.find(t => t.id === fix.teamAId);
+                                         const tB = activeTournament.teams.find(t => t.id === fix.teamBId);
+                                         if (!tA || !tB) return null;
+                                         const isCurrent = fix.id === liveMatch.matchId;
+                                         const isSelectedOnAir = isShowing && activeFxId === fix.id;
+                                         return (
+                                             <button
+                                                 key={fix.id}
+                                                 type="button"
+                                                 onClick={() => showFixtureOnLive(fix.id)}
+                                                 className={`text-left p-2.5 rounded-xl border transition cursor-pointer flex flex-col gap-1 ${
+                                                     isSelectedOnAir
+                                                         ? 'bg-rose-600/25 border-rose-400 shadow-[0_0_16px_rgba(244,63,94,0.3)]'
+                                                         : 'bg-slate-800/80 hover:bg-slate-700/80 border-white/10'
+                                                 }`}
+                                             >
+                                                 <div className="flex items-center justify-between gap-1 text-[10px] font-bold uppercase">
+                                                     <span className={isCurrent ? 'text-red-400' : fix.status === 'finished' ? 'text-slate-400' : 'text-amber-300'}>
+                                                         {isCurrent ? '● En vivo' : fix.status === 'finished' ? `Final ${fix.resultString || ''}` : 'Próximo'}
+                                                     </span>
+                                                     <span className="text-slate-400 truncate">
+                                                         {fix.group || ''}{fix.time ? ` · ${fix.time}` : ''}
+                                                     </span>
+                                                 </div>
+                                                 <div className="text-xs font-black text-white uppercase truncate">
+                                                     {tA.name} <span className="text-amber-300 italic">VS</span> {tB.name}
+                                                 </div>
+                                                 {fix.date && (
+                                                     <span className="text-[10px] text-slate-400 font-mono">
+                                                         📅 {parseFixtureDate(fix.date).toLocaleDateString('es-ES')}
+                                                     </span>
+                                                 )}
+                                             </button>
+                                         );
+                                     })}
+                                     {sortedFixtures.length === 0 && (
+                                         <div className="col-span-full text-center text-xs text-slate-400 py-4">
+                                             No hay partidos programados con equipos asignados.
+                                         </div>
+                                     )}
+                                 </div>
+                             </div>
+                         );
+                     })()}
+
                      {/* SECCIÓN DE BOTONES DE DESAFÍO (ÉNFASIS DE TÍTULOS EN VIVO) */}
                      {showChallengesPanel && (() => {
                          const fixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
@@ -3311,24 +3209,49 @@ export const App: React.FC = () => {
                         {/* 1. Scoreboard (Top on Mobile, Center Top on Desktop via Flex Column) */}
                         <div className="order-1 lg:col-span-6 lg:order-2 flex flex-col gap-4">
                             {/* Scoreboard Display */}
-                            <div className={`bg-black/60 rounded-xl border border-white/10 p-4 flex justify-between items-center shadow-2xl relative overflow-hidden ${swapSides ? 'flex-row-reverse' : 'flex-row'}`}>
-                                <div className={`text-4xl lg:text-6xl font-black text-white tabular-nums w-1/3 ${swapSides ? 'text-right' : 'text-left'}`}>{liveMatch.scoreA}</div>
-                                <div className="flex flex-col items-center z-10 w-1/3">
-                                    <div className="text-[10px] md:text-xs font-bold text-slate-500 uppercase tracking-widest text-center truncate w-full">Set {liveMatch.currentSet}</div>
-                                    <div className="text-xl md:text-2xl font-black text-white italic">VS</div>
-                                    {liveMatch.status === 'finished_set' && (
-                                        <button onClick={handleStartNextSet} className="mt-2 bg-green-600 hover:bg-green-500 text-white px-4 py-1 rounded-full text-xs font-bold uppercase animate-pulse shadow-lg whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-green-400">
-                                            Siguiente Set
-                                        </button>
-                                    )}
-                                    {liveMatch.status === 'warmup' && isAdmin && (
-                                        <button onClick={handleStartGame} className="mt-2 bg-green-600 hover:bg-green-500 text-white px-4 py-1 rounded-full text-xs font-bold uppercase animate-pulse shadow-lg whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-green-400">
-                                            Iniciar Partido
-                                        </button>
-                                    )}
-                                </div>
-                                <div className={`text-4xl lg:text-6xl font-black text-white tabular-nums w-1/3 ${swapSides ? 'text-left' : 'text-right'}`}>{liveMatch.scoreB}</div>
-                            </div>
+                            {(() => {
+                                const fx = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
+                                const tA = activeTournament.teams.find(t => t.id === fx?.teamAId);
+                                const tB = activeTournament.teams.find(t => t.id === fx?.teamBId);
+                                const leftTeam = effectiveSwapSides ? tB : tA;
+                                const rightTeam = effectiveSwapSides ? tA : tB;
+                                const leftScore = effectiveSwapSides ? liveMatch.scoreB : liveMatch.scoreA;
+                                const rightScore = effectiveSwapSides ? liveMatch.scoreA : liveMatch.scoreB;
+                                const leftServing = Boolean(leftTeam?.id && liveMatch.servingTeamId === leftTeam.id);
+                                const rightServing = Boolean(rightTeam?.id && liveMatch.servingTeamId === rightTeam.id);
+                                return (
+                                    <div className="bg-black/60 rounded-xl border border-white/10 p-4 flex justify-between items-center shadow-2xl relative overflow-hidden gap-2">
+                                        <div className={`w-[38%] min-w-0 text-left pl-2.5 border-l-4 ${effectiveSwapSides ? 'border-rose-500' : 'border-cyan-400'}`}>
+                                            <div className="flex items-center gap-1.5 min-w-0">
+                                                <span className="text-[10px] sm:text-xs font-black uppercase tracking-wide text-slate-300 truncate">{leftTeam?.name || 'Local'}</span>
+                                                {leftServing && <span className="text-[10px] shrink-0">🏐</span>}
+                                            </div>
+                                            <div className="text-4xl lg:text-6xl font-black text-white tabular-nums leading-tight">{leftScore}</div>
+                                        </div>
+                                        <div className="flex flex-col items-center z-10 w-[24%] shrink-0">
+                                            <div className="text-[10px] md:text-xs font-bold text-slate-500 uppercase tracking-widest text-center truncate w-full">Set {liveMatch.currentSet}</div>
+                                            <div className="text-xl md:text-2xl font-black text-white italic">VS</div>
+                                            {liveMatch.status === 'finished_set' && (
+                                                <button onClick={handleStartNextSet} className="mt-2 bg-green-600 hover:bg-green-500 text-white px-4 py-1 rounded-full text-xs font-bold uppercase animate-pulse shadow-lg whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-green-400">
+                                                    Siguiente Set
+                                                </button>
+                                            )}
+                                            {liveMatch.status === 'warmup' && isAdmin && (
+                                                <button onClick={handleStartGame} className="mt-2 bg-green-600 hover:bg-green-500 text-white px-4 py-1 rounded-full text-xs font-bold uppercase animate-pulse shadow-lg whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-green-400">
+                                                    Iniciar Partido
+                                                </button>
+                                            )}
+                                        </div>
+                                        <div className={`w-[38%] min-w-0 text-right pr-2.5 border-r-4 ${effectiveSwapSides ? 'border-cyan-400' : 'border-rose-500'}`}>
+                                            <div className="flex items-center justify-end gap-1.5 min-w-0">
+                                                {rightServing && <span className="text-[10px] shrink-0">🏐</span>}
+                                                <span className="text-[10px] sm:text-xs font-black uppercase tracking-wide text-slate-300 truncate">{rightTeam?.name || 'Visita'}</span>
+                                            </div>
+                                            <div className="text-4xl lg:text-6xl font-black text-white tabular-nums leading-tight">{rightScore}</div>
+                                        </div>
+                                    </div>
+                                );
+                            })()}
 
                             {/* Mobile Section Switcher (Keeps Scoring Buttons Directly Below Scoreboard on Mobile) */}
                             <div className="lg:hidden grid grid-cols-3 gap-1.5 bg-slate-900/90 p-1.5 rounded-xl border border-white/10 shadow">
@@ -4066,43 +3989,15 @@ export const App: React.FC = () => {
                                         </div>
                                     </div>
 
-                                    {/* SECCIÓN 3: RULETA EN TV */}
-                                    <div className="border border-amber-500/25 rounded-xl overflow-hidden mt-3 bg-black/40">
-                                        <div className="bg-amber-950/30 px-3 py-1.5 flex items-center justify-between text-[10px] font-bold uppercase tracking-widest text-amber-300 border-b border-amber-500/20">
-                                            <span>🎡 Ruleta en TV</span>
-                                        </div>
-                                        <div className="p-2.5">
-                                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                                <button
-                                                    onClick={() => setShowRouletteModal(true)}
-                                                    className="py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition min-h-[44px] bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/30"
-                                                >
-                                                    <span>🎡</span>
-                                                    <span>Configurar Ruleta</span>
-                                                </button>
-                                                <button
-                                                    onClick={() => setRouletteVisibilityOnTV(!liveMatch.tvSettings?.roulette?.isVisibleOnTV)}
-                                                    className={`py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition min-h-[44px] ${
-                                                        liveMatch.tvSettings?.roulette?.isVisibleOnTV
-                                                            ? 'bg-amber-400 text-slate-950 shadow-[0_0_16px_rgba(251,191,36,0.5)]'
-                                                            : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-white/10'
-                                                    }`}
-                                                >
-                                                    <span>{liveMatch.tvSettings?.roulette?.isVisibleOnTV ? '⏹️ Desactivar Ruleta' : '📺 Activar Ruleta TV'}</span>
-                                                </button>
-                                            </div>
-                                        </div>
-                                    </div>
-
                                 </div>
                             )}
                             
                             {/* Courts - Desktop Only here, hidden on mobile */}
                             <div className={`hidden lg:flex ${isVertical && currentUser.role !== 'REFEREE' && currentUser.role !== 'MAIN_REFEREE' ? 'flex-row' : 'flex-col'} gap-1`}>
                                 <Court 
-                                    players={liveMatch.rotationA} 
-                                    serving={liveMatch.servingTeamId === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId}
-                                    teamName={activeTournament.teams.find(t => t.id === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId)?.name!}
+                                    players={effectiveSwapSides ? liveMatch.rotationB : liveMatch.rotationA} 
+                                    serving={liveMatch.servingTeamId === (effectiveSwapSides ? activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId : activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId)}
+                                    teamName={activeTournament.teams.find(t => t.id === (effectiveSwapSides ? activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId : activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId))?.name!}
                                     variant={(currentUser.role === 'REFEREE' || currentUser.role === 'MAIN_REFEREE') ? 'referee' : 'default'}
                                     isVertical={isVertical && currentUser.role !== 'REFEREE' && currentUser.role !== 'MAIN_REFEREE'}
                                     courtSide="top"
@@ -4113,9 +4008,9 @@ export const App: React.FC = () => {
                                   )}
                                 </div>
                                 <Court 
-                                    players={liveMatch.rotationB} 
-                                    serving={liveMatch.servingTeamId === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId}
-                                    teamName={activeTournament.teams.find(t => t.id === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId)?.name!}
+                                    players={effectiveSwapSides ? liveMatch.rotationA : liveMatch.rotationB} 
+                                    serving={liveMatch.servingTeamId === (effectiveSwapSides ? activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId : activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId)}
+                                    teamName={activeTournament.teams.find(t => t.id === (effectiveSwapSides ? activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId : activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId))?.name!}
                                     variant={(currentUser.role === 'REFEREE' || currentUser.role === 'MAIN_REFEREE') ? 'referee' : 'default'}
                                     isVertical={isVertical && currentUser.role !== 'REFEREE' && currentUser.role !== 'MAIN_REFEREE'}
                                     courtSide="bottom"
@@ -4124,7 +4019,7 @@ export const App: React.FC = () => {
                         </div>
 
                         {/* 2. Team A Control (Middle Left on Desktop) */}
-                        <div className={`${mobileMatchTab === 'scoring' ? 'block' : 'hidden lg:block'} order-2 lg:col-span-3 ${swapSides ? 'lg:order-3' : 'lg:order-1'} space-y-4`}>
+                        <div className={`${mobileMatchTab === 'scoring' ? 'block' : 'hidden lg:block'} ${effectiveSwapSides ? 'order-3 lg:order-3' : 'order-2 lg:order-1'} lg:col-span-3 space-y-4`}>
                             <ScoreControl 
                                 role={currentUser.role}
                                 linkedTeamId={currentUser.linkedTeamId}
@@ -4167,7 +4062,7 @@ export const App: React.FC = () => {
                         </div>
                         
                         {/* 3. Team B Control (Middle Right on Desktop) */}
-                        <div className={`${mobileMatchTab === 'scoring' ? 'block' : 'hidden lg:block'} order-3 lg:col-span-3 ${swapSides ? 'lg:order-1' : 'lg:order-3'} space-y-4`}>
+                        <div className={`${mobileMatchTab === 'scoring' ? 'block' : 'hidden lg:block'} ${effectiveSwapSides ? 'order-2 lg:order-1' : 'order-3 lg:order-3'} lg:col-span-3 space-y-4`}>
                             <ScoreControl 
                                 role={currentUser.role}
                                 linkedTeamId={currentUser.linkedTeamId}
@@ -4214,9 +4109,9 @@ export const App: React.FC = () => {
                             {/* Courts */}
                             <div className="flex flex-col gap-1">
                                 <Court 
-                                    players={liveMatch.rotationA} 
-                                    serving={liveMatch.servingTeamId === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId}
-                                    teamName={activeTournament.teams.find(t => t.id === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId)?.name!}
+                                    players={effectiveSwapSides ? liveMatch.rotationB : liveMatch.rotationA} 
+                                    serving={liveMatch.servingTeamId === (effectiveSwapSides ? activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId : activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId)}
+                                    teamName={activeTournament.teams.find(t => t.id === (effectiveSwapSides ? activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId : activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId))?.name!}
                                     variant={(currentUser.role === 'REFEREE' || currentUser.role === 'MAIN_REFEREE') ? 'referee' : 'default'}
                                     isVertical={false}
                                     courtSide="top"
@@ -4225,9 +4120,9 @@ export const App: React.FC = () => {
                                     <span className="bg-slate-950 text-white text-[8px] font-black tracking-widest px-2 py-0.5 rounded-full border border-white/40 uppercase">RED</span>
                                 </div>
                                 <Court 
-                                    players={liveMatch.rotationB} 
-                                    serving={liveMatch.servingTeamId === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId}
-                                    teamName={activeTournament.teams.find(t => t.id === activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId)?.name!}
+                                    players={effectiveSwapSides ? liveMatch.rotationA : liveMatch.rotationB} 
+                                    serving={liveMatch.servingTeamId === (effectiveSwapSides ? activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId : activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId)}
+                                    teamName={activeTournament.teams.find(t => t.id === (effectiveSwapSides ? activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamAId : activeTournament.fixtures?.find(f => f.id === liveMatch.matchId)?.teamBId))?.name!}
                                     variant={(currentUser.role === 'REFEREE' || currentUser.role === 'MAIN_REFEREE') ? 'referee' : 'default'}
                                     isVertical={false}
                                     courtSide="bottom"
@@ -5687,505 +5582,13 @@ export const App: React.FC = () => {
           );
       })()}
 
-      {/* RULETA EN TV (DESACTIVADA POR DEFECTO, CON CONTROL EXPLÍCITO PARA ACTIVAR EN VIVO) */}
-      {showRouletteModal && liveMatch && (() => {
-          const curRoulette = liveMatch.tvSettings?.roulette;
-          const eliminatedList = Array.isArray(curRoulette?.eliminated) ? curRoulette.eliminated : [];
-          const bannerPos = curRoulette?.bannerPosition || 'bottom';
-          const cropTop = Math.max(0, Math.min(45, Number(curRoulette?.cropTop || 0)));
-          const cropBottom = Math.max(0, Math.min(45, Number(curRoulette?.cropBottom || 0)));
-          const zoom = Math.max(1, Math.min(2.4, Number(curRoulette?.zoom || 1)));
-
-          const updateRouletteState = (partial: Partial<RouletteState>) => {
-              const now = Date.now();
-              updateLiveMatch(prev => {
-                  if (!prev) return null;
-                  const latest = prev.tvSettings?.roulette;
-                  const nextState: RouletteState = {
-                      syncCode: latest?.syncCode,
-                      externalUrl: latest?.externalUrl,
-                      imageUrl: latest?.imageUrl,
-                      frameAllowed: latest?.frameAllowed,
-                      displayMode: latest?.displayMode || (latest?.externalUrl && latest?.frameAllowed !== false ? 'embed' : 'image'),
-                      isVisibleOnTV: latest?.isVisibleOnTV ?? false,
-                      title: '',
-                      items: latest?.items || [],
-                      selectedPerson: latest?.selectedPerson ?? null,
-                      selectedStatus: latest?.selectedStatus ?? null,
-                      eliminated: latest?.eliminated || [],
-                      bannerPosition: latest?.bannerPosition || 'bottom',
-                      cropTop: latest?.cropTop ?? 0,
-                      cropBottom: latest?.cropBottom ?? 0,
-                      zoom: latest?.zoom ?? 1,
-                      isSpinning: latest?.isSpinning ?? false,
-                      winner: latest?.winner ?? null,
-                      explicitlyActivatedAt: latest?.explicitlyActivatedAt,
-                      ...partial,
-                      updatedAt: now,
-                  };
-                  if (nextState.syncCode) {
-                      publishRouletteSync(nextState.syncCode, nextState).catch(() => {});
-                  }
-                  return {
-                      ...prev,
-                      tvSettings: {
-                          ...(prev.tvSettings || { style: 'horizontal' }),
-                          roulette: nextState,
-                      }
-                  };
-              });
-          };
-
-          const handleFetchExternalRoulette = async (overrideUrl?: string) => {
-              const raw = (overrideUrl ?? rouletteCodeInput).trim();
-              if (!raw) {
-                  setRouletteConnectError('Pega el enlace o código de la ruleta primero.');
-                  return;
-              }
-              setRouletteConnectError(null);
-
-              const extractedCode = extractSyncCodeFromUrl(raw);
-              if (extractedCode && !isHttpUrl(raw)) {
-                  updateRouletteState({
-                      syncCode: extractedCode,
-                      externalUrl: undefined,
-                      displayMode: 'image',
-                  });
-                  return;
-              }
-
-              if (!isHttpUrl(raw)) {
-                  setRouletteConnectError('Pega el enlace completo de la ruleta (ej: https://...)');
-                  return;
-              }
-
-              setRouletteLoadingLink(true);
-              try {
-                  const res = await fetchExternalRouletteData(raw);
-                  const manualImage = rouletteImageInput.trim();
-                  const resolvedImage = manualImage || res.imageUrl || curRoulette?.imageUrl;
-                  const frameOk = res.frameAllowed !== false;
-                  const preferredMode: 'image' | 'embed' =
-                      res.kind === 'image' ? 'image' : (frameOk ? 'embed' : (resolvedImage ? 'image' : 'embed'));
-
-                  if (res.imageUrl && !manualImage) {
-                      setRouletteImageInput(res.imageUrl);
-                  }
-                  if (!frameOk && !resolvedImage) {
-                      setRouletteConnectError('Esa web restringe incrustación directa; si no se ve abajo, sube una imagen con 🖼️ Imagen.');
-                  }
-                  setRouletteSyncStatus('synced');
-                  updateRouletteState({
-                      syncCode: extractedCode || undefined,
-                      externalUrl: raw,
-                      imageUrl: resolvedImage,
-                      frameAllowed: frameOk,
-                      displayMode: preferredMode,
-                      title: '',
-                      items: res.items && res.items.length > 0 ? res.items : (curRoulette?.items || []),
-                      selectedPerson: res.selectedPerson || curRoulette?.selectedPerson || null,
-                      selectedStatus: res.selectedStatus || curRoulette?.selectedStatus || null,
-                      eliminated: res.eliminated || curRoulette?.eliminated || [],
-                      winner: res.winner ?? curRoulette?.winner ?? null,
-                      isSpinning: Boolean(res.isSpinning),
-                  });
-              } catch {
-                  setRouletteConnectError('No se pudo cargar el enlace externo. Verifica que sea una URL válida.');
-              } finally {
-                  setRouletteLoadingLink(false);
-              }
-          };
-
-          const handleImageFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-              setRouletteConnectError(null);
-              handleFileUpload(e, (compressedDataUrl) => {
-                  setRouletteImageInput(compressedDataUrl);
-                  updateRouletteState({
-                      imageUrl: compressedDataUrl,
-                      displayMode: 'image',
-                  });
-              });
-              e.target.value = '';
-          };
-
-          const handleMarkSelected = (status: 'eliminado' | 'ganador', personOverride?: string) => {
-              const name = (personOverride ?? roulettePersonInput).trim();
-              if (!name) {
-                  setRouletteConnectError('Escribe primero el nombre del elegido.');
-                  return;
-              }
-              setRouletteConnectError(null);
-              const nextElim = status === 'eliminado'
-                  ? (eliminatedList.includes(name) ? eliminatedList : [...eliminatedList, name])
-                  : eliminatedList;
-              updateRouletteState({
-                  selectedPerson: name,
-                  selectedStatus: status,
-                  eliminated: nextElim,
-                  winner: status === 'ganador' ? name : curRoulette?.winner ?? null,
-                  isSpinning: false,
-              });
-              if (!personOverride) setRoulettePersonInput('');
-          };
-
-          const handleClearRouletteSource = () => {
-              setRouletteCodeInput('');
-              setRouletteImageInput('');
-              setRouletteConnectError(null);
-              setShowRouletteCrop(false);
-              setRouletteVisibilityOnTV(false);
-              updateRouletteState({
-                  syncCode: undefined,
-                  externalUrl: undefined,
-                  imageUrl: undefined,
-                  displayMode: 'image',
-                  items: [],
-                  selectedPerson: null,
-                  selectedStatus: null,
-                  eliminated: [],
-                  winner: null,
-                  cropTop: 0,
-                  cropBottom: 0,
-                  zoom: 1,
-                  isVisibleOnTV: false,
-                  explicitlyActivatedAt: undefined,
-              });
-          };
-
-          const hasRouletteSource = Boolean(curRoulette?.externalUrl || curRoulette?.imageUrl || curRoulette?.syncCode);
-          const participantItems = Array.isArray(curRoulette?.items) ? curRoulette.items.filter(Boolean) : [];
-
-          const ResultControlBar = (
-              <div className="bg-black/60 border border-amber-500/25 rounded-xl p-3 space-y-2.5 shrink-0 relative z-20">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[11px] font-black uppercase tracking-wider text-amber-300">
-                          Elegido en la ruleta
-                      </span>
-                      <div className="flex items-center gap-1 bg-black/50 p-0.5 rounded-lg border border-white/10">
-                          <button
-                              type="button"
-                              onClick={() => updateRouletteState({ bannerPosition: 'top' })}
-                              className={`px-2.5 py-1 rounded-md text-[10px] font-black uppercase ${
-                                  bannerPos === 'top' ? 'bg-amber-400 text-slate-950' : 'text-slate-300 hover:text-white'
-                              }`}
-                          >
-                              ↑ Arriba
-                          </button>
-                          <button
-                              type="button"
-                              onClick={() => updateRouletteState({ bannerPosition: 'bottom' })}
-                              className={`px-2.5 py-1 rounded-md text-[10px] font-black uppercase ${
-                                  bannerPos !== 'top' ? 'bg-amber-400 text-slate-950' : 'text-slate-300 hover:text-white'
-                              }`}
-                          >
-                              ↓ Abajo
-                          </button>
-                      </div>
-                  </div>
-
-                  <div className="flex flex-wrap gap-2">
-                      <input
-                          type="text"
-                          value={roulettePersonInput}
-                          onChange={e => { setRoulettePersonInput(e.target.value); setRouletteConnectError(null); }}
-                          onKeyDown={e => {
-                              if (e.key === 'Enter' && roulettePersonInput.trim()) {
-                                  e.preventDefault();
-                                  handleMarkSelected('eliminado');
-                              }
-                          }}
-                          placeholder="Nombre elegido que salió..."
-                          className="flex-1 min-w-[160px] px-3 py-2 bg-black/60 border border-white/15 rounded-xl text-white text-xs font-bold outline-none focus:border-amber-400"
-                      />
-                      <button
-                          type="button"
-                          onClick={() => handleMarkSelected('eliminado')}
-                          className={`px-3 py-2 rounded-xl text-[11px] font-black uppercase min-h-[38px] transition ${
-                              roulettePersonInput.trim()
-                                  ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                                  : 'bg-rose-900/40 text-rose-200/70 hover:bg-rose-800/50'
-                          }`}
-                      >
-                          ❌ Eliminado
-                      </button>
-                      <button
-                          type="button"
-                          onClick={() => handleMarkSelected('ganador')}
-                          className={`px-3 py-2 rounded-xl text-[11px] font-black uppercase min-h-[38px] transition ${
-                              roulettePersonInput.trim()
-                                  ? 'bg-amber-400 hover:bg-amber-300 text-slate-950'
-                                  : 'bg-amber-500/30 text-amber-200/70 hover:bg-amber-500/45'
-                          }`}
-                      >
-                          🏆 Ganador
-                      </button>
-                  </div>
-
-                  {participantItems.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-1 pt-1">
-                          <span className="text-[10px] font-bold uppercase text-slate-400 mr-1">Lista:</span>
-                          {participantItems.slice(0, 14).map((item, idx) => (
-                              <button
-                                  type="button"
-                                  key={`${item}-${idx}`}
-                                  onClick={() => setRoulettePersonInput(item)}
-                                  className="px-2 py-0.5 rounded bg-white/10 hover:bg-amber-400/25 border border-white/10 text-[10px] font-bold text-slate-200"
-                              >
-                                  {item}
-                              </button>
-                          ))}
-                      </div>
-                  )}
-
-                  {(curRoulette?.selectedPerson || curRoulette?.winner || eliminatedList.length > 0) && (
-                      <div className="pt-2 border-t border-white/10 space-y-2">
-                          {curRoulette?.selectedPerson && (
-                              <div className={`px-3 py-2 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
-                                  curRoulette.selectedStatus === 'eliminado'
-                                      ? 'bg-rose-600/20 border-rose-400/60'
-                                      : 'bg-amber-400/20 border-amber-300/70'
-                              }`}>
-                                  <div className="flex items-center gap-2 min-w-0">
-                                      <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase ${
-                                          curRoulette.selectedStatus === 'eliminado'
-                                              ? 'bg-rose-600 text-white'
-                                              : 'bg-amber-400 text-slate-950'
-                                      }`}>
-                                          {curRoulette.selectedStatus === 'eliminado' ? '✨ ELEGIDO • ❌ ELIMINADO' : '✨ ELEGIDO • 🏆 GANADOR'}
-                                      </span>
-                                      <span className="text-base sm:text-lg font-black uppercase text-white truncate">
-                                          {curRoulette.selectedPerson}
-                                      </span>
-                                  </div>
-                                  <button
-                                      type="button"
-                                      onClick={() => updateRouletteState({ selectedPerson: null, selectedStatus: null, eliminated: [], winner: null })}
-                                      className="text-[10px] font-bold uppercase text-slate-300 hover:text-rose-300"
-                                  >
-                                      Limpiar
-                                  </button>
-                              </div>
-                          )}
-                          {eliminatedList.length > 0 && (
-                              <div className="flex flex-wrap items-center gap-1">
-                                  <span className="text-[10px] font-bold uppercase text-rose-400 mr-1">Eliminados:</span>
-                                  {eliminatedList.map((p, i) => (
-                                      <span key={`${p}-${i}`} className="px-2 py-0.5 rounded bg-rose-950/60 border border-rose-500/30 text-[10px] font-bold text-rose-200 line-through">
-                                          {i + 1}. {p}
-                                      </span>
-                                  ))}
-                                  {!curRoulette?.selectedPerson && (
-                                      <button
-                                          type="button"
-                                          onClick={() => updateRouletteState({ selectedPerson: null, selectedStatus: null, eliminated: [], winner: null })}
-                                          className="ml-auto text-[10px] font-bold uppercase text-slate-400 hover:text-rose-300"
-                                      >
-                                          Limpiar
-                                      </button>
-                                  )}
-                              </div>
-                          )}
-                      </div>
-                  )}
-              </div>
-          );
-
-          return (
-              <div className="fixed inset-0 bg-black/85 z-[130] flex items-start sm:items-center justify-center p-2 sm:p-5 backdrop-blur-md overflow-y-auto">
-                  <div className="bg-[#0a1324] border border-amber-400/50 rounded-2xl w-full max-w-3xl p-3.5 sm:p-5 shadow-2xl space-y-3 my-auto max-h-[92vh] overflow-y-auto flex flex-col relative">
-                      {/* Barra superior de configuración */}
-                      <div className="flex flex-wrap items-center gap-2 border-b border-white/10 pb-3 shrink-0 relative z-20">
-                          <span className="text-lg">🎡</span>
-                          <input
-                              type="url"
-                              value={rouletteCodeInput}
-                              onChange={e => { setRouletteCodeInput(e.target.value); setRouletteConnectError(null); }}
-                              onKeyDown={e => {
-                                  if (e.key === 'Enter') {
-                                      e.preventDefault();
-                                      handleFetchExternalRoulette();
-                                  }
-                              }}
-                              placeholder="Enlace de la ruleta (https://...)"
-                              className="flex-1 min-w-[160px] px-3 py-2 bg-black/60 border border-white/15 rounded-xl text-white text-xs font-mono focus:border-amber-400 outline-none"
-                          />
-                          <button
-                              type="button"
-                              onClick={() => handleFetchExternalRoulette()}
-                              disabled={rouletteLoadingLink}
-                              className={`px-3 py-2 rounded-xl font-black text-xs uppercase shrink-0 min-h-[38px] transition ${
-                                  rouletteCodeInput.trim()
-                                      ? 'bg-amber-400 hover:bg-amber-300 text-slate-950'
-                                      : 'bg-amber-500/35 text-amber-100 hover:bg-amber-500/50'
-                              }`}
-                          >
-                              {rouletteLoadingLink ? '...' : 'Traer'}
-                          </button>
-                          <label className="px-2.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold uppercase cursor-pointer shrink-0 min-h-[38px] inline-flex items-center">
-                              🖼️ Imagen
-                              <input type="file" accept="image/*" onChange={handleImageFileChange} className="hidden" />
-                          </label>
-                          <button
-                              type="button"
-                              onClick={() => {
-                                  if (!hasRouletteSource) {
-                                      setRouletteConnectError('Primero trae un enlace o sube una imagen de ruleta.');
-                                      return;
-                                  }
-                                  setShowRouletteCrop(v => !v);
-                              }}
-                              className={`px-2.5 py-2 rounded-xl text-[11px] font-bold uppercase shrink-0 min-h-[38px] ${
-                                  showRouletteCrop || cropTop > 0 || cropBottom > 0 || zoom > 1
-                                      ? 'bg-amber-500/25 text-amber-200 border border-amber-400/40'
-                                      : 'bg-white/10 text-slate-200 hover:bg-white/20'
-                              }`}
-                              title="Recortar títulos y botones para mostrar solo la ruleta"
-                          >
-                              ✂️ Enmarcar
-                          </button>
-                          <button
-                              type="button"
-                              onClick={() => {
-                                  if (curRoulette?.isVisibleOnTV) {
-                                      setRouletteVisibilityOnTV(false);
-                                      return;
-                                  }
-                                  if (!hasRouletteSource) {
-                                      setRouletteConnectError('Primero pega un enlace o sube una imagen de ruleta antes de activar en vivo.');
-                                      return;
-                                  }
-                                  setRouletteConnectError(null);
-                                  setRouletteVisibilityOnTV(true);
-                              }}
-                              className={`px-3 py-2 rounded-xl text-[11px] font-black uppercase min-h-[38px] shrink-0 transition ${
-                                  curRoulette?.isVisibleOnTV
-                                      ? 'bg-red-500/25 text-red-200 border border-red-500/40 hover:bg-red-500/40'
-                                      : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
-                              }`}
-                          >
-                              {curRoulette?.isVisibleOnTV ? '⏹️ Desactivar En Vivo' : '📺 Activar En Vivo'}
-                          </button>
-                          {hasRouletteSource && (
-                              <button
-                                  type="button"
-                                  onClick={handleClearRouletteSource}
-                                  className="px-2.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/30 text-rose-200 border border-rose-500/30 text-[11px] font-bold uppercase min-h-[38px] shrink-0"
-                                  title="Quitar ruleta actual"
-                              >
-                                  🗑️ Quitar
-                              </button>
-                          )}
-                          <button type="button" onClick={() => setShowRouletteModal(false)} className="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold shrink-0">✕</button>
-                      </div>
-
-                      {showRouletteCrop && hasRouletteSource && (
-                          <div className="bg-black/50 border border-amber-400/30 rounded-xl p-3 space-y-2 shrink-0 relative z-20">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <span className="text-[10px] font-black uppercase tracking-wider text-amber-300">
-                                      Recortar textos externos (solo ruleta en TV)
-                                  </span>
-                                  <div className="flex items-center gap-1.5">
-                                      <button
-                                          type="button"
-                                          onClick={() => updateRouletteState({ cropTop: 18, cropBottom: 24, zoom: 1.18 })}
-                                          className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 text-[10px] font-black uppercase"
-                                      >
-                                          Ocultar títulos y botones
-                                      </button>
-                                      <button
-                                          type="button"
-                                          onClick={() => updateRouletteState({ cropTop: 0, cropBottom: 0, zoom: 1 })}
-                                          className="px-2.5 py-1 rounded-lg bg-white/10 text-slate-300 text-[10px] font-bold uppercase"
-                                      >
-                                          Restablecer
-                                      </button>
-                                  </div>
-                              </div>
-                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[10px] text-slate-300">
-                                  <label className="flex flex-col gap-1">
-                                      <span>Arriba: {cropTop}%</span>
-                                      <input
-                                          type="range"
-                                          min={0}
-                                          max={40}
-                                          value={cropTop}
-                                          onChange={e => updateRouletteState({ cropTop: Number(e.target.value) })}
-                                      />
-                                  </label>
-                                  <label className="flex flex-col gap-1">
-                                      <span>Abajo: {cropBottom}%</span>
-                                      <input
-                                          type="range"
-                                          min={0}
-                                          max={40}
-                                          value={cropBottom}
-                                          onChange={e => updateRouletteState({ cropBottom: Number(e.target.value) })}
-                                      />
-                                  </label>
-                                  <label className="flex flex-col gap-1">
-                                      <span>Zoom: {zoom.toFixed(2)}x</span>
-                                      <input
-                                          type="range"
-                                          min={1}
-                                          max={2.2}
-                                          step={0.05}
-                                          value={zoom}
-                                          onChange={e => updateRouletteState({ zoom: Number(e.target.value) })}
-                                      />
-                                  </label>
-                              </div>
-                          </div>
-                      )}
-
-                      {rouletteConnectError && (
-                          <p className="text-[11px] text-rose-400 font-bold shrink-0">{rouletteConnectError}</p>
-                      )}
-
-                      {bannerPos === 'top' && ResultControlBar}
-
-                      {/* Solo la Ruleta */}
-                      <div className="bg-slate-950 border border-white/10 rounded-2xl overflow-hidden flex items-center justify-center relative shrink-0 min-h-[220px]">
-                          {curRoulette?.displayMode === 'embed' && curRoulette?.externalUrl ? (
-                              <div className="relative w-full h-[260px] sm:h-[360px] overflow-hidden">
-                                  <iframe
-                                      src={curRoulette.externalUrl}
-                                      title="Ruleta"
-                                      className="w-full bg-slate-950 border-0 absolute left-0 right-0"
-                                      style={{
-                                          height: `${100 + cropTop + cropBottom}%`,
-                                          top: `-${cropTop}%`,
-                                          transform: zoom > 1 ? `scale(${zoom})` : undefined,
-                                          transformOrigin: 'center center',
-                                      }}
-                                      allow="autoplay; fullscreen; clipboard-read; clipboard-write"
-                                  />
-                              </div>
-                          ) : curRoulette?.imageUrl ? (
-                              <img
-                                  src={curRoulette.imageUrl}
-                                  alt="Ruleta"
-                                  className="max-h-[340px] w-auto object-contain p-2 transition-transform"
-                                  style={zoom > 1 ? { transform: `scale(${zoom})` } : undefined}
-                              />
-                          ) : (
-                              <div className="p-8 text-center space-y-2">
-                                  <div className="text-4xl">🎡</div>
-                                  <p className="text-xs text-slate-400">Pega el enlace de la ruleta arriba o sube una imagen para previsualizarla.</p>
-                              </div>
-                          )}
-                      </div>
-
-                      {bannerPos !== 'top' && ResultControlBar}
-                  </div>
-              </div>
-          );
-      })()}
-
       {/* STREAM GUIDE MODAL */}
       <StreamGuideModal 
         isOpen={showStreamGuide} 
         onClose={() => setShowStreamGuide(false)} 
         matchUrl={window.location.href} 
+        baseUrl={window.location.origin}
+        matchId={liveMatch?.matchId}
       />
 
       {/* TEAM LOGO IMAGE PICKER MODAL */}

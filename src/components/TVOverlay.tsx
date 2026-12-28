@@ -9,6 +9,20 @@ import { calculateSetWinProbability } from '../services/volleyballPrediction';
 import { getVarRelayOrigins, normalizeVarMatchKey } from '../constants/peerConfig';
 import { clearHighlightVideoFromRelay, getHighlightVideoCandidateUrls, getHighlightVideoUrl, getRelayOriginsForAppState } from '../services/cloud';
 import { HIGHLIGHT_CATEGORIES } from './HighlightPickerModal';
+import { computeStandings } from './StandingsTable';
+
+const formatLocalFixtureDate = (dateStr?: string): string => {
+  if (!dateStr) return '';
+  const m = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) {
+    const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    return dt.toLocaleDateString('es-ES', { day: '2-digit', month: '2-digit', year: 'numeric' });
+  }
+  const parsed = new Date(dateStr);
+  return Number.isNaN(parsed.getTime())
+    ? String(dateStr)
+    : parsed.toLocaleDateString('es-ES', { day: '2-digit', month: '2-digit', year: 'numeric' });
+};
 
 interface TVOverlayProps {
   match: LiveMatchState;
@@ -34,6 +48,9 @@ interface TVOverlayProps {
   onModifyRotation?: (teamId: string) => void;
   onSetServe?: (teamId: string) => void;
   onFinishFromMvp?: (mvpPlayerId: string | null) => void;
+  vmixOverlayMode?: boolean;
+  initialChromaMode?: 'none' | 'green' | 'magenta' | 'blue';
+  forceOrientation?: 'horizontal' | 'vertical';
 }
 
 const formatVarSpeedLabel = (rawSpeed?: number): string => {
@@ -1127,7 +1144,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
   match, 
   teamA, 
   teamB, 
-  swapSides = false,
+  swapSides: swapSidesProp = false,
   tournament,
   currentUser,
   onExit, 
@@ -1143,9 +1160,13 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
   onRequestSub,
   onModifyRotation,
   onSetServe,
-  onFinishFromMvp
+  onFinishFromMvp,
+  vmixOverlayMode = false,
+  initialChromaMode,
+  forceOrientation,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const swapSides = Boolean(match.tvSettings?.swapSides ?? swapSidesProp);
   const isViewer = currentUser?.role === 'VIEWER';
   const isAdmin = currentUser?.role === 'ADMIN' || currentUser?.role?.includes('COACH');
 
@@ -1209,8 +1230,17 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
   const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const chromaMode = 'green' as string; // Replaced local state with fallback default
-  const [showUI, setShowUI] = useState(true);
+  const [chromaMode, setChromaMode] = useState<'none' | 'green' | 'magenta' | 'blue'>(
+    initialChromaMode ?? (vmixOverlayMode ? 'none' : 'green')
+  );
+  useEffect(() => {
+    if (initialChromaMode !== undefined) {
+      setChromaMode(initialChromaMode);
+    } else if (vmixOverlayMode) {
+      setChromaMode('none');
+    }
+  }, [initialChromaMode, vmixOverlayMode]);
+  const [showUI, setShowUI] = useState(!vmixOverlayMode);
 
   // --- VAR & REPLAY SYSTEM STATE & HOOKS ---
   const [showVarDashboard, setShowVarDashboard] = useState(false);
@@ -1659,7 +1689,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
 
   // PeerJS Logic (Viewer - Receiver)
   useEffect(() => {
-      if (!isViewer || !match.adminPeerId || viewerStream) return;
+      if (!isViewer || vmixOverlayMode || !match.adminPeerId || viewerStream) return;
 
       const peer = new Peer();
 
@@ -1679,7 +1709,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
       return () => {
           peer.destroy();
       };
-  }, [isViewer, match.adminPeerId]);
+  }, [isViewer, vmixOverlayMode, match.adminPeerId]);
 
   // Determine if it's "Pre-Match" based on status
   const isPreMatch = match.status === 'warmup';
@@ -1688,7 +1718,9 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
   const isSetFinished = match.status === 'finished_set';
 
   // Broadcast Settings
-  const isVertical = match.tvSettings?.style === 'vertical';
+  const isVertical = forceOrientation
+    ? forceOrientation === 'vertical'
+    : match.tvSettings?.style === 'vertical';
 
   // Unified Transitions ("Stinger Effect") with queued flush so no remote button update is ever dropped
   const [visibleState, setVisibleState] = useState({
@@ -1742,7 +1774,11 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
           oldSettings?.showTopPlayersExt !== newSettings?.showTopPlayersExt ||
           oldSettings?.triggerInLogoTransition !== newSettings?.triggerInLogoTransition ||
           oldSettings?.activeEmphasisLogoIndex !== newSettings?.activeEmphasisLogoIndex ||
-          oldSettings?.halftimeActive !== newSettings?.halftimeActive;
+          oldSettings?.halftimeActive !== newSettings?.halftimeActive ||
+          oldSettings?.showStandingsLive !== newSettings?.showStandingsLive ||
+          oldSettings?.standingsGroupFilter !== newSettings?.standingsGroupFilter ||
+          oldSettings?.showMatchupVersus !== newSettings?.showMatchupVersus ||
+          oldSettings?.matchupFixtureId !== newSettings?.matchupFixtureId;
 
       const performStateUpdate = (target: typeof nextProps) => {
           const prevProps = activePropsRef.current;
@@ -1925,7 +1961,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
 
   // Activate Camera Logic
   useEffect(() => {
-    if (isViewer) return; // Skip camera for viewers
+    if (isViewer || vmixOverlayMode) return; // Skip camera for viewers and vMix alpha overlays
     if (chromaMode !== 'none') {
        // Stop any existing stream
        if (videoRef.current && videoRef.current.srcObject) {
@@ -2068,7 +2104,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
          } catch (e) { /* ignore */ }
        }
     };
-  }, [isViewer, selectedDeviceId, chromaMode]);
+  }, [isViewer, vmixOverlayMode, selectedDeviceId, chromaMode]);
 
   // Determine match state
   const sets = match.sets || [];
@@ -2205,7 +2241,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
             <div className="pointer-events-none absolute inset-x-0 bottom-0 h-2 bg-gradient-to-r from-transparent via-amber-400 to-transparent" />
 
             {/* Admin Controls */}
-            {(isAdmin || onFinishFromMvp) && (
+            {(isAdmin || onFinishFromMvp) && !vmixOverlayMode && !isViewer && (
               <div className="absolute top-4 right-4 z-30 flex flex-wrap items-center justify-end gap-2">
                 {onFinishFromMvp && (() => {
                   const hasNextMatch = Boolean(
@@ -2581,36 +2617,37 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
         </div>
       )}
 
-      {/* Background (Chroma Key, Solid Color, or Camera) */}
+      {/* Background (Chroma Key, Solid Color, Camera, or True Alpha Transparent for vMix/OBS) */}
       {chromaMode !== 'none' ? (
-        <div 
-          className="absolute inset-0 w-full h-full pointer-events-none" 
-          style={{ 
-            zIndex: -1, 
-            backgroundColor: chromaMode === 'green' ? '#00FF00' : chromaMode === 'magenta' ? '#FF00FF' : '#0d1b2a' 
-          }} 
+        <div
+          className="absolute inset-0 w-full h-full pointer-events-none"
+          style={{
+            zIndex: -1,
+            backgroundColor:
+              chromaMode === 'green'
+                ? '#00FF00'
+                : chromaMode === 'magenta'
+                ? '#FF00FF'
+                : chromaMode === 'blue'
+                ? '#0000FF'
+                : '#0d1b2a',
+          }}
         />
-      ) : (!isViewer && !cameraError) || (isViewer && viewerStream) ? (
+      ) : vmixOverlayMode ? null : (!isViewer && !cameraError) || (isViewer && viewerStream) ? (
         <>
-            <video 
-                ref={videoRef}
-                autoPlay 
-                playsInline 
-                muted={!isViewer}
-                className="absolute inset-0 w-full h-full object-contain bg-black"
-                style={{ zIndex: -1 }} 
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent pointer-events-none" style={{ zIndex: 0 }}></div>
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            muted={!isViewer}
+            className="absolute inset-0 w-full h-full object-contain bg-black"
+            style={{ zIndex: -1 }}
+          />
+          <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent pointer-events-none" style={{ zIndex: 0 }}></div>
         </>
-      ) : (
-        <div className={`absolute inset-0 w-full h-full ${isViewer ? 'bg-transparent' : 'bg-corp-bg'}`} style={{ zIndex: -1 }}>
-            {/* Viewer Mode: Transparent background for OBS/Overlay usage */}
-            {isViewer && (
-                <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                    {/* Optional Placeholder */}
-                </div>
-            )}
-            <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent pointer-events-none" style={{ zIndex: 0 }}></div>
+      ) : isViewer ? null : (
+        <div className="absolute inset-0 w-full h-full bg-corp-bg" style={{ zIndex: -1 }}>
+          <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent pointer-events-none" style={{ zIndex: 0 }}></div>
         </div>
       )}
 
@@ -2633,7 +2670,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
 
 
       {/* UI Toggle Button (Always visible but subtle) */}
-      {!isViewer && (
+      {!isViewer && !vmixOverlayMode && (
         <div className="absolute top-3 right-3 sm:top-4 sm:right-4 z-[90]">
             <button 
                 onClick={() => setShowUI(!showUI)}
@@ -2646,7 +2683,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
       )}
 
       {/* --- HEADER ELEMENTS (TOP LEFT) - NAV BAR --- */}
-      {showUI && (
+      {showUI && !vmixOverlayMode && (
       <div className="absolute top-3 left-3 right-14 md:right-auto md:top-6 md:left-6 landscape:top-3 landscape:left-4 landscape:scale-90 flex flex-col gap-2.5 z-[85] items-start transition-all">
           
           {/* NAVIGATION BUTTONS */}
@@ -4905,7 +4942,6 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
       {/* --- MEDIO TIEMPO (PANTALLA DIVIDIDA CON PROGRESIÓN DE PUNTOS ESTILO BROADCAST) --- */}
       {Boolean(activeTvSettings?.halftimeActive) &&
         !match.varChallenge?.isActive &&
-        !activeTvSettings?.roulette?.isVisibleOnTV &&
         !replayActive && (() => {
           const leftTeam = swapSides ? teamB : teamA;
           const rightTeam = swapSides ? teamA : teamB;
@@ -5238,7 +5274,6 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
       {Boolean(match.tvSettings?.showDigitalScoreboard) &&
         !activeTvSettings?.halftimeActive &&
         !match.varChallenge?.isActive &&
-        !activeTvSettings?.roulette?.isVisibleOnTV &&
         !replayActive && (() => {
           const leftTeam = swapSides ? teamB : teamA;
           const rightTeam = swapSides ? teamA : teamB;
@@ -5535,135 +5570,358 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
           );
         })()}
 
-      {/* --- RULETA EN VIVO EN PANTALLA TV (SINCRONIZADA POR CÓDIGO O LOCAL) --- */}
-      {activeTvSettings?.roulette?.isVisibleOnTV && (
-        <BroadcastRouletteOverlay roulette={activeTvSettings.roulette} />
-      )}
+      {/* --- TABLA DE POSICIONES EN VIVO (BROADCAST OVERLAY) --- */}
+      {Boolean(activeTvSettings?.showStandingsLive) &&
+        tournament &&
+        !match.varChallenge?.isActive &&
+        !replayActive && (() => {
+          const allGroupKeys = Object.keys(tournament.groups || {});
+          const filter = activeTvSettings?.standingsGroupFilter || 'ALL';
+          const groupsToRender: Array<{ name: string; teamIds: string[] }> =
+            allGroupKeys.length > 0
+              ? (filter !== 'ALL' && tournament.groups?.[filter]
+                  ? [{ name: filter, teamIds: tournament.groups[filter] }]
+                  : allGroupKeys.map((g) => ({ name: g, teamIds: tournament.groups[g] || [] })))
+              : [{ name: 'Tabla General', teamIds: tournament.teams.map((t) => t.id) }];
 
-    </div>
-  );
-};
+          const useTwoCols = !isVertical && groupsToRender.length >= 2;
 
-// --- BROADCAST ROULETTE OVERLAY (SOLO RULETA + ELEGIDO EN ÉNFASIS ARRIBA O ABAJO PARA ESPECTADORES) ---
-const BroadcastRouletteOverlay: React.FC<{ roulette: NonNullable<LiveMatchState['tvSettings']>['roulette'] }> = ({ roulette }) => {
-  const [embedKey] = useState(0);
-  if (!roulette) return null;
+          return (
+            <div className="fixed inset-0 z-[122] flex items-center justify-center p-3 sm:p-6 md:p-8 pointer-events-none animate-in fade-in zoom-in-95 duration-300">
+              <div className={`pointer-events-auto relative w-full ${useTwoCols ? 'max-w-6xl' : isVertical ? 'max-w-lg' : 'max-w-4xl'} max-h-[88vh] bg-[#060c1b]/95 border border-cyan-400/40 rounded-2xl shadow-[0_25px_70px_rgba(0,0,0,0.85)] overflow-hidden flex flex-col backdrop-blur-xl`}>
+                {/* Top Accent Strip */}
+                <div className="h-1.5 w-full bg-gradient-to-r from-cyan-400 via-blue-500 to-indigo-500 shrink-0" />
 
-  const hasExternalEmbed = roulette.displayMode === 'embed' && Boolean(roulette.externalUrl);
-  const hasImage = Boolean(roulette.imageUrl);
-  const eliminated = Array.isArray(roulette.eliminated) ? roulette.eliminated.filter(Boolean) : [];
-  const chosenPerson = roulette.selectedPerson || roulette.winner || null;
-  const chosenStatus: 'eliminado' | 'ganador' | null =
-    roulette.selectedStatus ||
-    (roulette.winner ? 'ganador' : null);
-  const bannerPosition = roulette.bannerPosition || 'bottom';
-  const cropTop = Math.max(0, Math.min(45, Number(roulette.cropTop || 0)));
-  const cropBottom = Math.max(0, Math.min(45, Number(roulette.cropBottom || 0)));
-  const zoom = Math.max(1, Math.min(2.4, Number(roulette.zoom || 1)));
-  const isEliminated = chosenStatus === 'eliminado';
+                {/* Header */}
+                <div className="px-4 sm:px-6 py-3.5 sm:py-4 bg-gradient-to-r from-slate-950 via-[#0c1a38] to-slate-950 border-b border-white/10 flex items-center justify-between gap-3 shrink-0">
+                  <div className="flex items-center gap-3 min-w-0">
+                    {mainLogo ? (
+                      <img src={mainLogo} alt={tournament.name} className="w-10 h-10 sm:w-12 sm:h-12 object-contain shrink-0" />
+                    ) : (
+                      <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-xl bg-cyan-500/20 border border-cyan-400/40 flex items-center justify-center text-xl shrink-0">
+                        🏆
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <span className="text-[10px] font-black uppercase tracking-[0.22em] text-cyan-300 block">
+                        Tabla de Posiciones
+                      </span>
+                      <h2 className="text-lg sm:text-2xl font-black italic uppercase tracking-tight text-white truncate">
+                        {tournament.name}
+                      </h2>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {filter !== 'ALL' && (
+                      <span className="px-2.5 py-1 rounded-lg bg-cyan-500/15 border border-cyan-400/35 text-cyan-200 text-[10px] font-black uppercase tracking-wider">
+                        {filter}
+                      </span>
+                    )}
+                    {isAdmin && !vmixOverlayMode && !isViewer && onUpdateMatch && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateMatch({
+                            tvSettings: {
+                              ...(match.tvSettings || { style: 'horizontal' }),
+                              showStandingsLive: false,
+                            },
+                          })
+                        }
+                        className="w-8 h-8 rounded-lg bg-white/10 hover:bg-red-600 text-white text-xs font-black flex items-center justify-center transition cursor-pointer"
+                        title="Ocultar tabla en vivo"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                </div>
 
-  const ResultBanner = (chosenPerson || eliminated.length > 0) ? (
-    <div className={`w-full px-4 sm:px-7 py-3.5 sm:py-4 transition-all duration-300 ${
-      isEliminated
-        ? 'bg-gradient-to-r from-rose-950/95 via-[#2a0912]/95 to-rose-950/95'
-        : 'bg-gradient-to-r from-[#1a1304]/95 via-[#0e172a]/95 to-[#1a1304]/95'
-    } ${
-      bannerPosition === 'top' ? 'border-b-2 border-amber-400/70' : 'border-t-2 border-amber-400/70'
-    }`}>
-      {chosenPerson && (
-        <div
-          key={`${chosenPerson}-${chosenStatus || 'elegido'}`}
-          className={`animate-in zoom-in-95 fade-in duration-300 rounded-2xl px-4 sm:px-6 py-3 border-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 shadow-2xl ${
-            isEliminated
-              ? 'bg-rose-600/20 border-rose-400 shadow-[0_0_28px_rgba(244,63,94,0.45)]'
-              : 'bg-amber-400/20 border-amber-300 shadow-[0_0_32px_rgba(251,191,36,0.55)]'
-          }`}
-        >
-          <div className="flex flex-col sm:flex-row items-center justify-center sm:justify-start gap-2.5 min-w-0">
-            <span className={`px-3 py-1 rounded-lg text-[11px] sm:text-xs font-black uppercase tracking-widest shrink-0 shadow ${
-              isEliminated
-                ? 'bg-rose-600 text-white'
-                : 'bg-amber-400 text-slate-950'
-            }`}>
-              {isEliminated ? '✨ ELEGIDO • ❌ ELIMINADO' : '✨ ELEGIDO • 🏆 GANADOR'}
-            </span>
-            <span className={`text-2xl sm:text-4xl font-black uppercase tracking-wide truncate drop-shadow-[0_2px_14px_rgba(0,0,0,0.8)] ${
-              isEliminated ? 'text-rose-100' : 'text-amber-200'
-            }`}>
-              {chosenPerson}
-            </span>
-          </div>
-          {roulette.winner && isEliminated && (
-            <div className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-400 text-slate-950 shrink-0 shadow">
-              <span className="text-[10px] font-black uppercase">🏆 Ganador:</span>
-              <span className="text-xs sm:text-sm font-black uppercase">{roulette.winner}</span>
+                {/* Tables Grid */}
+                <div className={`p-3 sm:p-5 overflow-y-auto grid gap-4 ${useTwoCols ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'}`}>
+                  {groupsToRender.map((grp) => {
+                    const rows = computeStandings(
+                      tournament,
+                      grp.name === 'Tabla General' ? 'General' : grp.name,
+                      grp.teamIds
+                    );
+                    return (
+                      <div key={grp.name} className="bg-slate-950/75 border border-white/10 rounded-xl overflow-hidden shadow-lg">
+                        <div className="px-3.5 py-2 bg-gradient-to-r from-cyan-950/70 to-transparent border-b border-white/10 flex items-center justify-between">
+                          <h3 className="text-xs sm:text-sm font-black uppercase italic tracking-wider text-white border-l-4 border-cyan-400 pl-2.5">
+                            {grp.name}
+                          </h3>
+                          <span className="text-[10px] font-bold text-slate-400 uppercase">
+                            {rows.length} equipos
+                          </span>
+                        </div>
+                        <table className="w-full text-[11px] sm:text-xs text-left">
+                          <thead className="bg-black/40 text-slate-400 uppercase font-black text-[9px] sm:text-[10px] tracking-widest border-b border-white/10">
+                            <tr>
+                              <th className="px-2 py-2 text-center w-8">#</th>
+                              <th className="px-2 py-2">Equipo</th>
+                              <th className="px-2 py-2 text-center text-cyan-300">PTS</th>
+                              <th className="px-1.5 py-2 text-center">PJ</th>
+                              <th className="px-1.5 py-2 text-center text-emerald-400">PG</th>
+                              <th className="px-1.5 py-2 text-center text-rose-400">PP</th>
+                              <th className="px-2 py-2 text-center">Sets</th>
+                              <th className="px-2 py-2 text-center">Ratio</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-white/5">
+                            {rows.map((row, idx) => {
+                              const t = tournament.teams.find((tm) => tm.id === row.teamId);
+                              if (!t) return null;
+                              const setRatio =
+                                row.setsLost === 0
+                                  ? row.setsWon > 0
+                                    ? 'MAX'
+                                    : '-'
+                                  : (row.setsWon / row.setsLost).toFixed(2);
+                              const isLeader = idx === 0 && row.played > 0;
+                              return (
+                                <tr
+                                  key={row.teamId}
+                                  className={isLeader ? 'bg-cyan-500/10' : idx % 2 === 1 ? 'bg-white/[0.02]' : ''}
+                                >
+                                  <td className={`px-2 py-2 text-center font-black tabular-nums ${isLeader ? 'text-amber-300' : 'text-slate-400'}`}>
+                                    {idx + 1}
+                                  </td>
+                                  <td className="px-2 py-2 font-bold text-white">
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      {t.logoUrl ? (
+                                        <img src={t.logoUrl} alt="" className="w-6 h-6 object-contain shrink-0" />
+                                      ) : (
+                                        <div
+                                          className="w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-black text-white shrink-0 border border-white/15"
+                                          style={{ backgroundColor: t.color || '#1e3a8a' }}
+                                        >
+                                          {t.name.charAt(0).toUpperCase()}
+                                        </div>
+                                      )}
+                                      <span className="truncate uppercase tracking-tight">{t.name}</span>
+                                    </div>
+                                  </td>
+                                  <td className="px-2 py-2 text-center font-black text-cyan-300 text-sm sm:text-base tabular-nums">
+                                    {row.points}
+                                  </td>
+                                  <td className="px-1.5 py-2 text-center font-mono text-slate-200 tabular-nums">
+                                    {row.played}
+                                  </td>
+                                  <td className="px-1.5 py-2 text-center font-mono text-emerald-400 tabular-nums">
+                                    {row.won}
+                                  </td>
+                                  <td className="px-1.5 py-2 text-center font-mono text-rose-400 tabular-nums">
+                                    {row.lost}
+                                  </td>
+                                  <td className="px-2 py-2 text-center font-mono text-slate-300 tabular-nums whitespace-nowrap">
+                                    {row.setsWon}-{row.setsLost}
+                                  </td>
+                                  <td className="px-2 py-2 text-center font-mono text-slate-400 tabular-nums">
+                                    {setRatio}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
-          )}
-        </div>
-      )}
+          );
+        })()}
 
-      {eliminated.length > 0 && (
-        <div className="mt-2.5 pt-2 border-t border-white/10 flex flex-wrap items-center justify-center sm:justify-start gap-1.5">
-          <span className="text-[10px] font-black uppercase tracking-wider text-rose-300 mr-1">
-            Eliminados ({eliminated.length}):
-          </span>
-          {eliminated.map((person, idx) => (
-            <span
-              key={`${person}-${idx}`}
-              className="px-2.5 py-0.5 rounded-md bg-rose-950/80 border border-rose-500/40 text-[11px] font-bold text-rose-200 line-through decoration-rose-400"
-            >
-              {idx + 1}. {person}
-            </span>
-          ))}
-        </div>
-      )}
-    </div>
-  ) : null;
+      {/* --- VERSUS DE EQUIPOS QUE VAN A JUGAR (BROADCAST OVERLAY) --- */}
+      {Boolean(activeTvSettings?.showMatchupVersus) &&
+        tournament &&
+        !match.varChallenge?.isActive &&
+        !replayActive && (() => {
+          const allFixtures = tournament.fixtures || [];
+          const requestedId = activeTvSettings?.matchupFixtureId;
+          const isReadyFixture = (f: typeof allFixtures[number]) =>
+            Boolean(f.teamAId && f.teamBId) &&
+            !f.teamAId.startsWith('PLACEHOLDER') &&
+            !f.teamBId.startsWith('PLACEHOLDER');
 
-  const iframeHeightPercent = 100 + cropTop + cropBottom;
+          const targetFixture =
+            (requestedId ? allFixtures.find((f) => f.id === requestedId) : undefined) ||
+            allFixtures.find((f) => f.id !== match.matchId && f.status !== 'finished' && isReadyFixture(f)) ||
+            allFixtures.find((f) => f.id === match.matchId);
 
-  return (
-    <div className="fixed inset-0 z-[125] flex items-center justify-center p-3 sm:p-6 bg-black/55 backdrop-blur-sm pointer-events-none animate-in fade-in zoom-in-95 duration-300">
-      <div className={`pointer-events-auto bg-[#0a1324]/95 border-2 border-amber-400/80 rounded-3xl overflow-hidden shadow-[0_25px_70px_rgba(0,0,0,0.9)] flex flex-col w-full ${
-        hasExternalEmbed ? 'max-w-3xl h-[78vh] max-h-[680px]' : 'max-w-xl max-h-[86vh]'
-      }`}>
-        {bannerPosition === 'top' && ResultBanner}
+          if (!targetFixture) return null;
 
-        {/* Solo la Ruleta (sin títulos ni controles extra) */}
-        <div className="flex-1 min-h-0 flex items-center justify-center bg-slate-950/90 overflow-hidden relative">
-          {hasExternalEmbed && roulette.externalUrl ? (
-            <div className="relative w-full h-full overflow-hidden">
-              <iframe
-                key={embedKey}
-                src={roulette.externalUrl}
-                title="Ruleta"
-                className="w-full bg-slate-950 border-0 absolute left-0 right-0"
-                style={{
-                  height: `${iframeHeightPercent}%`,
-                  top: `-${cropTop}%`,
-                  transform: zoom > 1 ? `scale(${zoom})` : undefined,
-                  transformOrigin: 'center center',
-                }}
-                allow="autoplay; fullscreen; clipboard-read; clipboard-write"
-              />
+          const vTeamA = tournament.teams.find((t) => t.id === targetFixture.teamAId);
+          const vTeamB = tournament.teams.find((t) => t.id === targetFixture.teamBId);
+          if (!vTeamA || !vTeamB) return null;
+
+          const groupKey = targetFixture.group && tournament.groups?.[targetFixture.group] ? targetFixture.group : 'General';
+          const groupTeamIds =
+            groupKey !== 'General' && tournament.groups?.[groupKey]
+              ? tournament.groups[groupKey]
+              : tournament.teams.map((t) => t.id);
+          const standingsRows = computeStandings(tournament, groupKey, groupTeamIds);
+          const findTeamMeta = (tid: string) => {
+            const idx = standingsRows.findIndex((r) => r.teamId === tid);
+            if (idx === -1) return null;
+            return { rank: idx + 1, ...standingsRows[idx] };
+          };
+          const metaA = findTeamMeta(vTeamA.id);
+          const metaB = findTeamMeta(vTeamB.id);
+
+          const isLiveFixture = targetFixture.id === match.matchId && targetFixture.status !== 'finished';
+          const statusBadge =
+            targetFixture.status === 'finished'
+              ? { label: `FINAL · ${targetFixture.resultString || ''}`, cls: 'bg-slate-700/90 text-slate-200 border-white/20' }
+              : isLiveFixture
+              ? { label: 'EN VIVO', cls: 'bg-red-600 text-white border-red-300/60' }
+              : { label: 'PRÓXIMO PARTIDO', cls: 'bg-amber-400 text-slate-950 border-amber-200' };
+
+          const dateLabel = formatLocalFixtureDate(targetFixture.date);
+          const timeLabel = targetFixture.time || '';
+
+          return (
+            <div className="fixed inset-0 z-[123] flex items-center justify-center p-3 sm:p-6 md:p-8 pointer-events-none animate-in fade-in zoom-in-95 duration-300">
+              <div className={`pointer-events-auto relative w-full ${isVertical ? 'max-w-md' : 'max-w-5xl'} rounded-3xl overflow-hidden border border-white/20 shadow-[0_30px_90px_rgba(0,0,0,0.88)] bg-gradient-to-br from-[#070d1e]/97 via-[#0d152e]/97 to-[#1a0d1c]/97 backdrop-blur-xl`}>
+                {/* Accent Top Bar */}
+                <div className="h-1.5 w-full bg-gradient-to-r from-cyan-400 via-amber-400 to-rose-500" />
+
+                {/* Subtle Background Glows */}
+                <div className="pointer-events-none absolute -left-24 top-1/2 -translate-y-1/2 w-72 h-72 rounded-full bg-cyan-500/20 blur-[90px]" />
+                <div className="pointer-events-none absolute -right-24 top-1/2 -translate-y-1/2 w-72 h-72 rounded-full bg-rose-500/20 blur-[90px]" />
+
+                {isAdmin && !vmixOverlayMode && !isViewer && onUpdateMatch && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateMatch({
+                        tvSettings: {
+                          ...(match.tvSettings || { style: 'horizontal' }),
+                          showMatchupVersus: false,
+                        },
+                      })
+                    }
+                    className="absolute top-3.5 right-3.5 z-20 w-8 h-8 rounded-lg bg-white/10 hover:bg-red-600 text-white text-xs font-black flex items-center justify-center transition cursor-pointer"
+                    title="Ocultar Versus en vivo"
+                  >
+                    ✕
+                  </button>
+                )}
+
+                {/* Header */}
+                <div className="relative z-10 px-5 pt-5 pb-3 flex flex-col items-center text-center gap-2 border-b border-white/10">
+                  <div className="flex items-center justify-center gap-2.5">
+                    {mainLogo && <img src={mainLogo} alt="" className="w-8 h-8 sm:w-10 sm:h-10 object-contain" />}
+                    <span className="text-xs sm:text-sm font-black uppercase tracking-[0.22em] text-slate-200">
+                      {tournament.name}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-center gap-2 flex-wrap">
+                    <span className={`px-3 py-1 rounded-full text-[10px] sm:text-xs font-black uppercase tracking-[0.18em] border ${statusBadge.cls}`}>
+                      {statusBadge.label}
+                    </span>
+                    {targetFixture.group && (
+                      <span className="px-3 py-1 rounded-full text-[10px] sm:text-xs font-bold uppercase tracking-wider bg-white/10 border border-white/15 text-cyan-200">
+                        {targetFixture.group}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Teams Face-off */}
+                <div className={`relative z-10 px-5 sm:px-8 py-7 sm:py-10 flex ${isVertical ? 'flex-col gap-5' : 'flex-col sm:flex-row items-center justify-between gap-6'}`}>
+                  {/* Team A */}
+                  <div className="flex-1 w-full flex flex-col items-center text-center gap-3 min-w-0">
+                    <div
+                      className="w-24 h-24 sm:w-32 sm:h-32 md:w-36 md:h-36 rounded-2xl bg-slate-950/80 border-2 p-3 flex items-center justify-center shadow-[0_0_35px_rgba(34,211,238,0.28)]"
+                      style={{ borderColor: vTeamA.color || '#22d3ee' }}
+                    >
+                      {vTeamA.logoUrl ? (
+                        <img src={vTeamA.logoUrl} alt={vTeamA.name} className="w-full h-full object-contain drop-shadow-xl" />
+                      ) : (
+                        <span className="text-4xl sm:text-5xl font-black text-cyan-300">
+                          {vTeamA.name.slice(0, 2).toUpperCase()}
+                        </span>
+                      )}
+                    </div>
+                    <h2 className="text-xl sm:text-3xl md:text-4xl font-black italic uppercase tracking-tight text-white leading-tight break-words max-w-full">
+                      {vTeamA.name}
+                    </h2>
+                    {metaA && (
+                      <div className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-cyan-500/15 border border-cyan-400/35 text-[11px] sm:text-xs font-bold text-cyan-200 uppercase tabular-nums">
+                        <span>{metaA.rank}°</span>
+                        <span className="opacity-50">•</span>
+                        <span>{metaA.points} PTS</span>
+                        <span className="opacity-50">•</span>
+                        <span>{metaA.won}-{metaA.lost}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Center VS Emblem */}
+                  <div className="flex flex-col items-center justify-center shrink-0">
+                    <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-gradient-to-br from-amber-300 via-amber-500 to-orange-600 p-[3px] shadow-[0_0_40px_rgba(251,191,36,0.5)]">
+                      <div className="w-full h-full rounded-full bg-slate-950 flex items-center justify-center">
+                        <span className="text-2xl sm:text-3xl font-black italic tracking-tighter text-transparent bg-clip-text bg-gradient-to-b from-amber-200 to-amber-500">
+                          VS
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Team B */}
+                  <div className="flex-1 w-full flex flex-col items-center text-center gap-3 min-w-0">
+                    <div
+                      className="w-24 h-24 sm:w-32 sm:h-32 md:w-36 md:h-36 rounded-2xl bg-slate-950/80 border-2 p-3 flex items-center justify-center shadow-[0_0_35px_rgba(244,63,94,0.28)]"
+                      style={{ borderColor: vTeamB.color || '#f43f5e' }}
+                    >
+                      {vTeamB.logoUrl ? (
+                        <img src={vTeamB.logoUrl} alt={vTeamB.name} className="w-full h-full object-contain drop-shadow-xl" />
+                      ) : (
+                        <span className="text-4xl sm:text-5xl font-black text-rose-300">
+                          {vTeamB.name.slice(0, 2).toUpperCase()}
+                        </span>
+                      )}
+                    </div>
+                    <h2 className="text-xl sm:text-3xl md:text-4xl font-black italic uppercase tracking-tight text-white leading-tight break-words max-w-full">
+                      {vTeamB.name}
+                    </h2>
+                    {metaB && (
+                      <div className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-rose-500/15 border border-rose-400/35 text-[11px] sm:text-xs font-bold text-rose-200 uppercase tabular-nums">
+                        <span>{metaB.rank}°</span>
+                        <span className="opacity-50">•</span>
+                        <span>{metaB.points} PTS</span>
+                        <span className="opacity-50">•</span>
+                        <span>{metaB.won}-{metaB.lost}</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Date & Time Footer */}
+                {(dateLabel || timeLabel) && (
+                  <div className="relative z-10 px-5 py-3.5 bg-black/50 border-t border-white/10 flex items-center justify-center gap-4 sm:gap-6 flex-wrap text-xs sm:text-sm font-black uppercase tracking-wider text-slate-200">
+                    {dateLabel && (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span>📅</span>
+                        <span>{dateLabel}</span>
+                      </span>
+                    )}
+                    {timeLabel && (
+                      <span className="inline-flex items-center gap-1.5 text-amber-300">
+                        <span>⏰</span>
+                        <span>{timeLabel}</span>
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
-          ) : hasImage ? (
-            <img
-              key={embedKey}
-              src={roulette.imageUrl}
-              alt="Ruleta"
-              className="w-full h-full max-h-[440px] object-contain p-2 transition-transform duration-500"
-              style={zoom > 1 ? { transform: `scale(${zoom})` } : undefined}
-            />
-          ) : (
-            <div className="p-10 text-center">
-              <div className="text-5xl">{roulette.isSpinning ? '🌀' : '🎡'}</div>
-            </div>
-          )}
-        </div>
+          );
+        })()}
 
-        {bannerPosition !== 'top' && ResultBanner}
-      </div>
     </div>
   );
 };

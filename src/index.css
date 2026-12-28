@@ -32,6 +32,18 @@ body {
   background-color: #0d1b2a;
 }
 
+/* True alpha transparency mode for vMix / OBS Web Browser overlays */
+html.vmix-overlay,
+html.vmix-overlay body,
+html.vmix-overlay #root {
+  background: transparent !important;
+  background-color: transparent !important;
+  overflow: hidden !important;
+}
+html.vmix-overlay ::-webkit-scrollbar {
+  display: none;
+}
+
 /* Construction Animations */
 @keyframes slideInLeft {
   from { transform: scaleX(0); }

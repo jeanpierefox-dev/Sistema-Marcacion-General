@@ -183,7 +183,11 @@ export interface LiveMatchState {
     halftimeLeftCamId?: string;
     halftimeRightCamId?: string;
     halftimeSubtitle?: string;
-    roulette?: RouletteState;
+    swapSides?: boolean;
+    showStandingsLive?: boolean;
+    standingsGroupFilter?: string;
+    showMatchupVersus?: boolean;
+    matchupFixtureId?: string;
     mvpAward?: MvpAwardState;
     showScoreboard?: boolean;
     showDigitalScoreboard?: boolean;
@@ -207,32 +211,6 @@ export interface MvpAwardState {
   tournamentName?: string;
   tournamentLogoUrl?: string;
   updatedAt?: number;
-}
-
-export interface RouletteState {
-  syncCode?: string;
-  externalUrl?: string;
-  imageUrl?: string;
-  frameAllowed?: boolean;
-  displayMode?: 'wheel' | 'embed' | 'image';
-  isVisibleOnTV: boolean;
-  title: string;
-  items: string[];
-  spunData?: Record<string, any> | string[];
-  selectedPerson?: string | null;
-  selectedStatus?: 'eliminado' | 'ganador' | null;
-  eliminated?: string[];
-  bannerPosition?: 'top' | 'bottom';
-  cropTop?: number;
-  cropBottom?: number;
-  zoom?: number;
-  isSpinning: boolean;
-  targetIndex?: number;
-  winner?: string | null;
-  spinTrigger?: number;
-  rotationDeg?: number;
-  updatedAt?: number | string;
-  explicitlyActivatedAt?: number;
 }
 
 export interface VarChallengeState {
