@@ -7,7 +7,6 @@ interface LoginProps {
   users: User[];
   isCloudConnected: boolean; 
   onOpenCloudConfig: () => void;
-  onEnterTransmitter?: () => void;
 }
 
 const AppLogoLarge = () => (
@@ -26,7 +25,7 @@ const AppLogoLarge = () => (
     </svg>
 );
 
-export const Login: React.FC<LoginProps> = ({ onLogin, users, isCloudConnected, onOpenCloudConfig, onEnterTransmitter }) => {
+export const Login: React.FC<LoginProps> = ({ onLogin, users, isCloudConnected, onOpenCloudConfig }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
@@ -107,15 +106,6 @@ export const Login: React.FC<LoginProps> = ({ onLogin, users, isCloudConnected, 
             >
                 Iniciar Sesión
             </button>
-            {onEnterTransmitter && (
-              <button
-                type="button"
-                onClick={onEnterTransmitter}
-                className="w-full bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold py-3.5 rounded-lg border border-white/5 shadow-md transition-all transform active:scale-[0.98] mt-3 text-sm uppercase tracking-wide flex items-center justify-center gap-2 min-h-[46px]"
-              >
-                <span>📱</span> Conectar Celular (Código Cámara VAR)
-              </button>
-            )}
             </form>
             
              <div className="mt-6 pt-4 border-t border-white/5 flex justify-between items-center text-xs text-slate-500">

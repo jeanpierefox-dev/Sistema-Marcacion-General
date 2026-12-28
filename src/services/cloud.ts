@@ -1082,12 +1082,17 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
 
     const normalized = data !== undefined ? data : null;
     const serialized = JSON.stringify(normalized);
+    // Ignore echoes of the exact state this tab already pushed locally
+    if (lastPushedSerialized[path] && serialized === lastPushedSerialized[path]) {
+      return;
+    }
 
     if (opts.source === 'ws' || opts.source === 'sse' || opts.source === 'poll') {
       const originKey = opts.origin || localOriginKey;
       const isCrossOrigin = originKey !== localOriginKey;
       const incomingSeq = Number(opts.serverSeq || 0);
       const incomingTs = Number(opts.serverTs || 0);
+      const sinceLocalPush = Date.now() - (lastLocalPushWallTs[path] || 0);
 
       // If the server restarted with a new bootId, reset its seq/ts trackers so updates are never dropped
       if (opts.bootId && lastBootByOrigin[originKey] && lastBootByOrigin[originKey] !== opts.bootId) {
@@ -1103,8 +1108,19 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
       if (incomingSeq > 0 && prevOriginSeq > 0 && incomingSeq < prevOriginSeq) return;
       if (incomingSeq === 0 && incomingTs > 0 && prevOriginTs > 0 && incomingTs < prevOriginTs) return;
 
-      // Avoid a slightly delayed cross-origin poll reverting a button pressed moments ago on this tab
-      if (isCrossOrigin && opts.source === 'poll' && Date.now() - (lastLocalPushWallTs[path] || 0) < 1200) {
+      // Guard against delayed polls, cross-origin echoes, or older server timestamps reverting a recent local click
+      if (isCrossOrigin && sinceLocalPush < 2500) {
+        return;
+      }
+      if (opts.source === 'poll' && sinceLocalPush < 2000) {
+        return;
+      }
+      if (
+        incomingTs > 0 &&
+        lastLocalPushWallTs[path] &&
+        sinceLocalPush < 2500 &&
+        incomingTs < lastLocalPushWallTs[path] - 1000
+      ) {
         return;
       }
 
@@ -1117,7 +1133,9 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
 
       if (serialized === lastDeliveredSerialized) return;
       lastDeliveredSerialized = serialized;
-      delete lastPushedSerialized[path];
+      if (lastPushedSerialized[path] && serialized !== lastPushedSerialized[path]) {
+        delete lastPushedSerialized[path];
+      }
       if (MESH_CORE_PATHS.includes(path as any)) {
         meshLatestByPath[path] = { data: normalized, ts: incomingTs || Date.now() };
       }
@@ -1129,7 +1147,9 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
     if (opts.source === 'broadcast') {
       if (serialized === lastDeliveredSerialized) return;
       lastDeliveredSerialized = serialized;
-      delete lastPushedSerialized[path];
+      if (lastPushedSerialized[path] && serialized !== lastPushedSerialized[path]) {
+        delete lastPushedSerialized[path];
+      }
       if (MESH_CORE_PATHS.includes(path as any)) {
         meshLatestByPath[path] = { data: normalized, ts: Date.now() };
       }
@@ -1140,13 +1160,19 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
 
     if (opts.source === 'p2p') {
       const p2pTs = Number(opts.serverTs || 0);
-      if (Date.now() - (lastLocalPushWallTs[path] || 0) < 350 && p2pTs > 0 && p2pTs < (lastLocalPushWallTs[path] || 0)) {
+      if (
+        Date.now() - (lastLocalPushWallTs[path] || 0) < 2000 &&
+        p2pTs > 0 &&
+        p2pTs < (lastLocalPushWallTs[path] || 0)
+      ) {
         return;
       }
       if (p2pTs > lastAcceptedTs) lastAcceptedTs = p2pTs;
       if (serialized === lastDeliveredSerialized) return;
       lastDeliveredSerialized = serialized;
-      delete lastPushedSerialized[path];
+      if (lastPushedSerialized[path] && serialized !== lastPushedSerialized[path]) {
+        delete lastPushedSerialized[path];
+      }
       meshLatestByPath[path] = { data: normalized, ts: p2pTs || Date.now() };
       saveLocalAppState(path, normalized, p2pTs || Date.now());
       onData(normalized as T | null);
@@ -1155,15 +1181,30 @@ export const syncData = <T>(path: string, onData: (data: T | null) => void): (()
 
     if (opts.source === 'firestore') {
       const docMs = Number(opts.firestoreMs || 0);
-      // Short local echo guard so our just-pressed button isn't reverted before the write finishes
-      if (Date.now() - (lastLocalPushWallTs[path] || 0) < 1200) return;
+      const nowWall = Date.now();
+      // Never accept Firestore snapshots while a local write is debounced, queued, in flight, or quota-paused
+      if (
+        firestoreWriteTimers[path] ||
+        pendingFirestorePayloads[path] !== undefined ||
+        inFlightFirestoreWrites[path]
+      ) {
+        return;
+      }
+      if (nowWall < Math.max(firestoreQuotaCooldownUntil, getQuotaPauseUntil())) {
+        return;
+      }
+      // Extended local echo guard so debounced + networked Firestore writes don't flash back old state
+      if (nowWall - (lastLocalPushWallTs[path] || 0) < 3500) return;
+      if (lastFirestoreWriteDoneTs[path] && nowWall - lastFirestoreWriteDoneTs[path] < 2000) return;
       // Only compare Firestore timestamps against previous Firestore timestamps (same server clock!)
       if (docMs > 0 && lastFirestoreTs > 0 && docMs < lastFirestoreTs) return;
       if (docMs > lastFirestoreTs) lastFirestoreTs = docMs;
       if (docMs > lastAcceptedTs) lastAcceptedTs = docMs;
       if (serialized === lastDeliveredSerialized) return;
       lastDeliveredSerialized = serialized;
-      delete lastPushedSerialized[path];
+      if (lastPushedSerialized[path] && serialized !== lastPushedSerialized[path]) {
+        delete lastPushedSerialized[path];
+      }
       saveLocalAppState(path, normalized, docMs || Date.now());
       onData(normalized as T | null);
     }
@@ -1320,6 +1361,8 @@ const lastPushedSerialized: Record<string, string> = {};
 const lastFirestoreSerialized: Record<string, string> = {};
 const firestoreWriteTimers: Record<string, ReturnType<typeof setTimeout>> = {};
 const pendingFirestorePayloads: Record<string, any> = {};
+const inFlightFirestoreWrites: Record<string, boolean> = {};
+const lastFirestoreWriteDoneTs: Record<string, number> = {};
 let firestoreQuotaCooldownUntil = getQuotaPauseUntil();
 let quotaWarningLogged = false;
 
@@ -1351,6 +1394,7 @@ const flushFirestoreWrite = async (path: string, keepalive = false) => {
     return;
   }
 
+  inFlightFirestoreWrites[path] = true;
   try {
     const projectId = firebaseConfig.projectId;
     const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
@@ -1398,6 +1442,7 @@ const flushFirestoreWrite = async (path: string, keepalive = false) => {
         throw new Error(`Firestore HTTP ${resp.status}: ${errText}`);
       }
       lastFirestoreSerialized[path] = compactSerialized;
+      lastFirestoreWriteDoneTs[path] = Date.now();
       return;
     }
 
@@ -1408,6 +1453,7 @@ const flushFirestoreWrite = async (path: string, keepalive = false) => {
       updatedAt: new Date().toISOString()
     });
     lastFirestoreSerialized[path] = compactSerialized;
+    lastFirestoreWriteDoneTs[path] = Date.now();
   } catch (error) {
     if (isQuotaError(error)) {
       const pauseUntil = Date.now() + 15 * 60 * 1000;
@@ -1420,6 +1466,8 @@ const flushFirestoreWrite = async (path: string, keepalive = false) => {
       return;
     }
     console.warn(`Cloud sync warning (app_state/${path}):`, error instanceof Error ? error.message : error);
+  } finally {
+    delete inFlightFirestoreWrites[path];
   }
 };
 

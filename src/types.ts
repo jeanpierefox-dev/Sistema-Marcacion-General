@@ -238,6 +238,7 @@ export interface VarChallengeState {
   liveStreamMode?: 'replay' | 'live';
   selectedRegion?: { x: number; y: number; w: number; h: number } | null;
   verdict?: 'IN_PROGRESS' | 'BALL_IN' | 'BALL_OUT' | 'TOUCH_NET' | 'TOUCH_BLOCK' | 'CONFIRMED' | 'OVERTURNED' | null;
+  challengeResult?: 'SUCCESSFUL' | 'UNSUCCESSFUL' | null;
   slowMoSpeed?: number;
   replayFrameIndex?: number;
   simulatedIn?: boolean;

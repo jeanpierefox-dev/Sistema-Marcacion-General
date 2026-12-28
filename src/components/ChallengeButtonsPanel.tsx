@@ -102,7 +102,8 @@ export const ChallengeButtonsPanel: React.FC<ChallengeButtonsPanelProps> = ({
   const pushEmphasisTitle = (
     type: VarChallengeState['challengeType'],
     label: string,
-    verdict: VarChallengeState['verdict'] = 'IN_PROGRESS'
+    verdict: VarChallengeState['verdict'] = 'IN_PROGRESS',
+    challengeResult: VarChallengeState['challengeResult'] = null
   ) => {
     const cleanLabel = label.trim().toUpperCase() || 'REVISIÓN DE JUGADA';
     onUpdateMatch({
@@ -115,6 +116,7 @@ export const ChallengeButtonsPanel: React.FC<ChallengeButtonsPanelProps> = ({
         challengeLabel: cleanLabel,
         cameraAngle: 'title',
         verdict,
+        challengeResult,
         slowMoSpeed: 1,
         updatedAt: Date.now(),
       },
@@ -123,17 +125,54 @@ export const ChallengeButtonsPanel: React.FC<ChallengeButtonsPanelProps> = ({
 
   const handleSetVerdict = (verdict: NonNullable<VarChallengeState['verdict']>) => {
     if (activeChallenge) {
+      const autoResult: VarChallengeState['challengeResult'] =
+        verdict === 'CONFIRMED'
+          ? 'SUCCESSFUL'
+          : verdict === 'OVERTURNED'
+          ? 'UNSUCCESSFUL'
+          : verdict === 'IN_PROGRESS'
+          ? null
+          : activeChallenge.challengeResult ?? null;
       onUpdateMatch({
         varChallenge: {
           ...activeChallenge,
           emphasisOnly: true,
           verdict,
+          challengeResult: autoResult,
           updatedAt: Date.now(),
         },
       });
       return;
     }
-    pushEmphasisTitle('general', 'REVISIÓN DE JUGADA', verdict);
+    const autoResult: VarChallengeState['challengeResult'] =
+      verdict === 'CONFIRMED' ? 'SUCCESSFUL' : verdict === 'OVERTURNED' ? 'UNSUCCESSFUL' : null;
+    pushEmphasisTitle('general', 'REVISIÓN DE JUGADA', verdict, autoResult);
+  };
+
+  const handleSetChallengeResult = (result: 'SUCCESSFUL' | 'UNSUCCESSFUL') => {
+    if (activeChallenge) {
+      onUpdateMatch({
+        varChallenge: {
+          ...activeChallenge,
+          emphasisOnly: true,
+          challengeResult: result,
+          verdict:
+            activeChallenge.verdict && activeChallenge.verdict !== 'IN_PROGRESS'
+              ? activeChallenge.verdict
+              : result === 'SUCCESSFUL'
+              ? 'CONFIRMED'
+              : 'OVERTURNED',
+          updatedAt: Date.now(),
+        },
+      });
+      return;
+    }
+    pushEmphasisTitle(
+      'general',
+      'REVISIÓN DE JUGADA',
+      result === 'SUCCESSFUL' ? 'CONFIRMED' : 'OVERTURNED',
+      result
+    );
   };
 
   const handleHideFromLive = () => {
@@ -165,7 +204,7 @@ export const ChallengeButtonsPanel: React.FC<ChallengeButtonsPanelProps> = ({
               Botones de Desafío en Vivo
             </h3>
             <p className="text-[11px] text-slate-400">
-              Toca un botón para mostrar solo el título como énfasis en el En Vivo antes de mostrar el desafío.
+              Se muestra en la esquina superior derecha del En Vivo para dejar libre el video de la jugada.
             </p>
           </div>
         </div>
@@ -290,29 +329,65 @@ export const ChallengeButtonsPanel: React.FC<ChallengeButtonsPanelProps> = ({
       </div>
 
       {/* Verdict Quick Buttons */}
-      <div className="pt-2 border-t border-white/10 space-y-2">
-        <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block">
-          Estado / Decisión Arbitral en el Título
-        </span>
-        <div className="flex flex-wrap gap-2">
-          {VERDICT_OPTIONS.map((v) => {
-            const isSelected = activeChallenge?.verdict === v.id;
-            return (
-              <button
-                key={v.id}
-                type="button"
-                onClick={() => handleSetVerdict(v.id)}
-                className={`px-3 py-2 rounded-lg border text-[11px] font-black uppercase tracking-wider transition flex items-center gap-1.5 min-h-[36px] ${
-                  isSelected
-                    ? `${v.activeClass} shadow-md`
-                    : 'bg-white/5 hover:bg-white/10 text-slate-300 border-white/10'
-                }`}
-              >
-                <span>{v.icon}</span>
-                <span>{v.label}</span>
-              </button>
-            );
-          })}
+      <div className="pt-2 border-t border-white/10 space-y-3">
+        <div className="space-y-1.5">
+          <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block">
+            Resultado del Challenge
+          </span>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => handleSetChallengeResult('SUCCESSFUL')}
+              className={`px-3.5 py-2.5 rounded-xl border text-xs font-black uppercase tracking-wider transition flex items-center justify-center gap-2 min-h-[42px] ${
+                activeChallenge?.challengeResult === 'SUCCESSFUL' ||
+                (!activeChallenge?.challengeResult && activeChallenge?.verdict === 'CONFIRMED')
+                  ? 'bg-emerald-500 text-slate-950 border-emerald-200 shadow-[0_0_18px_rgba(16,185,129,0.45)]'
+                  : 'bg-emerald-950/35 hover:bg-emerald-900/50 text-emerald-200 border-emerald-500/35'
+              }`}
+            >
+              <span>✅</span>
+              <span>Challenge Acertado</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSetChallengeResult('UNSUCCESSFUL')}
+              className={`px-3.5 py-2.5 rounded-xl border text-xs font-black uppercase tracking-wider transition flex items-center justify-center gap-2 min-h-[42px] ${
+                activeChallenge?.challengeResult === 'UNSUCCESSFUL' ||
+                (!activeChallenge?.challengeResult && activeChallenge?.verdict === 'OVERTURNED')
+                  ? 'bg-rose-600 text-white border-rose-200 shadow-[0_0_18px_rgba(244,63,94,0.45)]'
+                  : 'bg-rose-950/35 hover:bg-rose-900/50 text-rose-200 border-rose-500/35'
+              }`}
+            >
+              <span>❌</span>
+              <span>Challenge No Acertado</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block">
+            Detalle / Decisión Arbitral
+          </span>
+          <div className="flex flex-wrap gap-2">
+            {VERDICT_OPTIONS.map((v) => {
+              const isSelected = activeChallenge?.verdict === v.id;
+              return (
+                <button
+                  key={v.id}
+                  type="button"
+                  onClick={() => handleSetVerdict(v.id)}
+                  className={`px-3 py-2 rounded-lg border text-[11px] font-black uppercase tracking-wider transition flex items-center gap-1.5 min-h-[36px] ${
+                    isSelected
+                      ? `${v.activeClass} shadow-md`
+                      : 'bg-white/5 hover:bg-white/10 text-slate-300 border-white/10'
+                  }`}
+                >
+                  <span>{v.icon}</span>
+                  <span>{v.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
     </div>

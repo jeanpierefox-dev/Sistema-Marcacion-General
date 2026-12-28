@@ -2545,7 +2545,6 @@ export const App: React.FC = () => {
             users={users}
             isCloudConnected={isCloudConnected}
             onOpenCloudConfig={() => setShowCloudConfig(true)}
-            onEnterTransmitter={() => setIsTransmitterMode(true)}
           />
       );
   }

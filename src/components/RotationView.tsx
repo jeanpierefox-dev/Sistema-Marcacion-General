@@ -74,14 +74,14 @@ export const RotationView: React.FC<RotationViewProps> = ({
   ) => {
     if (!player) {
       return (
-        <div className="flex flex-col items-center justify-center p-2 rounded-xl bg-slate-900/40 border border-dashed border-white/10 min-h-[92px]">
-          <span className="w-8 h-8 rounded-full border border-white/20 flex items-center justify-center text-xs font-mono font-bold text-slate-500">
+        <div className="flex flex-col items-center justify-center p-2 rounded-xl bg-black/15 border-2 border-dashed border-white/45 min-h-[104px]">
+          <span className="w-9 h-9 rounded-full border-2 border-white/55 bg-black/15 flex items-center justify-center text-xs font-mono font-black text-white">
             P{pos}
           </span>
-          <span className="text-[9px] uppercase tracking-wider font-semibold text-slate-500 mt-1">
+          <span className="text-[9px] uppercase tracking-wider font-black text-white/90 mt-1 drop-shadow">
             {posName}
           </span>
-          <span className="text-[10px] text-slate-600 italic">Vacío</span>
+          <span className="text-[10px] text-white/75 italic">Vacío</span>
         </div>
       );
     }
@@ -92,17 +92,15 @@ export const RotationView: React.FC<RotationViewProps> = ({
 
     return (
       <div 
-        className={`relative flex flex-col items-center justify-center p-2.5 rounded-xl transition-all duration-300 shadow-md ${
+        className={`relative flex flex-col items-center justify-center p-2.5 rounded-xl transition-all duration-300 ${
           isServerNow 
-            ? 'bg-gradient-to-b from-yellow-500/25 to-slate-900/90 border-2 border-yellow-400 shadow-[0_0_20px_rgba(250,204,21,0.35)] scale-[1.03]' 
-            : teamAccentColor === 'cyan'
-              ? 'bg-gradient-to-b from-slate-900/90 to-[#0e1b33]/90 border border-cyan-500/30 hover:border-cyan-400/60'
-              : 'bg-gradient-to-b from-slate-900/90 to-[#2b0e1b]/90 border border-rose-500/30 hover:border-rose-400/60'
+            ? 'bg-slate-950/75 border-2 border-yellow-300 shadow-[0_0_20px_rgba(253,224,71,0.55)] scale-[1.03]' 
+            : 'bg-slate-950/40 border border-white/30 backdrop-blur-[2px]'
         }`}
       >
         {/* Zona / Posición tag */}
         <div className="absolute top-1 left-1.5 flex items-center gap-1">
-          <span className="text-[8px] font-mono font-black px-1.5 py-0.5 rounded bg-black/60 text-slate-300 border border-white/10">
+          <span className="text-[8px] font-mono font-black px-1.5 py-0.5 rounded bg-slate-950/85 text-white border border-white/25">
             Z{pos}
           </span>
           {isServerNow && (
@@ -113,19 +111,19 @@ export const RotationView: React.FC<RotationViewProps> = ({
         </div>
 
         {/* Posición rol corta (Delantero / Zaguero) */}
-        <span className="absolute top-1 right-1.5 text-[8px] font-bold uppercase tracking-wider text-slate-400">
+        <span className="absolute top-1 right-1.5 text-[8px] font-black uppercase tracking-wider text-white/90 drop-shadow">
           {posName}
         </span>
 
         {/* Camiseta / Avatar con Número destacado */}
         <div className="mt-4 flex items-center justify-center relative">
           <div 
-            className={`w-12 h-12 md:w-14 md:h-14 rounded-full flex items-center justify-center font-black text-lg md:text-xl shadow-lg border-2 relative z-10 ${
+            className={`w-12 h-12 md:w-14 md:h-14 rounded-full flex items-center justify-center font-black text-lg md:text-xl shadow-xl border-[3px] relative z-10 ${
               isLibero 
-                ? 'bg-amber-400 text-slate-950 border-amber-200 shadow-[0_0_12px_rgba(251,191,36,0.6)]' 
+                ? 'bg-amber-300 text-slate-950 border-white shadow-[0_0_12px_rgba(251,191,36,0.65)]' 
                 : teamAccentColor === 'cyan'
-                  ? 'bg-cyan-600 text-white border-cyan-300 shadow-[0_0_10px_rgba(6,182,212,0.4)]'
-                  : 'bg-rose-600 text-white border-rose-300 shadow-[0_0_10px_rgba(244,63,94,0.4)]'
+                  ? 'bg-[#12264a] text-white border-white shadow-[0_4px_14px_rgba(0,0,0,0.45)]'
+                  : 'bg-[#4a1226] text-white border-white shadow-[0_4px_14px_rgba(0,0,0,0.45)]'
             }`}
           >
             {player.profile?.photoUrl ? (
@@ -144,16 +142,23 @@ export const RotationView: React.FC<RotationViewProps> = ({
               </span>
             )}
           </div>
+          {player.profile?.photoUrl && (
+            <span className="absolute -bottom-1 -left-1 z-20 px-1.5 py-0.5 rounded bg-slate-950 text-white border border-white/60 text-[9px] font-black leading-none shadow">
+              #{player.number}
+            </span>
+          )}
         </div>
 
         {/* Nombre del jugador */}
-        <h4 className="mt-2 text-xs md:text-sm font-black text-white text-center truncate max-w-[140px] uppercase tracking-wide">
+        <h4 className="mt-2 px-2 py-0.5 rounded bg-slate-950/85 text-[11px] md:text-xs font-black text-white text-center truncate max-w-[140px] uppercase tracking-wide shadow">
           {player.name}
         </h4>
 
         {/* Rol pill */}
         <div className="mt-1 flex items-center gap-1">
-          <span className={`text-[8px] md:text-[9px] uppercase px-2 py-0.5 rounded-full border font-bold ${roleInfo.bg}`}>
+          <span className={`text-[8px] md:text-[9px] uppercase px-2 py-0.5 rounded border font-black shadow-sm ${
+            isLibero ? 'bg-amber-300 text-slate-950 border-white' : 'bg-slate-950/80 text-white border-white/25'
+          }`}>
             {roleInfo.label}
           </span>
         </div>
@@ -210,52 +215,64 @@ export const RotationView: React.FC<RotationViewProps> = ({
           </div>
         </div>
 
-        {/* Cancha Táctica Separada */}
-        <div className="relative rounded-xl overflow-hidden border-2 border-white/20 bg-gradient-to-b from-[#1b3a6e] to-[#0c1f3d] p-3 shadow-inner">
-          {/* LÍNEA DE RED (Frente / Red) */}
-          <div className="mb-3 flex items-center justify-center relative">
-            <div className="w-full h-2 bg-gradient-to-r from-white/70 via-white to-white/70 rounded-full shadow-[0_0_12px_rgba(255,255,255,0.8)]"></div>
-            <span className="absolute bg-slate-950 text-white font-black text-[9px] md:text-[10px] px-3 py-0.5 rounded-full border border-white/30 tracking-widest uppercase shadow">
-              RED / BLOQUEO
-            </span>
-          </div>
+        {/* Cancha Táctica de Vóley Real (Zona azul externa + Cancha naranja oficial + Líneas blancas) */}
+        <div className="rounded-xl bg-[#1f63d8] p-2.5 sm:p-3.5 border-2 border-blue-300/40 shadow-inner">
+          <div className="relative rounded-md overflow-hidden border-[4px] border-white bg-gradient-to-b from-[#f49348] via-[#ec8033] to-[#df7125] p-3 shadow-[inset_0_0_30px_rgba(0,0,0,0.12)]">
+            {/* Subtle zone dividers */}
+            <div className="pointer-events-none absolute inset-y-0 left-1/3 w-px border-l border-dashed border-white/30" />
+            <div className="pointer-events-none absolute inset-y-0 left-2/3 w-px border-l border-dashed border-white/30" />
 
-          {/* FILA DELANTERA (Zona 4 - Ataque Izq, Zona 3 - Central, Zona 2 - Ataque Der) */}
-          <div>
-            <div className="flex items-center justify-between mb-1.5 px-1">
-              <span className="text-[9px] font-black text-cyan-300 tracking-wider uppercase">
-                Fila Delantera (Ataque y Bloqueo)
+            {/* LÍNEA DE RED (Frente / Red con malla realista) */}
+            <div className="mb-3 h-5 bg-slate-950/90 border-y-2 border-white rounded-sm flex items-center justify-center relative shadow-[0_3px_10px_rgba(0,0,0,0.45)] overflow-hidden">
+              <div
+                className="absolute inset-0 opacity-35 pointer-events-none"
+                style={{
+                  backgroundImage:
+                    'repeating-linear-gradient(90deg, #fff 0px, #fff 1px, transparent 1px, transparent 9px), repeating-linear-gradient(0deg, #fff 0px, #fff 1px, transparent 1px, transparent 6px)',
+                }}
+              />
+              <span className="relative z-10 bg-white text-slate-950 font-black text-[9px] md:text-[10px] px-3 py-0.5 rounded-full tracking-[0.22em] uppercase shadow leading-none">
+                RED / BLOQUEO
               </span>
-              <span className="text-[8px] text-slate-400">Línea de 3 metros</span>
             </div>
-            <div className="grid grid-cols-3 gap-2">
-              {renderPlayerSlot(getPlayer(rotation, 4), 4, 'Ataque Izq', isServing, accentColor)}
-              {renderPlayerSlot(getPlayer(rotation, 3), 3, 'Central', isServing, accentColor)}
-              {renderPlayerSlot(getPlayer(rotation, 2), 2, 'Ataque Der', isServing, accentColor)}
+
+            {/* FILA DELANTERA (Zona 4 - Ataque Izq, Zona 3 - Central, Zona 2 - Ataque Der) */}
+            <div className="relative z-10">
+              <div className="flex items-center justify-between mb-1.5 px-1">
+                <span className="text-[9px] font-black text-white tracking-wider uppercase drop-shadow">
+                  Fila Delantera (Ataque y Bloqueo)
+                </span>
+                <span className="text-[8px] font-bold text-white/90 uppercase drop-shadow">Zona de Red</span>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {renderPlayerSlot(getPlayer(rotation, 4), 4, 'Ataque Izq', isServing, accentColor)}
+                {renderPlayerSlot(getPlayer(rotation, 3), 3, 'Central', isServing, accentColor)}
+                {renderPlayerSlot(getPlayer(rotation, 2), 2, 'Ataque Der', isServing, accentColor)}
+              </div>
             </div>
-          </div>
 
-          {/* LÍNEA DE ATAQUE DE 3 METROS */}
-          <div className="my-3 flex items-center gap-2">
-            <div className="flex-1 h-[2px] bg-white/40 border-b border-dashed border-white/60"></div>
-            <span className="text-[8px] font-mono uppercase text-slate-300 bg-slate-900/80 px-2 py-0.5 rounded border border-white/10">
-              Zona de Ataque (3m)
-            </span>
-            <div className="flex-1 h-[2px] bg-white/40 border-b border-dashed border-white/60"></div>
-          </div>
-
-          {/* FILA ZAGUERA (Zona 5 - Defensa Izq, Zona 6 - Zaguero Centro, Zona 1 - Saque Der) */}
-          <div>
-            <div className="flex items-center justify-between mb-1.5 px-1">
-              <span className="text-[9px] font-black text-amber-300 tracking-wider uppercase">
-                Fila Zaguera (Defensa y Saque)
+            {/* LÍNEA DE ATAQUE DE 3 METROS (Blanca sólida oficial) */}
+            <div className="relative z-10 my-3 flex items-center gap-2">
+              <div className="flex-1 h-[4px] bg-white shadow-sm" />
+              <span className="text-[8px] font-black uppercase text-white bg-[#d9671c] px-2.5 py-0.5 rounded border-2 border-white shadow tracking-widest">
+                Línea 3m
               </span>
-              <span className="text-[8px] text-slate-400">Fondo de Cancha</span>
+              <div className="flex-1 h-[4px] bg-white shadow-sm" />
             </div>
-            <div className="grid grid-cols-3 gap-2">
-              {renderPlayerSlot(getPlayer(rotation, 5), 5, 'Defensa Izq', isServing, accentColor)}
-              {renderPlayerSlot(getPlayer(rotation, 6), 6, 'Zaguero Centro', isServing, accentColor)}
-              {renderPlayerSlot(getPlayer(rotation, 1), 1, 'Zona Saque', isServing, accentColor)}
+
+            {/* FILA ZAGUERA (Zona 5 - Defensa Izq, Zona 6 - Zaguero Centro, Zona 1 - Saque Der) */}
+            <div className="relative z-10">
+              <div className="flex items-center justify-between mb-1.5 px-1">
+                <span className="text-[9px] font-black text-white tracking-wider uppercase drop-shadow">
+                  Fila Zaguera (Defensa y Saque)
+                </span>
+                <span className="text-[8px] font-bold text-white/90 uppercase drop-shadow">Fondo de Cancha</span>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {renderPlayerSlot(getPlayer(rotation, 5), 5, 'Defensa Izq', isServing, accentColor)}
+                {renderPlayerSlot(getPlayer(rotation, 6), 6, 'Zaguero Centro', isServing, accentColor)}
+                {renderPlayerSlot(getPlayer(rotation, 1), 1, 'Zona Saque', isServing, accentColor)}
+              </div>
             </div>
           </div>
         </div>
