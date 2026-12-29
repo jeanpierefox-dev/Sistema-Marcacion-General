@@ -17,6 +17,7 @@ import { TournamentBracket } from './components/TournamentBracket';
 import { ProfileEditor } from './components/ProfileEditor';
 import { StreamGuideModal } from './components/StreamGuideModal';
 import { ImageSelectorModal } from './components/ImageSelectorModal';
+import { DailyFlyerModal } from './components/DailyFlyerModal';
 import { 
   Tournament, Team, LiveMatchState, 
   Player, PlayerRole, MatchSet, RequestItem, User, MatchConfig
@@ -26,13 +27,16 @@ import {
   generateBasicFixture,
   computeGroupSizes,
   formatGroupPreview,
-  formatKnockoutPreview,
   redistributeFixtureDates,
   buildTournamentPlanOptions,
+  formatPerDayPlanPreview,
+  formatKnockoutSchedulePreview,
+  redistributeFixturesByMaxPerDay,
+  buildAvailableDates,
   AutoStrategyId,
   TournamentPlan
 } from './services/geminiService';
-import { downloadFixtureImage } from './utils/fixtureExport';
+import { downloadFixtureImage, getSortedDayDates, sortFixturesForDay } from './utils/fixtureExport';
 import { 
   initCloud, syncData, pushData, loadConfig, checkForSyncLink, resetCloudData,
   sanitizeSyncCode, extractSyncCodeFromUrl, isHttpUrl, getShareableOrigins,
@@ -214,8 +218,27 @@ export const App: React.FC = () => {
   const [showHighlightPicker, setShowHighlightPicker] = useState(false);
   const [showBracket, setShowBracket] = useState(false);
   const [fixtureGroupFilter, setFixtureGroupFilter] = useState<string>('ALL');
-  const [fixtureEditMode, setFixtureEditMode] = useState<'none' | 'teams' | 'manual'>('none');
+  const [fixtureEditMode, setFixtureEditMode] = useState<'none' | 'teams' | 'groups' | 'manual'>('none');
+  const [groupEditorDraft, setGroupEditorDraft] = useState<Record<string, string[]>>({});
+  const [groupEditorMode, setGroupEditorMode] = useState<'GROUPS_RR' | 'GROUPS_2M'>('GROUPS_RR');
+  const [groupEditorNotice, setGroupEditorNotice] = useState<string | null>(null);
+  const [confirmCustomGroupsRegen, setConfirmCustomGroupsRegen] = useState(false);
   const [confirmRandomDrawMode, setConfirmRandomDrawMode] = useState<'NONE' | 'AUTO' | 'LEAGUE' | 'GROUPS' | 'KNOCKOUT'>('NONE');
+  const [showDailyFlyerModal, setShowDailyFlyerModal] = useState(false);
+  const [fixtureMaxPerDayInput, setFixtureMaxPerDayInput] = useState<string>('');
+  useEffect(() => {
+    setFixtureMaxPerDayInput(
+      activeTournament?.maxMatchesPerDay && activeTournament.maxMatchesPerDay >= 1
+        ? String(activeTournament.maxMatchesPerDay)
+        : ''
+    );
+  }, [activeTournament?.id, activeTournament?.maxMatchesPerDay]);
+  useEffect(() => {
+    setGroupEditorDraft({});
+    setGroupEditorNotice(null);
+    setConfirmCustomGroupsRegen(false);
+    setFixtureEditMode(prev => (prev === 'groups' ? 'none' : prev));
+  }, [activeTournament?.id]);
   const [confirmClearFixtures, setConfirmClearFixtures] = useState(false);
   const [confirmRemoveTeamId, setConfirmRemoveTeamId] = useState<string | null>(null);
   const [manualMatchDraft, setManualMatchDraft] = useState({
@@ -261,7 +284,11 @@ export const App: React.FC = () => {
       format: 'AUTO' as 'AUTO' | 'LEAGUE' | 'GROUPS' | 'KNOCKOUT',
       knockout: 'SEMIS' as 'SEMIS' | 'FINAL' | 'NONE',
       courts: 1,
-      planOverride: undefined as AutoStrategyId | undefined
+      planOverride: undefined as AutoStrategyId | undefined,
+      matchesPerTeamPerDay: null as number | null,
+      maxMatchesPerDay: null as number | null,
+      groupCount: null as number | null,
+      includeThirdPlace: false
   });
   const [selectedTeamIds, setSelectedTeamIds] = useState<string[]>([]);
   
@@ -706,7 +733,7 @@ export const App: React.FC = () => {
         if (!newTourneyData.name.trim()) { alert("Ingresa un nombre para el torneo"); return; }
 
         setLoading(true);
-        let fixtureData: { groups: any; fixtures: any[]; appliedPlan?: TournamentPlan } = { groups: {}, fixtures: [] };
+        let fixtureData: { groups: any; fixtures: any[]; appliedPlan?: TournamentPlan; suggestedEndDate?: string } = { groups: {}, fixtures: [] };
         
         // Filter teams
         const tournamentTeams = registeredTeams.filter(t => selectedTeamIds.includes(t.id));
@@ -714,7 +741,23 @@ export const App: React.FC = () => {
         const normalizedStart = newTourneyData.startDate || toLocalDateInputString();
         const rawEnd = newTourneyData.endDate || normalizedStart;
         const normalizedEnd = rawEnd < normalizedStart ? normalizedStart : rawEnd;
+        const sanitizedMaxPerDay =
+          newTourneyData.maxMatchesPerDay && newTourneyData.maxMatchesPerDay >= 1
+            ? Math.floor(newTourneyData.maxMatchesPerDay)
+            : null;
+        const sanitizedPerTeam =
+          newTourneyData.matchesPerTeamPerDay && newTourneyData.matchesPerTeamPerDay >= 1
+            ? Math.floor(newTourneyData.matchesPerTeamPerDay)
+            : null;
+        const passThirdPlace =
+          newTourneyData.format === 'KNOCKOUT' || newTourneyData.knockout === 'SEMIS'
+            ? newTourneyData.includeThirdPlace
+            : undefined;
 
+        const sanitizedGroupCount =
+          newTourneyData.format === 'GROUPS' && newTourneyData.groupCount && newTourneyData.groupCount >= 1
+            ? Math.min(tournamentTeams.length || 1, Math.floor(newTourneyData.groupCount))
+            : null;
         try {
             fixtureData = await generateSmartFixture(
                 tournamentTeams, 
@@ -725,7 +768,11 @@ export const App: React.FC = () => {
                   format: newTourneyData.format,
                   knockout: newTourneyData.knockout,
                   courts: newTourneyData.courts,
-                  planOverride: newTourneyData.planOverride
+                  planOverride: newTourneyData.planOverride,
+                  matchesPerTeamPerDay: (newTourneyData.format === 'GROUPS' || newTourneyData.format === 'LEAGUE') ? sanitizedPerTeam : null,
+                  maxMatchesPerDay: sanitizedMaxPerDay,
+                  groupCount: sanitizedGroupCount,
+                  includeThirdPlace: passThirdPlace
                 }
             );
         } catch (e) {
@@ -739,11 +786,15 @@ export const App: React.FC = () => {
                   format: newTourneyData.format,
                   knockout: newTourneyData.knockout,
                   courts: newTourneyData.courts,
-                  planOverride: newTourneyData.planOverride
+                  planOverride: newTourneyData.planOverride,
+                  matchesPerTeamPerDay: (newTourneyData.format === 'GROUPS' || newTourneyData.format === 'LEAGUE') ? sanitizedPerTeam : null,
+                  maxMatchesPerDay: sanitizedMaxPerDay,
+                  groupCount: sanitizedGroupCount,
+                  includeThirdPlace: passThirdPlace
                 }
             );
         } finally {
-            const { groups, fixtures, appliedPlan } = fixtureData;
+            const { groups, fixtures, appliedPlan, suggestedEndDate } = fixtureData;
             const resolvedFormat: 'LEAGUE' | 'GROUPS' | 'KNOCKOUT' = appliedPlan
               ? appliedPlan.effectiveFormat
               : newTourneyData.format === 'AUTO'
@@ -756,6 +807,8 @@ export const App: React.FC = () => {
                   ? 'FINAL'
                   : 'SEMIS'
               : newTourneyData.knockout;
+            const finalEndDate =
+              suggestedEndDate && suggestedEndDate > normalizedEnd ? suggestedEndDate : normalizedEnd;
             
             const newTournament: Tournament = {
               id: `tourney-${Date.now()}`,
@@ -765,12 +818,17 @@ export const App: React.FC = () => {
               secondaryLogoUrl: newTourneyData.secondaryLogoUrl || undefined,
               emphasisLogos: [newTourneyData.logoUrl, newTourneyData.secondaryLogoUrl].filter(Boolean),
               startDate: normalizedStart,
-              endDate: normalizedEnd,
+              endDate: finalEndDate,
               teams: tournamentTeams,
               groups,
               format: resolvedFormat,
               knockout: resolvedKnockout,
               courts: newTourneyData.courts,
+              matchesPerTeamPerDay: (resolvedFormat === 'GROUPS' || resolvedFormat === 'LEAGUE') ? sanitizedPerTeam : null,
+              maxMatchesPerDay: sanitizedMaxPerDay,
+              groupCount: resolvedFormat === 'GROUPS' ? sanitizedGroupCount : null,
+              matchDays: [...newTourneyData.matchDays],
+              includeThirdPlace: (resolvedFormat === 'KNOCKOUT' || resolvedKnockout === 'SEMIS') ? newTourneyData.includeThirdPlace : false,
               fixtures: fixtures.map((f: any, i: number) => ({ ...f, id: `fix-${i}-${Date.now()}`, status: 'scheduled' }))
             };
             updateTournaments([...tournaments, newTournament]);
@@ -798,7 +856,11 @@ export const App: React.FC = () => {
                 format: 'AUTO',
                 knockout: 'SEMIS',
                 courts: 1,
-                planOverride: undefined
+                planOverride: undefined,
+                matchesPerTeamPerDay: null,
+                maxMatchesPerDay: null,
+                groupCount: null,
+                includeThirdPlace: false
             });
             setSelectedTeamIds([]);
             setLoading(false);
@@ -819,6 +881,16 @@ export const App: React.FC = () => {
 
   const toggleDaySelection = (day: string) => {
       setNewTourneyData(prev => {
+          const exists = prev.matchDays.includes(day);
+          return {
+              ...prev,
+              matchDays: exists ? prev.matchDays.filter(d => d !== day) : [...prev.matchDays, day]
+          };
+      });
+  };
+
+  const toggleEditDaySelection = (day: string) => {
+      setEditTourneyData(prev => {
           const exists = prev.matchDays.includes(day);
           return {
               ...prev,
@@ -1772,7 +1844,11 @@ export const App: React.FC = () => {
       format: 'AUTO' as 'AUTO' | 'LEAGUE' | 'GROUPS' | 'KNOCKOUT',
       knockout: 'SEMIS' as 'SEMIS' | 'FINAL' | 'NONE',
       courts: 1,
-      planOverride: undefined as AutoStrategyId | undefined
+      planOverride: undefined as AutoStrategyId | undefined,
+      matchesPerTeamPerDay: null as number | null,
+      maxMatchesPerDay: null as number | null,
+      groupCount: null as number | null,
+      includeThirdPlace: false
   });
 
   const getEmphasisLogosList = (tourney?: Tournament | null, matchObj?: LiveMatchState | null): string[] => {
@@ -1810,11 +1886,15 @@ export const App: React.FC = () => {
           endDate: activeTournament.endDate,
           logoUrl: activeTournament.logoUrl || '',
           secondaryLogoUrl: activeTournament.secondaryLogoUrl || activeTournament.emphasisLogos?.[1] || '',
-          matchDays: [],
+          matchDays: Array.isArray(activeTournament.matchDays) ? [...activeTournament.matchDays] : [],
           format: activeTournament.format || 'AUTO',
           knockout: activeTournament.knockout || 'SEMIS',
           courts: activeTournament.courts || 1,
-          planOverride: undefined
+          planOverride: undefined,
+          matchesPerTeamPerDay: activeTournament.matchesPerTeamPerDay ?? null,
+          maxMatchesPerDay: activeTournament.maxMatchesPerDay ?? null,
+          groupCount: activeTournament.groupCount ?? null,
+          includeThirdPlace: Boolean(activeTournament.includeThirdPlace)
       });
       setShowEditTourneyModal(true);
   };
@@ -1830,27 +1910,55 @@ export const App: React.FC = () => {
         normalizedEnd !== activeTournament.endDate;
       const oldFormat = activeTournament.format || 'LEAGUE';
       const oldKnockout = activeTournament.knockout || 'SEMIS';
+      const oldPerDay = activeTournament.matchesPerTeamPerDay ?? null;
+      const oldMaxPerDay = activeTournament.maxMatchesPerDay ?? null;
+      const oldGroupCount = activeTournament.groupCount ?? null;
+      const oldMatchDays = [...(activeTournament.matchDays || [])].sort().join(',');
+      const newMatchDays = [...(editTourneyData.matchDays || [])].sort().join(',');
+      const matchDaysChanged = oldMatchDays !== newMatchDays;
+      const oldThird = Boolean(activeTournament.includeThirdPlace);
+      const sanitizedMaxPerDay =
+        editTourneyData.maxMatchesPerDay && editTourneyData.maxMatchesPerDay >= 1
+          ? Math.floor(editTourneyData.maxMatchesPerDay)
+          : null;
+      const sanitizedPerTeam =
+        editTourneyData.matchesPerTeamPerDay && editTourneyData.matchesPerTeamPerDay >= 1
+          ? Math.floor(editTourneyData.matchesPerTeamPerDay)
+          : null;
+      const sanitizedGroupCount =
+        editTourneyData.format === 'GROUPS' && editTourneyData.groupCount && editTourneyData.groupCount >= 1
+          ? Math.min(activeTournament.teams.length || 1, Math.floor(editTourneyData.groupCount))
+          : null;
+      const maxPerDayChanged = sanitizedMaxPerDay !== oldMaxPerDay;
+      const groupCountChanged = editTourneyData.format === 'GROUPS' && sanitizedGroupCount !== oldGroupCount;
+      const passThirdPlace =
+        editTourneyData.format === 'KNOCKOUT' || editTourneyData.knockout === 'SEMIS'
+          ? editTourneyData.includeThirdPlace
+          : undefined;
       
-      // Check if critical structure changed (Format, Knockout type, or explicit AUTO/regeneration)
+      // Check if critical structure changed (Format, Knockout type, per-team limit, group count, 3rd place, or explicit AUTO/regeneration)
       const structureChanged =
         forceRegenerate ||
         editTourneyData.format === 'AUTO' ||
         editTourneyData.format !== oldFormat ||
         editTourneyData.knockout !== oldKnockout ||
+        sanitizedPerTeam !== oldPerDay ||
+        groupCountChanged ||
+        editTourneyData.includeThirdPlace !== oldThird ||
         Boolean(editTourneyData.planOverride);
       
       if (structureChanged) {
           const confirmMsg = forceRegenerate
-            ? `⚠️ ATENCIÓN: Se regenerará el fixture de "${activeTournament.name}" (${formatGroupPreview(activeTournament.teams.length)}) y se reiniciarán los resultados actuales. ¿Deseas continuar?`
+            ? `⚠️ ATENCIÓN: Se regenerará el fixture de "${activeTournament.name}" (${formatGroupPreview(activeTournament.teams.length, sanitizedGroupCount)}) y se reiniciarán los resultados actuales. ¿Deseas continuar?`
             : editTourneyData.format === 'AUTO'
               ? `⚡ Se reorganizará automáticamente el fixture de "${activeTournament.name}" para terminar dentro de los días elegidos (${activeTournament.teams.length} equipos) y se reiniciarán los resultados actuales. ¿Deseas continuar?`
-              : "⚠️ ATENCIÓN: Has cambiado el FORMATO del torneo. Esto REGENERARÁ EL FIXTURE y se perderán los resultados actuales. ¿Deseas continuar?";
+              : "⚠️ ATENCIÓN: Has cambiado la configuración de grupos o formato del torneo. Esto REGENERARÁ EL FIXTURE y se perderán los resultados actuales. ¿Deseas continuar?";
           if (!window.confirm(confirmMsg)) return;
       }
 
       setLoading(true);
 
-      let newFixtureData: { groups: any; fixtures: any[]; appliedPlan?: TournamentPlan } = {
+      let newFixtureData: { groups: any; fixtures: any[]; appliedPlan?: TournamentPlan; suggestedEndDate?: string } = {
         groups: activeTournament.groups,
         fixtures: activeTournament.fixtures
       };
@@ -1866,7 +1974,11 @@ export const App: React.FC = () => {
                   format: editTourneyData.format,
                   knockout: editTourneyData.knockout,
                   courts: editTourneyData.courts,
-                  planOverride: editTourneyData.planOverride
+                  planOverride: editTourneyData.planOverride,
+                  matchesPerTeamPerDay: (editTourneyData.format === 'GROUPS' || editTourneyData.format === 'LEAGUE') ? sanitizedPerTeam : null,
+                  maxMatchesPerDay: sanitizedMaxPerDay,
+                  groupCount: sanitizedGroupCount,
+                  includeThirdPlace: passThirdPlace
                 }
             );
           } catch (e) {
@@ -1880,7 +1992,11 @@ export const App: React.FC = () => {
                   format: editTourneyData.format,
                   knockout: editTourneyData.knockout,
                   courts: editTourneyData.courts,
-                  planOverride: editTourneyData.planOverride
+                  planOverride: editTourneyData.planOverride,
+                  matchesPerTeamPerDay: (editTourneyData.format === 'GROUPS' || editTourneyData.format === 'LEAGUE') ? sanitizedPerTeam : null,
+                  maxMatchesPerDay: sanitizedMaxPerDay,
+                  groupCount: sanitizedGroupCount,
+                  includeThirdPlace: passThirdPlace
                 }
              );
           }
@@ -1899,28 +2015,50 @@ export const App: React.FC = () => {
             : 'SEMIS'
         : editTourneyData.knockout;
 
-      const nextFixtures = structureChanged
-        ? newFixtureData.fixtures.map((f, i) => ({
-            ...f,
-            id: `${activeTournament.id}_fix_${Date.now()}_${i}`,
-            status: 'scheduled' as const
-          }))
-        : datesChanged
-          ? redistributeFixtureDates(activeTournament.fixtures || [], normalizedStart, normalizedEnd, editTourneyData.matchDays)
-          : activeTournament.fixtures;
+      let nextFixtures = activeTournament.fixtures;
+      let finalEndDate = normalizedEnd;
+      if (structureChanged) {
+        nextFixtures = newFixtureData.fixtures.map((f, i) => ({
+          ...f,
+          id: `${activeTournament.id}_fix_${Date.now()}_${i}`,
+          status: 'scheduled' as const
+        }));
+        if (newFixtureData.suggestedEndDate && newFixtureData.suggestedEndDate > finalEndDate) {
+          finalEndDate = newFixtureData.suggestedEndDate;
+        }
+      } else if (sanitizedMaxPerDay && (maxPerDayChanged || datesChanged || matchDaysChanged)) {
+        // Non-destructively repack existing fixtures respecting the daily cap and selected days
+        const packed = redistributeFixturesByMaxPerDay(
+          activeTournament.fixtures || [],
+          normalizedStart,
+          editTourneyData.matchDays,
+          sanitizedMaxPerDay
+        );
+        nextFixtures = packed.fixtures;
+        if (packed.endDate) {
+          finalEndDate = packed.endDate;
+        }
+      } else if (datesChanged || matchDaysChanged) {
+        nextFixtures = redistributeFixtureDates(activeTournament.fixtures || [], normalizedStart, normalizedEnd, editTourneyData.matchDays);
+      }
 
       const updatedTournament: Tournament = {
           ...activeTournament,
           name: editTourneyData.name,
           startDate: normalizedStart,
-          endDate: normalizedEnd,
+          endDate: finalEndDate,
           logoUrl: editTourneyData.logoUrl,
           secondaryLogoUrl: editTourneyData.secondaryLogoUrl || undefined,
           emphasisLogos: [editTourneyData.logoUrl, editTourneyData.secondaryLogoUrl].filter(Boolean),
           format: resolvedFormat,
           knockout: resolvedKnockout,
           courts: editTourneyData.courts,
-          // Only update groups if structure changed; remap dates when only Inicio/Fin changed
+          matchesPerTeamPerDay: (resolvedFormat === 'GROUPS' || resolvedFormat === 'LEAGUE') ? sanitizedPerTeam : null,
+          maxMatchesPerDay: sanitizedMaxPerDay,
+          groupCount: resolvedFormat === 'GROUPS' ? sanitizedGroupCount : null,
+          matchDays: [...editTourneyData.matchDays],
+          includeThirdPlace: (resolvedFormat === 'KNOCKOUT' || resolvedKnockout === 'SEMIS') ? editTourneyData.includeThirdPlace : false,
+          // Only update groups if structure changed; remap dates non-destructively otherwise
           groups: structureChanged ? newFixtureData.groups : activeTournament.groups,
           fixtures: nextFixtures
       };
@@ -1947,6 +2085,60 @@ export const App: React.FC = () => {
         ...t,
         fixtures: (t.fixtures || []).map((f) =>
           f.id === fixtureId ? { ...f, time: cleanTime || undefined } : f
+        ),
+      };
+    });
+    updateTournaments(updatedList);
+  };
+
+  const handleUpdateFixtureMatchNumber = (
+    tournamentId: string,
+    fixtureId: string,
+    matchNumber: number | undefined
+  ) => {
+    const updatedList = tournaments.map((t) => {
+      if (t.id !== tournamentId) return t;
+      return {
+        ...t,
+        fixtures: (t.fixtures || []).map((f) =>
+          f.id === fixtureId ? { ...f, matchNumber } : f
+        ),
+      };
+    });
+    updateTournaments(updatedList);
+  };
+
+  const handleRenumberDayFixtures = (tournamentId: string, dateStr: string) => {
+    const updatedList = tournaments.map((t) => {
+      if (t.id !== tournamentId) return t;
+      const ordered = sortFixturesForDay(t.fixtures || [], dateStr);
+      const numById = new Map<string, number>();
+      ordered.forEach((f, idx) => numById.set(f.id, idx + 1));
+      return {
+        ...t,
+        fixtures: (t.fixtures || []).map((f) =>
+          numById.has(f.id) ? { ...f, matchNumber: numById.get(f.id) } : f
+        ),
+      };
+    });
+    updateTournaments(updatedList);
+  };
+
+  const handleRenumberAllTournamentFixtures = (tournamentId: string) => {
+    const updatedList = tournaments.map((t) => {
+      if (t.id !== tournamentId) return t;
+      const dayDates = getSortedDayDates(t.fixtures || []);
+      const numById = new Map<string, number>();
+      let counter = 1;
+      dayDates.forEach((d) => {
+        sortFixturesForDay(t.fixtures || [], d).forEach((f) => {
+          numById.set(f.id, counter++);
+        });
+      });
+      return {
+        ...t,
+        fixtures: (t.fixtures || []).map((f) =>
+          numById.has(f.id) ? { ...f, matchNumber: numById.get(f.id) } : f
         ),
       };
     });
@@ -1988,29 +2180,247 @@ export const App: React.FC = () => {
     });
   };
 
+  const handleApplyMaxMatchesPerDay = (rawCap: number) => {
+    if (!activeTournament || !(activeTournament.fixtures?.length > 0)) return;
+    const cap = Math.max(1, Math.min(30, Math.floor(rawCap)));
+    const packed = redistributeFixturesByMaxPerDay(
+      activeTournament.fixtures,
+      activeTournament.startDate || toLocalDateInputString(),
+      activeTournament.matchDays || [],
+      cap
+    );
+    updateActiveTournament({
+      fixtures: packed.fixtures,
+      endDate: packed.endDate || activeTournament.endDate,
+      maxMatchesPerDay: cap,
+    });
+    setFixtureMaxPerDayInput(String(cap));
+  };
+
+  const buildEditableGroupsFromTournament = (tourney: Tournament): Record<string, string[]> => {
+    const validTeamIds = new Set((tourney.teams || []).map((t) => t.id));
+    const used = new Set<string>();
+    const draft: Record<string, string[]> = {};
+
+    Object.entries(tourney.groups || {}).forEach(([gName, ids]) => {
+      if (isKnockoutGroupName(gName)) return;
+      const cleanName = gName.trim();
+      if (!cleanName || cleanName === 'Fase Regular' || cleanName === 'Fase Única') return;
+      const cleanedIds: string[] = [];
+      (ids || []).forEach((id) => {
+        if (validTeamIds.has(id) && !used.has(id)) {
+          used.add(id);
+          cleanedIds.push(id);
+        }
+      });
+      draft[cleanName] = cleanedIds;
+    });
+
+    // If no groups exist yet (e.g. switching from League/Knockout), auto-create balanced groups
+    if (Object.keys(draft).length === 0) {
+      const sizes = computeGroupSizes((tourney.teams || []).length);
+      const list = (tourney.teams || []).map((t) => t.id);
+      let cursor = 0;
+      sizes.forEach((size, idx) => {
+        const gName = `Grupo ${String.fromCharCode(65 + idx)}`;
+        draft[gName] = list.slice(cursor, cursor + size);
+        cursor += size;
+      });
+      return draft;
+    }
+
+    // Add any remaining unassigned teams from fixtures if present
+    (tourney.fixtures || []).forEach((f) => {
+      const gName = (f.group || '').trim();
+      if (!gName || isKnockoutGroupName(gName) || !draft[gName]) return;
+      [f.teamAId, f.teamBId].forEach((id) => {
+        if (id && validTeamIds.has(id) && !used.has(id)) {
+          used.add(id);
+          draft[gName].push(id);
+        }
+      });
+    });
+
+    return draft;
+  };
+
+  const handleOpenGroupEditor = () => {
+    if (!activeTournament) return;
+    if (fixtureEditMode === 'groups') {
+      setFixtureEditMode('none');
+      setConfirmCustomGroupsRegen(false);
+      setGroupEditorNotice(null);
+      return;
+    }
+    setGroupEditorDraft(buildEditableGroupsFromTournament(activeTournament));
+    setGroupEditorNotice(null);
+    setConfirmCustomGroupsRegen(false);
+    setConfirmClearFixtures(false);
+    setConfirmRemoveTeamId(null);
+    setFixtureEditMode('groups');
+  };
+
+  const handleMoveTeamInDraft = (teamId: string, targetGroup: string | null) => {
+    setGroupEditorNotice(null);
+    setConfirmCustomGroupsRegen(false);
+    setGroupEditorDraft((prev) => {
+      const next: Record<string, string[]> = {};
+      Object.entries(prev).forEach(([gName, ids]) => {
+        next[gName] = ids.filter((id) => id !== teamId);
+      });
+      if (targetGroup && next[targetGroup]) {
+        next[targetGroup] = [...next[targetGroup], teamId];
+      }
+      return next;
+    });
+  };
+
+  const handleAddGroupInDraft = () => {
+    setGroupEditorNotice(null);
+    setConfirmCustomGroupsRegen(false);
+    setGroupEditorDraft((prev) => {
+      let idx = 0;
+      while (idx < 26) {
+        const candidate = `Grupo ${String.fromCharCode(65 + idx)}`;
+        if (!prev[candidate]) return { ...prev, [candidate]: [] };
+        idx++;
+      }
+      const fallback = `Grupo ${Object.keys(prev).length + 1}`;
+      return { ...prev, [fallback]: [] };
+    });
+  };
+
+  const handleRemoveGroupInDraft = (groupName: string) => {
+    setGroupEditorNotice(null);
+    setConfirmCustomGroupsRegen(false);
+    setGroupEditorDraft((prev) => {
+      const next = { ...prev };
+      delete next[groupName];
+      return next;
+    });
+  };
+
+  const handleShuffleDraftTeams = () => {
+    if (!activeTournament) return;
+    const groupNames = Object.keys(groupEditorDraft);
+    if (groupNames.length === 0) return;
+    const shuffled = [...(activeTournament.teams || []).map((t) => t.id)];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    const next: Record<string, string[]> = {};
+    groupNames.forEach((g) => { next[g] = []; });
+    shuffled.forEach((id, idx) => {
+      const target = groupNames[idx % groupNames.length];
+      next[target].push(id);
+    });
+    setGroupEditorDraft(next);
+    setGroupEditorNotice('Equipos mezclados al azar en los grupos actuales.');
+    setConfirmCustomGroupsRegen(false);
+  };
+
+  const handleSaveDraftGroupsOnly = () => {
+    if (!activeTournament) return;
+    const nextGroups: Record<string, string[]> = {};
+    Object.entries(groupEditorDraft).forEach(([gName, ids]) => {
+      if (ids.length > 0) nextGroups[gName] = ids;
+    });
+    Object.entries(activeTournament.groups || {}).forEach(([gName, ids]) => {
+      if (isKnockoutGroupName(gName)) nextGroups[gName] = ids;
+    });
+    updateActiveTournament({
+      groups: nextGroups,
+      format: Object.keys(nextGroups).filter((g) => !isKnockoutGroupName(g)).length >= 1 ? 'GROUPS' : activeTournament.format,
+    });
+    setGroupEditorNotice('Grupos guardados. Los resultados actuales se mantuvieron.');
+  };
+
+  const handleRegenerateWithCustomGroups = () => {
+    if (!activeTournament) return;
+    const cleanedGroups: Record<string, string[]> = {};
+    Object.entries(groupEditorDraft).forEach(([gName, ids]) => {
+      if (ids.length > 0) cleanedGroups[gName] = [...ids];
+    });
+    const groupCount = Object.keys(cleanedGroups).length;
+    if (groupCount === 0) {
+      setGroupEditorNotice('Asigna equipos al menos a un grupo antes de generar.');
+      return;
+    }
+    const hasPair = Object.values(cleanedGroups).some((ids) => ids.length >= 2);
+    if (!hasPair) {
+      setGroupEditorNotice('Al menos un grupo debe tener 2 o más equipos.');
+      return;
+    }
+    handleRunRandomFixtureDraw(
+      'GROUPS',
+      activeTournament.startDate,
+      activeTournament.endDate,
+      activeTournament.matchDays || [],
+      activeTournament.courts || 1,
+      activeTournament.matchesPerTeamPerDay ? undefined : groupEditorMode,
+      activeTournament.matchesPerTeamPerDay ?? null,
+      activeTournament.includeThirdPlace,
+      activeTournament.maxMatchesPerDay ?? null,
+      cleanedGroups,
+      Object.keys(cleanedGroups).length
+    );
+    setConfirmCustomGroupsRegen(false);
+    setGroupEditorNotice('Fixture aleatorio generado respetando los equipos de cada grupo.');
+  };
+
   const handleRunRandomFixtureDraw = (
     targetFormat: 'AUTO' | 'GROUPS' | 'LEAGUE' | 'KNOCKOUT',
     overrideStartDate?: string,
     overrideEndDate?: string,
-    overrideMatchDays: string[] = [],
+    overrideMatchDays?: string[],
     overrideCourts?: number,
-    overridePlan?: AutoStrategyId
+    overridePlan?: AutoStrategyId,
+    overridePerDay?: number | null,
+    overrideIncludeThirdPlace?: boolean,
+    overrideMaxPerDay?: number | null,
+    overrideCustomGroups?: Record<string, string[]>,
+    overrideGroupCount?: number | null
   ) => {
     if (!activeTournament || activeTournament.teams.length < 2) return;
     const normalizedStart = overrideStartDate || activeTournament.startDate || toLocalDateInputString();
     const rawEnd = overrideEndDate || activeTournament.endDate || normalizedStart;
     const normalizedEnd = rawEnd < normalizedStart ? normalizedStart : rawEnd;
+    const resolvedMatchDays =
+      overrideMatchDays !== undefined ? overrideMatchDays : (activeTournament.matchDays || []);
     const courts = overrideCourts || activeTournament.courts || 1;
+    const rawPerDay =
+      overridePerDay !== undefined ? overridePerDay : (activeTournament.matchesPerTeamPerDay ?? null);
+    const matchesPerTeamPerDay = rawPerDay && rawPerDay >= 1 ? Math.floor(rawPerDay) : null;
+    const rawMaxPerDay =
+      overrideMaxPerDay !== undefined ? overrideMaxPerDay : (activeTournament.maxMatchesPerDay ?? null);
+    const maxMatchesPerDay = rawMaxPerDay && rawMaxPerDay >= 1 ? Math.floor(rawMaxPerDay) : null;
+    const rawGroupCount =
+      overrideGroupCount !== undefined ? overrideGroupCount : (activeTournament.groupCount ?? null);
+    const groupCount =
+      targetFormat === 'GROUPS' && rawGroupCount && rawGroupCount >= 1
+        ? Math.min(activeTournament.teams.length, Math.floor(rawGroupCount))
+        : null;
+    const includeThirdPlace =
+      overrideIncludeThirdPlace !== undefined
+        ? overrideIncludeThirdPlace
+        : activeTournament.includeThirdPlace;
+    const knockoutMode = activeTournament.knockout || 'SEMIS';
     const newData = generateBasicFixture(
       activeTournament.teams,
       normalizedStart,
       normalizedEnd,
-      overrideMatchDays,
+      resolvedMatchDays,
       {
         format: targetFormat,
-        knockout: activeTournament.knockout || 'SEMIS',
+        knockout: knockoutMode,
         courts,
-        planOverride: overridePlan
+        planOverride: overridePlan,
+        matchesPerTeamPerDay: (targetFormat === 'GROUPS' || targetFormat === 'LEAGUE') ? matchesPerTeamPerDay : null,
+        maxMatchesPerDay,
+        groupCount,
+        includeThirdPlace: (targetFormat === 'KNOCKOUT' || knockoutMode === 'SEMIS') ? includeThirdPlace : undefined,
+        customGroups: targetFormat === 'GROUPS' ? overrideCustomGroups : undefined
       }
     );
     const resolvedFormat: 'LEAGUE' | 'GROUPS' | 'KNOCKOUT' = newData.appliedPlan
@@ -2024,14 +2434,23 @@ export const App: React.FC = () => {
         : newData.appliedPlan.knockoutStage === 'FINAL'
           ? 'FINAL'
           : 'SEMIS'
-      : activeTournament.knockout || 'SEMIS';
+      : knockoutMode;
+    const finalEndDate =
+      newData.suggestedEndDate && newData.suggestedEndDate > normalizedEnd
+        ? newData.suggestedEndDate
+        : normalizedEnd;
     const updatedTournament: Tournament = {
       ...activeTournament,
       startDate: normalizedStart,
-      endDate: normalizedEnd,
+      endDate: finalEndDate,
       format: resolvedFormat,
       knockout: resolvedKnockout,
       courts,
+      matchesPerTeamPerDay: (resolvedFormat === 'GROUPS' || resolvedFormat === 'LEAGUE') ? matchesPerTeamPerDay : null,
+      maxMatchesPerDay,
+      groupCount: resolvedFormat === 'GROUPS' ? groupCount : null,
+      matchDays: [...resolvedMatchDays],
+      includeThirdPlace: (resolvedFormat === 'KNOCKOUT' || resolvedKnockout === 'SEMIS') ? Boolean(includeThirdPlace) : false,
       groups: newData.groups,
       fixtures: newData.fixtures.map((f, i) => ({
         ...f,
@@ -2195,9 +2614,39 @@ export const App: React.FC = () => {
                   </div>
                 </div>
                 <div className="flex flex-col gap-1">
-                  <span className="text-[10px] font-bold text-vnl-accent/90 uppercase tracking-widest leading-tight">
-                    {fix.group}
-                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {isAdmin ? (
+                      <label className="inline-flex items-center gap-1 bg-cyan-950/60 border border-cyan-400/35 rounded px-1.5 py-0.5" title="Número de partido editable">
+                        <span className="text-[9px] font-black text-cyan-300">P</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={999}
+                          value={fix.matchNumber ?? ''}
+                          placeholder="#"
+                          onChange={(e) => {
+                            const raw = e.target.value.trim();
+                            if (!raw) {
+                              handleUpdateFixtureMatchNumber(tournament.id, fix.id, undefined);
+                              return;
+                            }
+                            const parsed = parseInt(raw, 10);
+                            if (Number.isFinite(parsed) && parsed >= 1) {
+                              handleUpdateFixtureMatchNumber(tournament.id, fix.id, Math.min(999, parsed));
+                            }
+                          }}
+                          className="w-8 bg-transparent text-[10px] font-black text-cyan-200 text-center outline-none"
+                        />
+                      </label>
+                    ) : fix.matchNumber ? (
+                      <span className="text-[9px] font-black text-slate-950 bg-cyan-400 rounded px-1.5 py-0.5">
+                        P{fix.matchNumber}
+                      </span>
+                    ) : null}
+                    <span className="text-[10px] font-bold text-vnl-accent/90 uppercase tracking-widest leading-tight">
+                      {fix.group}
+                    </span>
+                  </div>
                   {canControlMatch ? (
                     <div className="flex items-center gap-1">
                       <span className="text-[10px] text-amber-300" title="Hora del partido">🕒</span>
@@ -4502,6 +4951,16 @@ export const App: React.FC = () => {
                           <button onClick={() => setShowBracket(true)} className={`px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition ${showBracket ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 border border-slate-700'}`}>
                               {showBracket ? '✓ Bracket / Llaves' : 'Bracket / Llaves'}
                           </button>
+                          {(activeTournament.fixtures || []).length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setShowDailyFlyerModal(true)}
+                              className="px-3.5 py-2 rounded-lg text-xs font-black uppercase tracking-wider bg-cyan-500 hover:bg-cyan-400 text-slate-950 shadow-md transition flex items-center gap-1.5"
+                            >
+                              <span>📲</span>
+                              <span>Flyer por Día</span>
+                            </button>
+                          )}
                           {!showBracket && (activeTournament.fixtures || []).length > 0 && (
                             <button
                               type="button"
@@ -4529,6 +4988,19 @@ export const App: React.FC = () => {
                               >
                                 👥 Equipos ({activeTournament.teams.length})
                               </button>
+                              {activeTournament.teams.length >= 2 && (
+                                <button
+                                  type="button"
+                                  onClick={handleOpenGroupEditor}
+                                  className={`px-3.5 py-2 rounded-lg text-xs font-black uppercase tracking-wider border transition ${
+                                    fixtureEditMode === 'groups'
+                                      ? 'bg-vnl-accent text-slate-950 border-cyan-200'
+                                      : 'bg-cyan-950/50 hover:bg-cyan-900/70 text-cyan-200 border-cyan-400/40'
+                                  }`}
+                                >
+                                  🗂️ Editar Grupos
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => {
@@ -4616,6 +5088,44 @@ export const App: React.FC = () => {
                                   >
                                     🎲 Sortear de Nuevo
                                   </button>
+                                  {activeTournament.fixtures && activeTournament.fixtures.length > 0 && (
+                                    <div className="inline-flex items-center gap-1.5 bg-cyan-950/55 border border-cyan-400/35 rounded-lg px-2.5 py-1.5">
+                                      <span className="text-[10px] font-black text-cyan-200 uppercase tracking-wider whitespace-nowrap">
+                                        📅 Partidos/día
+                                      </span>
+                                      <input
+                                        type="number"
+                                        min={1}
+                                        max={30}
+                                        value={fixtureMaxPerDayInput}
+                                        onChange={e => setFixtureMaxPerDayInput(e.target.value)}
+                                        onKeyDown={e => {
+                                          if (e.key === 'Enter') {
+                                            const parsed = parseInt(fixtureMaxPerDayInput, 10);
+                                            if (Number.isFinite(parsed) && parsed >= 1) {
+                                              handleApplyMaxMatchesPerDay(parsed);
+                                            }
+                                          }
+                                        }}
+                                        placeholder="Auto"
+                                        className="w-14 px-1.5 py-0.5 rounded bg-black/50 border border-white/15 text-white text-xs font-black text-center outline-none focus:border-vnl-accent"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const parsed = parseInt(fixtureMaxPerDayInput, 10);
+                                          if (Number.isFinite(parsed) && parsed >= 1) {
+                                            handleApplyMaxMatchesPerDay(parsed);
+                                          }
+                                        }}
+                                        disabled={!fixtureMaxPerDayInput || parseInt(fixtureMaxPerDayInput, 10) < 1}
+                                        className="px-2 py-0.5 rounded bg-vnl-accent hover:bg-cyan-400 disabled:opacity-40 text-slate-950 text-[10px] font-black uppercase transition"
+                                        title="Reacomodar fechas sin perder resultados"
+                                      >
+                                        Aplicar
+                                      </button>
+                                    </div>
+                                  )}
                                 </>
                               )}
                             </div>
@@ -4736,6 +5246,268 @@ export const App: React.FC = () => {
                             </div>
                           </div>
                         )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* PANEL 1B: Editor Manual de Grupos (mover equipos entre grupos y regenerar fixture aleatorio) */}
+                  {isAdmin && fixtureEditMode === 'groups' && (() => {
+                    const groupNames = Object.keys(groupEditorDraft);
+                    const assignedIds = new Set<string>();
+                    groupNames.forEach((gName) => {
+                      (groupEditorDraft[gName] || []).forEach((id) => assignedIds.add(id));
+                    });
+                    const unassignedTeams = (activeTournament.teams || []).filter(
+                      (t) => !assignedIds.has(t.id)
+                    );
+                    const hasCompletedMatches = (activeTournament.fixtures || []).some(
+                      (f) => f.status === 'finished' || f.status === 'live'
+                    );
+
+                    return (
+                      <div className="bg-black/45 border border-cyan-400/40 rounded-2xl p-4 sm:p-5 space-y-4">
+                        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/10 pb-3">
+                          <div>
+                            <h3 className="text-sm font-black text-cyan-300 uppercase tracking-wider">
+                              Editar Equipos por Grupo
+                            </h3>
+                            <p className="text-[11px] text-slate-400">
+                              Mueve los equipos manualmente entre grupos y luego genera el fixture aleatorio respetando exactamente estos grupos.
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={handleAddGroupInDraft}
+                              className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white border border-white/20 text-[11px] font-black uppercase tracking-wider transition"
+                            >
+                              + Agregar Grupo
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleShuffleDraftTeams}
+                              className="px-3 py-1.5 rounded-lg bg-indigo-500/25 hover:bg-indigo-500/40 text-indigo-200 border border-indigo-400/40 text-[11px] font-black uppercase tracking-wider transition"
+                            >
+                              🔀 Mezclar al Azar
+                            </button>
+                          </div>
+                        </div>
+
+                        {groupEditorNotice && (
+                          <div className="px-3 py-2 rounded-xl bg-cyan-950/60 border border-cyan-400/35 text-xs font-bold text-cyan-200">
+                            {groupEditorNotice}
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                          {groupNames.map((gName) => {
+                            const ids = groupEditorDraft[gName] || [];
+                            return (
+                              <div
+                                key={gName}
+                                className="bg-slate-950/75 border border-white/15 rounded-xl p-3 space-y-2.5"
+                              >
+                                <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-xs font-black text-vnl-accent uppercase tracking-wider">
+                                      {gName}
+                                    </span>
+                                    <span className="text-[10px] font-mono font-bold text-slate-300 bg-white/10 px-1.5 py-0.5 rounded">
+                                      {ids.length} eq.
+                                    </span>
+                                  </div>
+                                  {groupNames.length > 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveGroupInDraft(gName)}
+                                      className="text-[10px] font-bold text-red-300 hover:text-red-200 bg-red-500/15 hover:bg-red-500/30 border border-red-400/30 px-2 py-0.5 rounded transition"
+                                      title={`Quitar ${gName} (sus equipos pasan a Sin asignar)`}
+                                    >
+                                      Quitar grupo
+                                    </button>
+                                  )}
+                                </div>
+
+                                {ids.length === 0 ? (
+                                  <div className="py-4 text-center text-[11px] text-slate-500 font-bold border border-dashed border-white/10 rounded-lg">
+                                    Sin equipos aún
+                                  </div>
+                                ) : (
+                                  <div className="space-y-1.5">
+                                    {ids.map((teamId) => {
+                                      const team = activeTournament.teams.find((t) => t.id === teamId);
+                                      if (!team) return null;
+                                      return (
+                                        <div
+                                          key={teamId}
+                                          className="flex items-center justify-between gap-2 bg-white/[0.05] border border-white/10 rounded-lg px-2.5 py-1.5"
+                                        >
+                                          <div className="flex items-center gap-2 min-w-0">
+                                            {team.logoUrl ? (
+                                              <img src={team.logoUrl} alt={team.name} className="w-5 h-5 object-contain shrink-0" />
+                                            ) : (
+                                              <span className="w-5 h-5 rounded-full bg-slate-800 border border-white/15 flex items-center justify-center text-[9px] font-black text-slate-300 shrink-0">
+                                                {team.name.slice(0, 2).toUpperCase()}
+                                              </span>
+                                            )}
+                                            <span className="text-xs font-bold text-white truncate">
+                                              {team.name}
+                                            </span>
+                                          </div>
+                                          <div className="flex items-center gap-1 shrink-0">
+                                            <select
+                                              aria-label={`Mover ${team.name} a otro grupo`}
+                                              value={gName}
+                                              onChange={(e) =>
+                                                handleMoveTeamInDraft(
+                                                  teamId,
+                                                  e.target.value === '__UNASSIGNED__' ? null : e.target.value
+                                                )
+                                              }
+                                              className="bg-black/60 border border-cyan-400/35 text-cyan-200 rounded-md px-1.5 py-1 text-[10px] font-black outline-none focus:border-vnl-accent max-w-[96px]"
+                                            >
+                                              {groupNames.map((optGroup) => (
+                                                <option key={optGroup} value={optGroup}>
+                                                  {optGroup}
+                                                </option>
+                                              ))}
+                                              <option value="__UNASSIGNED__">Sin asignar</option>
+                                            </select>
+                                            <button
+                                              type="button"
+                                              onClick={() => handleMoveTeamInDraft(teamId, null)}
+                                              className="w-6 h-6 rounded-md bg-red-500/20 hover:bg-red-600 text-red-200 hover:text-white text-[10px] font-black transition"
+                                              title={`Sacar a ${team.name} de ${gName}`}
+                                            >
+                                              ✕
+                                            </button>
+                                          </div>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {unassignedTeams.length > 0 && (
+                          <div className="bg-amber-950/35 border border-amber-400/35 rounded-xl p-3 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] font-black text-amber-300 uppercase tracking-widest">
+                                Equipos sin asignar ({unassignedTeams.length})
+                              </span>
+                              <span className="text-[10px] text-amber-200/80">Elige a qué grupo enviar cada equipo</span>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                              {unassignedTeams.map((team) => (
+                                <div
+                                  key={team.id}
+                                  className="flex items-center justify-between gap-2 bg-black/45 border border-white/10 rounded-lg px-2.5 py-1.5"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    {team.logoUrl && (
+                                      <img src={team.logoUrl} alt={team.name} className="w-5 h-5 object-contain shrink-0" />
+                                    )}
+                                    <span className="text-xs font-bold text-white truncate">{team.name}</span>
+                                  </div>
+                                  <div className="flex flex-wrap gap-1 justify-end shrink-0">
+                                    {groupNames.map((gName) => (
+                                      <button
+                                        key={gName}
+                                        type="button"
+                                        onClick={() => handleMoveTeamInDraft(team.id, gName)}
+                                        className="px-2 py-1 rounded bg-vnl-accent/20 hover:bg-vnl-accent text-cyan-200 hover:text-slate-950 border border-cyan-400/35 text-[10px] font-black transition"
+                                      >
+                                        + {gName.replace(/^Grupo\s+/i, 'G')}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-white/10">
+                          {!activeTournament.matchesPerTeamPerDay ? (
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[10px] font-bold text-slate-400 uppercase mr-1">Cruces:</span>
+                              <button
+                                type="button"
+                                onClick={() => setGroupEditorMode('GROUPS_RR')}
+                                className={`px-2.5 py-1.5 rounded-lg text-[10px] font-black uppercase border transition ${
+                                  groupEditorMode === 'GROUPS_RR'
+                                    ? 'bg-vnl-accent text-slate-950 border-cyan-200'
+                                    : 'bg-black/40 text-slate-300 border-white/15 hover:border-cyan-400/40'
+                                }`}
+                              >
+                                Todos vs Todos
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setGroupEditorMode('GROUPS_2M')}
+                                className={`px-2.5 py-1.5 rounded-lg text-[10px] font-black uppercase border transition ${
+                                  groupEditorMode === 'GROUPS_2M'
+                                    ? 'bg-vnl-accent text-slate-950 border-cyan-200'
+                                    : 'bg-black/40 text-slate-300 border-white/15 hover:border-cyan-400/40'
+                                }`}
+                              >
+                                2p por equipo
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="text-[11px] font-bold text-cyan-200">
+                              Respetará {activeTournament.matchesPerTeamPerDay}p/equipo por día (sin repetir rival)
+                            </div>
+                          )}
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={handleSaveDraftGroupsOnly}
+                              className="px-3.5 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-white border border-white/20 text-[11px] font-black uppercase tracking-wider transition"
+                            >
+                              Guardar solo grupos
+                            </button>
+                            {confirmCustomGroupsRegen ? (
+                              <div className="flex items-center gap-2 bg-red-950/65 border border-red-400/45 rounded-lg px-3 py-1.5">
+                                <span className="text-[11px] font-bold text-red-200">
+                                  Se reiniciarán los resultados. ¿Confirmar?
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={handleRegenerateWithCustomGroups}
+                                  className="px-2.5 py-1 rounded bg-vnl-accent text-slate-950 text-[10px] font-black uppercase"
+                                >
+                                  Sí, sortear
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmCustomGroupsRegen(false)}
+                                  className="px-2 py-1 rounded bg-white/10 text-slate-200 text-[10px] font-bold uppercase"
+                                >
+                                  Cancelar
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (hasCompletedMatches) {
+                                    setConfirmCustomGroupsRegen(true);
+                                  } else {
+                                    handleRegenerateWithCustomGroups();
+                                  }
+                                }}
+                                className="px-4 py-2 rounded-lg bg-vnl-accent hover:bg-cyan-400 text-slate-950 text-[11px] font-black uppercase tracking-wider shadow-lg transition"
+                              >
+                                🎲 Generar Fixture Aleatorio con estos Grupos
+                              </button>
+                            )}
+                          </div>
+                        </div>
                       </div>
                     );
                   })()}
@@ -4971,6 +5743,19 @@ export const App: React.FC = () => {
       )}
       
       {/* MVP Selection & Award Ceremony Modal */}
+      {showDailyFlyerModal && activeTournament && (
+        <DailyFlyerModal
+          tournament={activeTournament}
+          isAdmin={isAdmin}
+          resolveTeam={resolveTeam}
+          onUpdateMatchNumber={handleUpdateFixtureMatchNumber}
+          onUpdateMatchTime={handleUpdateFixtureTime}
+          onRenumberDay={handleRenumberDayFixtures}
+          onRenumberAllDays={handleRenumberAllTournamentFixtures}
+          onClose={() => setShowDailyFlyerModal(false)}
+        />
+      )}
+
       {showMvpModal && liveMatch && activeTournament && (() => {
           const fixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
           const teamA = activeTournament.teams.find(t => t.id === fixture?.teamAId);
@@ -5257,17 +6042,393 @@ export const App: React.FC = () => {
                           </div>
                         );
                       })()}
-                      {editTourneyData.format === 'GROUPS' && (
+                      {(editTourneyData.format === 'GROUPS' || editTourneyData.format === 'LEAGUE') && (
+                        <div className="bg-black/35 border border-cyan-400/25 rounded-xl p-3 space-y-2.5">
+                          {editTourneyData.format === 'GROUPS' && (
+                            <div className="pb-2.5 border-b border-white/10 space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[10px] font-black text-amber-300 uppercase tracking-widest">
+                                  Cantidad de grupos
+                                </span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={Math.max(1, activeTournament?.teams.length || 16)}
+                                  value={editTourneyData.groupCount ?? ''}
+                                  onChange={e => {
+                                    const raw = e.target.value;
+                                    const maxG = Math.max(1, activeTournament?.teams.length || 16);
+                                    setEditTourneyData(prev => ({
+                                      ...prev,
+                                      groupCount: raw ? Math.max(1, Math.min(maxG, parseInt(raw, 10) || 1)) : null
+                                    }));
+                                  }}
+                                  placeholder="Auto"
+                                  className="w-16 h-7 rounded-lg bg-black/50 border border-amber-400/45 text-amber-200 font-black text-xs text-center outline-none focus:border-amber-300"
+                                />
+                              </div>
+                              <div className="grid grid-cols-6 gap-1">
+                                {([
+                                  { val: null, label: 'Auto' },
+                                  { val: 2, label: '2' },
+                                  { val: 3, label: '3' },
+                                  { val: 4, label: '4' },
+                                  { val: 5, label: '5' },
+                                  { val: 6, label: '6' },
+                                ]).map(opt => {
+                                  const active = editTourneyData.groupCount === opt.val;
+                                  return (
+                                    <button
+                                      key={`ed-grp-${String(opt.val)}`}
+                                      type="button"
+                                      onClick={() => setEditTourneyData(prev => ({ ...prev, groupCount: opt.val }))}
+                                      className={`py-1 rounded-md text-[10px] font-black uppercase border transition ${
+                                        active
+                                          ? 'bg-amber-400 text-slate-950 border-amber-200'
+                                          : 'bg-black/40 text-slate-300 border-white/10 hover:border-amber-400/45'
+                                      }`}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[10px] font-black text-cyan-300 uppercase tracking-widest">
+                              Partidos por equipo (cada día)
+                            </span>
+                            <span className="text-[10px] text-slate-400">Sin repetir rival</span>
+                          </div>
+                          <div className="grid grid-cols-4 gap-1.5">
+                            {([
+                              { val: null, label: 'Normal' },
+                              { val: 2, label: '2p/día' },
+                              { val: 3, label: '3p/día' },
+                              { val: 4, label: '4p/día' },
+                            ]).map((opt) => {
+                              const active = editTourneyData.matchesPerTeamPerDay === opt.val;
+                              return (
+                                <button
+                                  key={String(opt.val)}
+                                  type="button"
+                                  onClick={() => setEditTourneyData(prev => ({ ...prev, matchesPerTeamPerDay: opt.val }))}
+                                  className={`py-2 px-1.5 rounded-lg text-[11px] font-black uppercase border transition ${
+                                    active
+                                      ? 'bg-vnl-accent text-slate-950 border-cyan-200'
+                                      : 'bg-black/40 text-slate-300 border-white/10 hover:border-cyan-400/40'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="flex items-center justify-between gap-2 pt-1">
+                            <span className="text-[10px] font-bold text-slate-300 uppercase">Cantidad exacta por equipo/día:</span>
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => setEditTourneyData(prev => {
+                                  const next = (prev.matchesPerTeamPerDay ?? 1) - 1;
+                                  return { ...prev, matchesPerTeamPerDay: next >= 1 ? next : null };
+                                })}
+                                className="w-8 h-8 rounded-lg bg-black/50 hover:bg-white/10 border border-white/15 text-white font-black text-sm"
+                              >
+                                -
+                              </button>
+                              <input
+                                type="number"
+                                min={1}
+                                max={15}
+                                value={editTourneyData.matchesPerTeamPerDay ?? ''}
+                                onChange={e => {
+                                  const raw = e.target.value;
+                                  if (!raw) {
+                                    setEditTourneyData(prev => ({ ...prev, matchesPerTeamPerDay: null }));
+                                    return;
+                                  }
+                                  const val = Math.max(1, Math.min(15, parseInt(raw, 10) || 1));
+                                  setEditTourneyData(prev => ({ ...prev, matchesPerTeamPerDay: val }));
+                                }}
+                                placeholder="Auto"
+                                className="w-14 h-8 rounded-lg bg-black/50 border border-cyan-400/40 text-cyan-200 font-black text-xs text-center outline-none focus:border-vnl-accent"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setEditTourneyData(prev => ({
+                                  ...prev,
+                                  matchesPerTeamPerDay: Math.min(15, (prev.matchesPerTeamPerDay ?? 0) + 1)
+                                }))}
+                                className="w-8 h-8 rounded-lg bg-black/50 hover:bg-white/10 border border-white/15 text-white font-black text-sm"
+                              >
+                                +
+                              </button>
+                            </div>
+                          </div>
+                          <div className="pt-2 border-t border-white/10 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] font-black text-indigo-300 uppercase tracking-widest">
+                                Máx. partidos totales por día
+                              </span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={30}
+                                value={editTourneyData.maxMatchesPerDay ?? ''}
+                                onChange={e => {
+                                  const raw = e.target.value;
+                                  setEditTourneyData(prev => ({
+                                    ...prev,
+                                    maxMatchesPerDay: raw ? Math.max(1, Math.min(30, parseInt(raw, 10) || 1)) : null
+                                  }));
+                                }}
+                                placeholder="Auto"
+                                className="w-16 h-7 rounded-lg bg-black/50 border border-indigo-400/40 text-indigo-200 font-black text-xs text-center outline-none focus:border-indigo-300"
+                              />
+                            </div>
+                            <div className="grid grid-cols-5 gap-1">
+                              {([
+                                { val: null, label: 'Auto' },
+                                { val: 2, label: '2' },
+                                { val: 4, label: '4' },
+                                { val: 6, label: '6' },
+                                { val: 8, label: '8' },
+                              ]).map(opt => {
+                                const active = editTourneyData.maxMatchesPerDay === opt.val;
+                                return (
+                                  <button
+                                    key={`ed-max-${String(opt.val)}`}
+                                    type="button"
+                                    onClick={() => setEditTourneyData(prev => ({ ...prev, maxMatchesPerDay: opt.val }))}
+                                    className={`py-1 rounded-md text-[10px] font-black uppercase border transition ${
+                                      active
+                                        ? 'bg-indigo-400 text-slate-950 border-indigo-200'
+                                        : 'bg-black/40 text-slate-300 border-white/10 hover:border-indigo-400/40'
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                          {editTourneyData.knockout === 'SEMIS' && (
+                            <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/10">
+                              <span className="text-[10px] font-bold text-slate-300 uppercase">En Semifinal + Final:</span>
+                              <div className="flex gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditTourneyData(prev => ({ ...prev, includeThirdPlace: false }))}
+                                  className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border transition ${
+                                    !editTourneyData.includeThirdPlace
+                                      ? 'bg-amber-400 text-slate-950 border-amber-200'
+                                      : 'bg-black/40 text-slate-300 border-white/10'
+                                  }`}
+                                >
+                                  Solo 1er Puesto
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditTourneyData(prev => ({ ...prev, includeThirdPlace: true }))}
+                                  className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border transition ${
+                                    editTourneyData.includeThirdPlace
+                                      ? 'bg-amber-400 text-slate-950 border-amber-200'
+                                      : 'bg-black/40 text-slate-300 border-white/10'
+                                  }`}
+                                >
+                                  Con 3er Puesto
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                          {(editTourneyData.matchesPerTeamPerDay || editTourneyData.maxMatchesPerDay) && (() => {
+                            const teamCount = activeTournament?.teams.length || 0;
+                            if (editTourneyData.matchesPerTeamPerDay) {
+                              const preview = formatPerDayPlanPreview(
+                                teamCount,
+                                editTourneyData.format,
+                                editTourneyData.startDate,
+                                editTourneyData.endDate,
+                                editTourneyData.matchDays,
+                                editTourneyData.matchesPerTeamPerDay,
+                                editTourneyData.knockout,
+                                editTourneyData.includeThirdPlace,
+                                editTourneyData.maxMatchesPerDay,
+                                editTourneyData.groupCount
+                              );
+                              return (
+                                <div className="bg-cyan-950/45 border border-cyan-400/30 rounded-lg p-2.5 space-y-1.5">
+                                  <div className="text-[11px] font-black text-cyan-200">{preview.summary}</div>
+                                  <div className="flex flex-wrap gap-1">
+                                    {preview.days.map((dLine, idx) => (
+                                      <span key={idx} className="text-[10px] font-bold text-white bg-black/45 border border-white/10 px-2 py-0.5 rounded">
+                                        {dLine}
+                                      </span>
+                                    ))}
+                                  </div>
+                                  {preview.warning && (
+                                    <div className="text-[10px] font-bold text-amber-200">{preview.warning}</div>
+                                  )}
+                                </div>
+                              );
+                            }
+                            const cap = Math.max(1, editTourneyData.maxMatchesPerDay || 1);
+                            const existingCount = activeTournament?.fixtures?.length || 0;
+                            if (existingCount > 0) {
+                              const neededDays = Math.ceil(existingCount / cap);
+                              return (
+                                <div className="bg-indigo-950/45 border border-indigo-400/30 rounded-lg p-2.5 text-[11px] font-bold text-indigo-200">
+                                  Se reacomodarán los {existingCount} partidos actuales en {neededDays} día{neededDays > 1 ? 's' : ''} (máx. {cap}/día) sin perder resultados.
+                                </div>
+                              );
+                            }
+                            return null;
+                          })()}
+                        </div>
+                      )}
+                      {editTourneyData.format === 'GROUPS' && !editTourneyData.matchesPerTeamPerDay && (
                           <div className="bg-cyan-950/40 border border-vnl-accent/30 rounded-lg px-3 py-2.5 text-xs text-cyan-200 font-bold">
-                              {formatGroupPreview(activeTournament?.teams.length || 0)}
+                              {formatGroupPreview(activeTournament?.teams.length || 0, editTourneyData.groupCount)}
                           </div>
                       )}
                       {editTourneyData.format === 'KNOCKOUT' && (
-                          <div className="bg-amber-950/40 border border-amber-400/35 rounded-lg px-3 py-2.5 text-xs text-amber-200 font-bold">
-                              {formatKnockoutPreview(activeTournament?.teams.length || 0)}
+                        <div className="bg-amber-950/35 border border-amber-400/35 rounded-xl p-3 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] font-black text-amber-300 uppercase tracking-widest">
+                              Partidos por día (Eliminatoria)
+                            </span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={20}
+                              value={editTourneyData.maxMatchesPerDay ?? ''}
+                              onChange={e => {
+                                const raw = e.target.value;
+                                setEditTourneyData(prev => ({
+                                  ...prev,
+                                  maxMatchesPerDay: raw ? Math.max(1, Math.min(20, parseInt(raw, 10) || 1)) : null
+                                }));
+                              }}
+                              placeholder="Auto"
+                              className="w-16 h-7 rounded-lg bg-black/50 border border-amber-400/45 text-amber-200 font-black text-xs text-center outline-none focus:border-amber-300"
+                            />
                           </div>
+                          <div className="grid grid-cols-5 gap-1.5">
+                            {([
+                              { val: null, label: 'Auto' },
+                              { val: 2, label: '2' },
+                              { val: 3, label: '3' },
+                              { val: 4, label: '4' },
+                              { val: 6, label: '6' },
+                            ]).map(opt => {
+                              const active = editTourneyData.maxMatchesPerDay === opt.val;
+                              return (
+                                <button
+                                  key={`ed-ko-${String(opt.val)}`}
+                                  type="button"
+                                  onClick={() => setEditTourneyData(prev => ({ ...prev, maxMatchesPerDay: opt.val }))}
+                                  className={`py-1.5 rounded-lg text-[11px] font-black uppercase border transition ${
+                                    active
+                                      ? 'bg-amber-400 text-slate-950 border-amber-200'
+                                      : 'bg-black/40 text-slate-300 border-white/10 hover:border-amber-400/45'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10">
+                            <span className="text-[10px] font-bold text-slate-300 uppercase">Podio final:</span>
+                            <div className="flex gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setEditTourneyData(prev => ({ ...prev, includeThirdPlace: false }))}
+                                className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border transition ${
+                                  !editTourneyData.includeThirdPlace
+                                    ? 'bg-amber-400 text-slate-950 border-amber-200'
+                                    : 'bg-black/40 text-slate-300 border-white/10'
+                                }`}
+                              >
+                                Solo 1er Puesto
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditTourneyData(prev => ({ ...prev, includeThirdPlace: true }))}
+                                className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border transition ${
+                                  editTourneyData.includeThirdPlace
+                                    ? 'bg-amber-400 text-slate-950 border-amber-200'
+                                    : 'bg-black/40 text-slate-300 border-white/10'
+                                }`}
+                              >
+                                Con 3er Puesto
+                              </button>
+                            </div>
+                          </div>
+                          {(() => {
+                            const preview = formatKnockoutSchedulePreview(
+                              activeTournament?.teams.length || 0,
+                              editTourneyData.startDate,
+                              editTourneyData.endDate,
+                              editTourneyData.matchDays,
+                              editTourneyData.maxMatchesPerDay,
+                              editTourneyData.includeThirdPlace
+                            );
+                            return (
+                              <div className="bg-black/40 border border-amber-400/25 rounded-lg p-2.5 space-y-1.5">
+                                <div className="text-[11px] font-black text-amber-200">{preview.summary}</div>
+                                <div className="flex flex-wrap gap-1">
+                                  {preview.days.map((dLine, idx) => (
+                                    <span key={idx} className="text-[10px] font-bold text-white bg-black/50 border border-white/10 px-2 py-0.5 rounded">
+                                      {dLine}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            );
+                          })()}
+                        </div>
                       )}
                       
+                      <div className="bg-black/35 border border-white/10 rounded-xl p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-[10px] font-black text-slate-300 uppercase tracking-widest">
+                            Días de Partido seleccionados
+                          </label>
+                          <span className="text-[10px] font-bold text-cyan-300">
+                            {editTourneyData.matchDays.length === 0
+                              ? 'Todos los días'
+                              : `${buildAvailableDates(editTourneyData.startDate, editTourneyData.endDate, editTourneyData.matchDays).length} fecha(s)`}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {DAYS_OF_WEEK.map(day => (
+                            <button
+                              key={`ed-day-${day}`}
+                              type="button"
+                              onClick={() => toggleEditDaySelection(day)}
+                              className={`px-2.5 py-1.5 rounded-lg text-[10px] font-black uppercase transition border ${
+                                editTourneyData.matchDays.includes(day)
+                                  ? 'bg-vnl-accent text-slate-950 border-cyan-200'
+                                  : 'bg-black/40 text-slate-400 border-white/10 hover:border-white/40'
+                              }`}
+                            >
+                              {day.substring(0, 3)}
+                            </button>
+                          ))}
+                        </div>
+                        {editTourneyData.matchDays.length > 0 && (() => {
+                          const dates = buildAvailableDates(editTourneyData.startDate, editTourneyData.endDate, editTourneyData.matchDays);
+                          return (
+                            <div className="text-[10px] text-slate-300 font-semibold">
+                              Se programará solo en: <span className="text-cyan-200">{dates.join(', ')}</span>
+                            </div>
+                          );
+                        })()}
+                      </div>
+
                       {/* Equipos participantes (quitar ausentes antes de regenerar) */}
                       {activeTournament && (
                         <div className="bg-black/35 border border-white/10 rounded-xl p-3 space-y-2.5">
@@ -5333,7 +6494,12 @@ export const App: React.FC = () => {
                               editTourneyData.endDate,
                               editTourneyData.matchDays,
                               editTourneyData.courts,
-                              editTourneyData.planOverride
+                              editTourneyData.planOverride,
+                              editTourneyData.matchesPerTeamPerDay,
+                              editTourneyData.includeThirdPlace,
+                              editTourneyData.maxMatchesPerDay,
+                              undefined,
+                              editTourneyData.groupCount
                             );
                             setShowEditTourneyModal(false);
                           }}
@@ -5529,29 +6695,378 @@ export const App: React.FC = () => {
                           );
                         })()
                       )}
-                      {newTourneyData.format === 'GROUPS' && (
+                      {(newTourneyData.format === 'GROUPS' || newTourneyData.format === 'LEAGUE') && (
+                        <div className="bg-black/35 border border-cyan-400/25 rounded-xl p-3 space-y-2.5">
+                          {newTourneyData.format === 'GROUPS' && (
+                            <div className="pb-2.5 border-b border-white/10 space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[10px] font-black text-amber-300 uppercase tracking-widest">
+                                  Cantidad de grupos
+                                </span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={Math.max(1, selectedTeamIds.length || 16)}
+                                  value={newTourneyData.groupCount ?? ''}
+                                  onChange={e => {
+                                    const raw = e.target.value;
+                                    const maxG = Math.max(1, selectedTeamIds.length || 16);
+                                    setNewTourneyData(prev => ({
+                                      ...prev,
+                                      groupCount: raw ? Math.max(1, Math.min(maxG, parseInt(raw, 10) || 1)) : null
+                                    }));
+                                  }}
+                                  placeholder="Auto"
+                                  className="w-16 h-7 rounded-lg bg-black/50 border border-amber-400/45 text-amber-200 font-black text-xs text-center outline-none focus:border-amber-300"
+                                />
+                              </div>
+                              <div className="grid grid-cols-6 gap-1">
+                                {([
+                                  { val: null, label: 'Auto' },
+                                  { val: 2, label: '2' },
+                                  { val: 3, label: '3' },
+                                  { val: 4, label: '4' },
+                                  { val: 5, label: '5' },
+                                  { val: 6, label: '6' },
+                                ]).map(opt => {
+                                  const active = newTourneyData.groupCount === opt.val;
+                                  return (
+                                    <button
+                                      key={`new-grp-${String(opt.val)}`}
+                                      type="button"
+                                      onClick={() => setNewTourneyData(prev => ({ ...prev, groupCount: opt.val }))}
+                                      className={`py-1 rounded-md text-[10px] font-black uppercase border transition ${
+                                        active
+                                          ? 'bg-amber-400 text-slate-950 border-amber-200'
+                                          : 'bg-black/40 text-slate-300 border-white/10 hover:border-amber-400/45'
+                                      }`}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[10px] font-black text-cyan-300 uppercase tracking-widest">
+                              Partidos por equipo (cada día)
+                            </span>
+                            <span className="text-[10px] text-slate-400">Sin repetir rival</span>
+                          </div>
+                          <div className="grid grid-cols-4 gap-1.5">
+                            {([
+                              { val: null, label: 'Normal' },
+                              { val: 2, label: '2p/día' },
+                              { val: 3, label: '3p/día' },
+                              { val: 4, label: '4p/día' },
+                            ]).map((opt) => {
+                              const active = newTourneyData.matchesPerTeamPerDay === opt.val;
+                              return (
+                                <button
+                                  key={String(opt.val)}
+                                  type="button"
+                                  onClick={() => setNewTourneyData(prev => ({ ...prev, matchesPerTeamPerDay: opt.val }))}
+                                  className={`py-2 px-1.5 rounded-lg text-[11px] font-black uppercase border transition ${
+                                    active
+                                      ? 'bg-vnl-accent text-slate-950 border-cyan-200'
+                                      : 'bg-black/40 text-slate-300 border-white/10 hover:border-cyan-400/40'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="flex items-center justify-between gap-2 pt-1">
+                            <span className="text-[10px] font-bold text-slate-300 uppercase">Cantidad exacta por equipo/día:</span>
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => setNewTourneyData(prev => {
+                                  const next = (prev.matchesPerTeamPerDay ?? 1) - 1;
+                                  return { ...prev, matchesPerTeamPerDay: next >= 1 ? next : null };
+                                })}
+                                className="w-8 h-8 rounded-lg bg-black/50 hover:bg-white/10 border border-white/15 text-white font-black text-sm"
+                              >
+                                -
+                              </button>
+                              <input
+                                type="number"
+                                min={1}
+                                max={15}
+                                value={newTourneyData.matchesPerTeamPerDay ?? ''}
+                                onChange={e => {
+                                  const raw = e.target.value;
+                                  if (!raw) {
+                                    setNewTourneyData(prev => ({ ...prev, matchesPerTeamPerDay: null }));
+                                    return;
+                                  }
+                                  const val = Math.max(1, Math.min(15, parseInt(raw, 10) || 1));
+                                  setNewTourneyData(prev => ({ ...prev, matchesPerTeamPerDay: val }));
+                                }}
+                                placeholder="Auto"
+                                className="w-14 h-8 rounded-lg bg-black/50 border border-cyan-400/40 text-cyan-200 font-black text-xs text-center outline-none focus:border-vnl-accent"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setNewTourneyData(prev => ({
+                                  ...prev,
+                                  matchesPerTeamPerDay: Math.min(15, (prev.matchesPerTeamPerDay ?? 0) + 1)
+                                }))}
+                                className="w-8 h-8 rounded-lg bg-black/50 hover:bg-white/10 border border-white/15 text-white font-black text-sm"
+                              >
+                                +
+                              </button>
+                            </div>
+                          </div>
+                          <div className="pt-2 border-t border-white/10 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] font-black text-indigo-300 uppercase tracking-widest">
+                                Máx. partidos totales por día
+                              </span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={30}
+                                value={newTourneyData.maxMatchesPerDay ?? ''}
+                                onChange={e => {
+                                  const raw = e.target.value;
+                                  setNewTourneyData(prev => ({
+                                    ...prev,
+                                    maxMatchesPerDay: raw ? Math.max(1, Math.min(30, parseInt(raw, 10) || 1)) : null
+                                  }));
+                                }}
+                                placeholder="Auto"
+                                className="w-16 h-7 rounded-lg bg-black/50 border border-indigo-400/40 text-indigo-200 font-black text-xs text-center outline-none focus:border-indigo-300"
+                              />
+                            </div>
+                            <div className="grid grid-cols-5 gap-1">
+                              {([
+                                { val: null, label: 'Auto' },
+                                { val: 2, label: '2' },
+                                { val: 4, label: '4' },
+                                { val: 6, label: '6' },
+                                { val: 8, label: '8' },
+                              ]).map(opt => {
+                                const active = newTourneyData.maxMatchesPerDay === opt.val;
+                                return (
+                                  <button
+                                    key={`new-max-${String(opt.val)}`}
+                                    type="button"
+                                    onClick={() => setNewTourneyData(prev => ({ ...prev, maxMatchesPerDay: opt.val }))}
+                                    className={`py-1 rounded-md text-[10px] font-black uppercase border transition ${
+                                      active
+                                        ? 'bg-indigo-400 text-slate-950 border-indigo-200'
+                                        : 'bg-black/40 text-slate-300 border-white/10 hover:border-indigo-400/40'
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                          {newTourneyData.knockout === 'SEMIS' && (
+                            <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/10">
+                              <span className="text-[10px] font-bold text-slate-300 uppercase">En Semifinal + Final:</span>
+                              <div className="flex gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setNewTourneyData(prev => ({ ...prev, includeThirdPlace: false }))}
+                                  className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border transition ${
+                                    !newTourneyData.includeThirdPlace
+                                      ? 'bg-amber-400 text-slate-950 border-amber-200'
+                                      : 'bg-black/40 text-slate-300 border-white/10'
+                                  }`}
+                                >
+                                  Solo 1er Puesto
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setNewTourneyData(prev => ({ ...prev, includeThirdPlace: true }))}
+                                  className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border transition ${
+                                    newTourneyData.includeThirdPlace
+                                      ? 'bg-amber-400 text-slate-950 border-amber-200'
+                                      : 'bg-black/40 text-slate-300 border-white/10'
+                                  }`}
+                                >
+                                  Con 3er Puesto
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                          {newTourneyData.matchesPerTeamPerDay ? (() => {
+                            const preview = formatPerDayPlanPreview(
+                              selectedTeamIds.length,
+                              newTourneyData.format,
+                              newTourneyData.startDate,
+                              newTourneyData.endDate,
+                              newTourneyData.matchDays,
+                              newTourneyData.matchesPerTeamPerDay,
+                              newTourneyData.knockout,
+                              newTourneyData.includeThirdPlace,
+                              newTourneyData.maxMatchesPerDay,
+                              newTourneyData.groupCount
+                            );
+                            return (
+                              <div className="bg-cyan-950/45 border border-cyan-400/30 rounded-lg p-2.5 space-y-1.5">
+                                <div className="text-[11px] font-black text-cyan-200">{preview.summary}</div>
+                                <div className="flex flex-wrap gap-1">
+                                  {preview.days.map((dLine, idx) => (
+                                    <span key={idx} className="text-[10px] font-bold text-white bg-black/45 border border-white/10 px-2 py-0.5 rounded">
+                                      {dLine}
+                                    </span>
+                                  ))}
+                                </div>
+                                {preview.warning && (
+                                  <div className="text-[10px] font-bold text-amber-200">{preview.warning}</div>
+                                )}
+                              </div>
+                            );
+                          })() : newTourneyData.maxMatchesPerDay && selectedTeamIds.length >= 2 ? (
+                            <div className="bg-indigo-950/45 border border-indigo-400/30 rounded-lg p-2.5 text-[11px] font-bold text-indigo-200">
+                              Los partidos se repartirán en orden de fases con un máximo de {newTourneyData.maxMatchesPerDay} partido{newTourneyData.maxMatchesPerDay > 1 ? 's' : ''} por día.
+                            </div>
+                          ) : null}
+                        </div>
+                      )}
+                      {newTourneyData.format === 'GROUPS' && !newTourneyData.matchesPerTeamPerDay && (
                           <div className="bg-cyan-950/40 border border-vnl-accent/30 rounded-lg px-3 py-2.5 text-xs text-cyan-200 font-bold">
-                              {formatGroupPreview(selectedTeamIds.length)}
+                              {formatGroupPreview(selectedTeamIds.length, newTourneyData.groupCount)}
                           </div>
                       )}
                       {newTourneyData.format === 'KNOCKOUT' && (
-                          <div className="bg-amber-950/40 border border-amber-400/35 rounded-lg px-3 py-2.5 text-xs text-amber-200 font-bold">
-                              {formatKnockoutPreview(selectedTeamIds.length)}
+                        <div className="bg-amber-950/35 border border-amber-400/35 rounded-xl p-3 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] font-black text-amber-300 uppercase tracking-widest">
+                              Partidos por día (Eliminatoria)
+                            </span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={20}
+                              value={newTourneyData.maxMatchesPerDay ?? ''}
+                              onChange={e => {
+                                const raw = e.target.value;
+                                setNewTourneyData(prev => ({
+                                  ...prev,
+                                  maxMatchesPerDay: raw ? Math.max(1, Math.min(20, parseInt(raw, 10) || 1)) : null
+                                }));
+                              }}
+                              placeholder="Auto"
+                              className="w-16 h-7 rounded-lg bg-black/50 border border-amber-400/45 text-amber-200 font-black text-xs text-center outline-none focus:border-amber-300"
+                            />
                           </div>
+                          <div className="grid grid-cols-5 gap-1.5">
+                            {([
+                              { val: null, label: 'Auto' },
+                              { val: 2, label: '2' },
+                              { val: 3, label: '3' },
+                              { val: 4, label: '4' },
+                              { val: 6, label: '6' },
+                            ]).map(opt => {
+                              const active = newTourneyData.maxMatchesPerDay === opt.val;
+                              return (
+                                <button
+                                  key={`new-ko-${String(opt.val)}`}
+                                  type="button"
+                                  onClick={() => setNewTourneyData(prev => ({ ...prev, maxMatchesPerDay: opt.val }))}
+                                  className={`py-1.5 rounded-lg text-[11px] font-black uppercase border transition ${
+                                    active
+                                      ? 'bg-amber-400 text-slate-950 border-amber-200'
+                                      : 'bg-black/40 text-slate-300 border-white/10 hover:border-amber-400/45'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10">
+                            <span className="text-[10px] font-bold text-slate-300 uppercase">Podio final:</span>
+                            <div className="flex gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setNewTourneyData(prev => ({ ...prev, includeThirdPlace: false }))}
+                                className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border transition ${
+                                  !newTourneyData.includeThirdPlace
+                                    ? 'bg-amber-400 text-slate-950 border-amber-200'
+                                    : 'bg-black/40 text-slate-300 border-white/10'
+                                }`}
+                              >
+                                Solo 1er Puesto
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setNewTourneyData(prev => ({ ...prev, includeThirdPlace: true }))}
+                                className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border transition ${
+                                  newTourneyData.includeThirdPlace
+                                    ? 'bg-amber-400 text-slate-950 border-amber-200'
+                                    : 'bg-black/40 text-slate-300 border-white/10'
+                                }`}
+                              >
+                                Con 3er Puesto
+                              </button>
+                            </div>
+                          </div>
+                          {(() => {
+                            const preview = formatKnockoutSchedulePreview(
+                              selectedTeamIds.length,
+                              newTourneyData.startDate,
+                              newTourneyData.endDate,
+                              newTourneyData.matchDays,
+                              newTourneyData.maxMatchesPerDay,
+                              newTourneyData.includeThirdPlace
+                            );
+                            return (
+                              <div className="bg-black/40 border border-amber-400/25 rounded-lg p-2.5 space-y-1.5">
+                                <div className="text-[11px] font-black text-amber-200">{preview.summary}</div>
+                                {preview.days.length > 0 && (
+                                  <div className="flex flex-wrap gap-1">
+                                    {preview.days.map((dLine, idx) => (
+                                      <span key={idx} className="text-[10px] font-bold text-white bg-black/50 border border-white/10 px-2 py-0.5 rounded">
+                                        {dLine}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
+                        </div>
                       )}
-                      <div>
-                          <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Días de Partido (IA)</label>
-                          <div className="flex flex-wrap gap-2">
+                      <div className="bg-black/35 border border-white/10 rounded-xl p-3 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                              <label className="text-[10px] font-black text-slate-300 uppercase tracking-widest">
+                                  Días de Partido seleccionados
+                              </label>
+                              <span className="text-[10px] font-bold text-cyan-300">
+                                  {newTourneyData.matchDays.length === 0
+                                    ? 'Todos los días'
+                                    : `${buildAvailableDates(newTourneyData.startDate, newTourneyData.endDate, newTourneyData.matchDays).length} fecha(s)`}
+                              </span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
                               {DAYS_OF_WEEK.map(day => (
-                                  <button 
-                                    key={day} 
+                                  <button
+                                    key={day}
+                                    type="button"
                                     onClick={() => toggleDaySelection(day)}
-                                    className={`px-3 py-1 rounded text-[10px] font-bold uppercase transition border ${newTourneyData.matchDays.includes(day) ? 'bg-vnl-accent text-black border-vnl-accent' : 'bg-black/40 text-slate-500 border-white/10 hover:border-white'}`}
+                                    className={`px-2.5 py-1.5 rounded-lg text-[10px] font-black uppercase transition border ${newTourneyData.matchDays.includes(day) ? 'bg-vnl-accent text-slate-950 border-cyan-200' : 'bg-black/40 text-slate-400 border-white/10 hover:border-white/40'}`}
                                   >
                                       {day.substring(0,3)}
                                   </button>
                               ))}
                           </div>
+                          {newTourneyData.matchDays.length > 0 && (() => {
+                            const dates = buildAvailableDates(newTourneyData.startDate, newTourneyData.endDate, newTourneyData.matchDays);
+                            return (
+                              <div className="text-[10px] text-slate-300 font-semibold">
+                                Se programará solo en: <span className="text-cyan-200">{dates.join(', ')}</span>
+                              </div>
+                            );
+                          })()}
                       </div>
                       
                       {/* TEAM SELECTION */}

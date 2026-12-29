@@ -88,12 +88,18 @@ export interface Tournament {
   format?: 'AUTO' | 'LEAGUE' | 'GROUPS' | 'KNOCKOUT';
   knockout?: 'SEMIS' | 'FINAL' | 'NONE';
   courts?: number;
+  matchesPerTeamPerDay?: number | null;
+  maxMatchesPerDay?: number | null;
+  includeThirdPlace?: boolean;
+  matchDays?: string[];
+  groupCount?: number | null;
 }
 
 export interface MatchFixture {
   id: string;
   date: string;
   time?: string; // Optional "HH:MM" match time
+  matchNumber?: number; // Optional editable match number (e.g. P1, P2, P3...)
   teamAId: string;
   teamBId: string;
   group: string;
