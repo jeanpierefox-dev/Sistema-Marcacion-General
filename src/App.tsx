@@ -4951,14 +4951,14 @@ export const App: React.FC = () => {
                           <button onClick={() => setShowBracket(true)} className={`px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition ${showBracket ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 border border-slate-700'}`}>
                               {showBracket ? '✓ Bracket / Llaves' : 'Bracket / Llaves'}
                           </button>
-                          {(activeTournament.fixtures || []).length > 0 && (
+                          {((activeTournament.fixtures || []).length > 0 || Object.keys(activeTournament.groups || {}).length > 0) && (
                             <button
                               type="button"
                               onClick={() => setShowDailyFlyerModal(true)}
                               className="px-3.5 py-2 rounded-lg text-xs font-black uppercase tracking-wider bg-cyan-500 hover:bg-cyan-400 text-slate-950 shadow-md transition flex items-center gap-1.5"
                             >
                               <span>📲</span>
-                              <span>Flyer por Día</span>
+                              <span>Flyer (Día / Grupos)</span>
                             </button>
                           )}
                           {!showBracket && (activeTournament.fixtures || []).length > 0 && (
