@@ -21,7 +21,17 @@ import {
   Tournament, Team, LiveMatchState, 
   Player, PlayerRole, MatchSet, RequestItem, User, MatchConfig
 } from './types';
-import { generateSmartFixture, generateBasicFixture, computeGroupSizes, formatGroupPreview, formatKnockoutPreview, redistributeFixtureDates } from './services/geminiService';
+import {
+  generateSmartFixture,
+  generateBasicFixture,
+  computeGroupSizes,
+  formatGroupPreview,
+  formatKnockoutPreview,
+  redistributeFixtureDates,
+  buildTournamentPlanOptions,
+  AutoStrategyId,
+  TournamentPlan
+} from './services/geminiService';
 import { downloadFixtureImage } from './utils/fixtureExport';
 import { 
   initCloud, syncData, pushData, loadConfig, checkForSyncLink, resetCloudData,
@@ -205,7 +215,7 @@ export const App: React.FC = () => {
   const [showBracket, setShowBracket] = useState(false);
   const [fixtureGroupFilter, setFixtureGroupFilter] = useState<string>('ALL');
   const [fixtureEditMode, setFixtureEditMode] = useState<'none' | 'teams' | 'manual'>('none');
-  const [confirmRandomDrawMode, setConfirmRandomDrawMode] = useState<'NONE' | 'LEAGUE' | 'GROUPS' | 'KNOCKOUT'>('NONE');
+  const [confirmRandomDrawMode, setConfirmRandomDrawMode] = useState<'NONE' | 'AUTO' | 'LEAGUE' | 'GROUPS' | 'KNOCKOUT'>('NONE');
   const [confirmClearFixtures, setConfirmClearFixtures] = useState(false);
   const [confirmRemoveTeamId, setConfirmRemoveTeamId] = useState<string | null>(null);
   const [manualMatchDraft, setManualMatchDraft] = useState({
@@ -244,12 +254,14 @@ export const App: React.FC = () => {
   const [newTourneyData, setNewTourneyData] = useState({
       name: '',
       startDate: toLocalDateInputString(),
-      endDate: toLocalDateInputString(new Date(Date.now() + 30*24*60*60*1000)),
+      endDate: toLocalDateInputString(new Date(Date.now() + 2*24*60*60*1000)),
       logoUrl: '',
       secondaryLogoUrl: '',
       matchDays: [] as string[],
-      format: 'LEAGUE' as 'LEAGUE' | 'GROUPS' | 'KNOCKOUT',
-      knockout: 'SEMIS' as 'SEMIS' | 'FINAL' | 'NONE'
+      format: 'AUTO' as 'AUTO' | 'LEAGUE' | 'GROUPS' | 'KNOCKOUT',
+      knockout: 'SEMIS' as 'SEMIS' | 'FINAL' | 'NONE',
+      courts: 1,
+      planOverride: undefined as AutoStrategyId | undefined
   });
   const [selectedTeamIds, setSelectedTeamIds] = useState<string[]>([]);
   
@@ -694,7 +706,7 @@ export const App: React.FC = () => {
         if (!newTourneyData.name.trim()) { alert("Ingresa un nombre para el torneo"); return; }
 
         setLoading(true);
-        let fixtureData: { groups: any, fixtures: any[] } = { groups: {}, fixtures: [] };
+        let fixtureData: { groups: any; fixtures: any[]; appliedPlan?: TournamentPlan } = { groups: {}, fixtures: [] };
         
         // Filter teams
         const tournamentTeams = registeredTeams.filter(t => selectedTeamIds.includes(t.id));
@@ -709,7 +721,12 @@ export const App: React.FC = () => {
                 normalizedStart, 
                 normalizedEnd,
                 newTourneyData.matchDays,
-                { format: newTourneyData.format, knockout: newTourneyData.knockout }
+                {
+                  format: newTourneyData.format,
+                  knockout: newTourneyData.knockout,
+                  courts: newTourneyData.courts,
+                  planOverride: newTourneyData.planOverride
+                }
             );
         } catch (e) {
             console.error("Smart Fixture Generation Failed, forcing basic fallback", e);
@@ -718,11 +735,27 @@ export const App: React.FC = () => {
                 normalizedStart, 
                 normalizedEnd, 
                 newTourneyData.matchDays,
-                { format: newTourneyData.format, knockout: newTourneyData.knockout }
+                {
+                  format: newTourneyData.format,
+                  knockout: newTourneyData.knockout,
+                  courts: newTourneyData.courts,
+                  planOverride: newTourneyData.planOverride
+                }
             );
-            alert("Aviso: Se generó un fixture básico debido a un problema de conexión con la IA.");
         } finally {
-            const { groups, fixtures } = fixtureData;
+            const { groups, fixtures, appliedPlan } = fixtureData;
+            const resolvedFormat: 'LEAGUE' | 'GROUPS' | 'KNOCKOUT' = appliedPlan
+              ? appliedPlan.effectiveFormat
+              : newTourneyData.format === 'AUTO'
+                ? 'GROUPS'
+                : newTourneyData.format;
+            const resolvedKnockout: 'SEMIS' | 'FINAL' | 'NONE' = appliedPlan
+              ? appliedPlan.knockoutStage === 'NONE'
+                ? 'NONE'
+                : appliedPlan.knockoutStage === 'FINAL'
+                  ? 'FINAL'
+                  : 'SEMIS'
+              : newTourneyData.knockout;
             
             const newTournament: Tournament = {
               id: `tourney-${Date.now()}`,
@@ -735,17 +768,18 @@ export const App: React.FC = () => {
               endDate: normalizedEnd,
               teams: tournamentTeams,
               groups,
-              format: newTourneyData.format,
-              knockout: newTourneyData.knockout,
+              format: resolvedFormat,
+              knockout: resolvedKnockout,
+              courts: newTourneyData.courts,
               fixtures: fixtures.map((f: any, i: number) => ({ ...f, id: `fix-${i}-${Date.now()}`, status: 'scheduled' }))
             };
             updateTournaments([...tournaments, newTournament]);
             setActiveTournamentId(newTournament.id);
             setFixtureGroupFilter('ALL');
-            if (newTourneyData.format === 'KNOCKOUT') {
+            if (resolvedFormat === 'KNOCKOUT') {
               setShowBracket(true);
               setCurrentView('fixture');
-            } else if (newTourneyData.format === 'GROUPS') {
+            } else if (resolvedFormat === 'GROUPS') {
               setShowBracket(false);
               setCurrentView('dashboard');
             } else {
@@ -757,12 +791,14 @@ export const App: React.FC = () => {
             setNewTourneyData({
                 name: '',
                 startDate: toLocalDateInputString(),
-                endDate: toLocalDateInputString(new Date(Date.now() + 30*24*60*60*1000)),
+                endDate: toLocalDateInputString(new Date(Date.now() + 2*24*60*60*1000)),
                 logoUrl: '',
                 secondaryLogoUrl: '',
                 matchDays: [],
-                format: 'LEAGUE',
-                knockout: 'SEMIS'
+                format: 'AUTO',
+                knockout: 'SEMIS',
+                courts: 1,
+                planOverride: undefined
             });
             setSelectedTeamIds([]);
             setLoading(false);
@@ -1709,6 +1745,12 @@ export const App: React.FC = () => {
       if (qfMatch) return { name: `Ganador CF${qfMatch[1]}`, id: teamId, logoUrl: '' };
       const ofMatch = /^PLACEHOLDER_OF(\d+)_W$/.exec(teamId);
       if (ofMatch) return { name: `Ganador OF${ofMatch[1]}`, id: teamId, logoUrl: '' };
+      const grpPosMatch = /^PLACEHOLDER_GRP_(\d+)([A-Z])$/.exec(teamId);
+      if (grpPosMatch) return { name: `${grpPosMatch[1]}º Grupo ${grpPosMatch[2]}`, id: teamId, logoUrl: '' };
+      const bestMatch = /^PLACEHOLDER_BEST(\d+)_(\d+)$/.exec(teamId);
+      if (bestMatch) return { name: `Mejor ${bestMatch[1]}º (#${bestMatch[2]})`, id: teamId, logoUrl: '' };
+      const seedMatch = /^PLACEHOLDER_SEED_(\d+)$/.exec(teamId);
+      if (seedMatch) return { name: `Clasificado #${seedMatch[1]}`, id: teamId, logoUrl: '' };
       
       // Generic fallback for unknown placeholders
       if (teamId.startsWith('PLACEHOLDER')) return { name: 'Por Definir', id: teamId, logoUrl: '' };
@@ -1727,8 +1769,10 @@ export const App: React.FC = () => {
       logoUrl: '',
       secondaryLogoUrl: '',
       matchDays: [] as string[],
-      format: 'LEAGUE' as 'LEAGUE' | 'GROUPS' | 'KNOCKOUT',
-      knockout: 'SEMIS' as 'SEMIS' | 'FINAL' | 'NONE'
+      format: 'AUTO' as 'AUTO' | 'LEAGUE' | 'GROUPS' | 'KNOCKOUT',
+      knockout: 'SEMIS' as 'SEMIS' | 'FINAL' | 'NONE',
+      courts: 1,
+      planOverride: undefined as AutoStrategyId | undefined
   });
 
   const getEmphasisLogosList = (tourney?: Tournament | null, matchObj?: LiveMatchState | null): string[] => {
@@ -1767,8 +1811,10 @@ export const App: React.FC = () => {
           logoUrl: activeTournament.logoUrl || '',
           secondaryLogoUrl: activeTournament.secondaryLogoUrl || activeTournament.emphasisLogos?.[1] || '',
           matchDays: [],
-          format: activeTournament.format || 'LEAGUE',
-          knockout: activeTournament.knockout || 'SEMIS'
+          format: activeTournament.format || 'AUTO',
+          knockout: activeTournament.knockout || 'SEMIS',
+          courts: activeTournament.courts || 1,
+          planOverride: undefined
       });
       setShowEditTourneyModal(true);
   };
@@ -1776,32 +1822,38 @@ export const App: React.FC = () => {
   const handleUpdateTournament = async (forceRegenerate = false) => {
       if (!activeTournament || !editTourneyData.name) return;
       
-      const oldFormat = activeTournament.format || 'LEAGUE';
-      const oldKnockout = activeTournament.knockout || 'SEMIS';
-      
-      // Check if critical structure changed (Format or Knockout type) or explicit regeneration requested
-      const structureChanged =
-        forceRegenerate ||
-        editTourneyData.format !== oldFormat ||
-        editTourneyData.knockout !== oldKnockout;
-      
-      if (structureChanged) {
-          const confirmMsg = forceRegenerate
-            ? `⚠️ ATENCIÓN: Se regenerará el fixture de "${activeTournament.name}" (${formatGroupPreview(activeTournament.teams.length)}) y se reiniciarán los resultados actuales. ¿Deseas continuar?`
-            : "⚠️ ATENCIÓN: Has cambiado el FORMATO del torneo. Esto REGENERARÁ EL FIXTURE y se perderán los resultados actuales. ¿Deseas continuar?";
-          if (!window.confirm(confirmMsg)) return;
-      }
-
-      setLoading(true);
-
       const normalizedStart = editTourneyData.startDate || activeTournament.startDate;
       const rawEnd = editTourneyData.endDate || normalizedStart;
       const normalizedEnd = rawEnd < normalizedStart ? normalizedStart : rawEnd;
       const datesChanged =
         normalizedStart !== activeTournament.startDate ||
         normalizedEnd !== activeTournament.endDate;
+      const oldFormat = activeTournament.format || 'LEAGUE';
+      const oldKnockout = activeTournament.knockout || 'SEMIS';
+      
+      // Check if critical structure changed (Format, Knockout type, or explicit AUTO/regeneration)
+      const structureChanged =
+        forceRegenerate ||
+        editTourneyData.format === 'AUTO' ||
+        editTourneyData.format !== oldFormat ||
+        editTourneyData.knockout !== oldKnockout ||
+        Boolean(editTourneyData.planOverride);
+      
+      if (structureChanged) {
+          const confirmMsg = forceRegenerate
+            ? `⚠️ ATENCIÓN: Se regenerará el fixture de "${activeTournament.name}" (${formatGroupPreview(activeTournament.teams.length)}) y se reiniciarán los resultados actuales. ¿Deseas continuar?`
+            : editTourneyData.format === 'AUTO'
+              ? `⚡ Se reorganizará automáticamente el fixture de "${activeTournament.name}" para terminar dentro de los días elegidos (${activeTournament.teams.length} equipos) y se reiniciarán los resultados actuales. ¿Deseas continuar?`
+              : "⚠️ ATENCIÓN: Has cambiado el FORMATO del torneo. Esto REGENERARÁ EL FIXTURE y se perderán los resultados actuales. ¿Deseas continuar?";
+          if (!window.confirm(confirmMsg)) return;
+      }
 
-      let newFixtureData = { groups: activeTournament.groups, fixtures: activeTournament.fixtures };
+      setLoading(true);
+
+      let newFixtureData: { groups: any; fixtures: any[]; appliedPlan?: TournamentPlan } = {
+        groups: activeTournament.groups,
+        fixtures: activeTournament.fixtures
+      };
       
       if (structureChanged) {
           try {
@@ -1810,7 +1862,12 @@ export const App: React.FC = () => {
                 normalizedStart,
                 normalizedEnd,
                 editTourneyData.matchDays,
-                { format: editTourneyData.format, knockout: editTourneyData.knockout }
+                {
+                  format: editTourneyData.format,
+                  knockout: editTourneyData.knockout,
+                  courts: editTourneyData.courts,
+                  planOverride: editTourneyData.planOverride
+                }
             );
           } catch (e) {
              console.error("Failed to regenerate fixture", e);
@@ -1819,10 +1876,28 @@ export const App: React.FC = () => {
                 normalizedStart,
                 normalizedEnd,
                 editTourneyData.matchDays,
-                { format: editTourneyData.format, knockout: editTourneyData.knockout }
+                {
+                  format: editTourneyData.format,
+                  knockout: editTourneyData.knockout,
+                  courts: editTourneyData.courts,
+                  planOverride: editTourneyData.planOverride
+                }
              );
           }
       }
+
+      const resolvedFormat: 'LEAGUE' | 'GROUPS' | 'KNOCKOUT' = newFixtureData.appliedPlan
+        ? newFixtureData.appliedPlan.effectiveFormat
+        : editTourneyData.format === 'AUTO'
+          ? 'GROUPS'
+          : editTourneyData.format;
+      const resolvedKnockout: 'SEMIS' | 'FINAL' | 'NONE' = newFixtureData.appliedPlan
+        ? newFixtureData.appliedPlan.knockoutStage === 'NONE'
+          ? 'NONE'
+          : newFixtureData.appliedPlan.knockoutStage === 'FINAL'
+            ? 'FINAL'
+            : 'SEMIS'
+        : editTourneyData.knockout;
 
       const nextFixtures = structureChanged
         ? newFixtureData.fixtures.map((f, i) => ({
@@ -1842,8 +1917,9 @@ export const App: React.FC = () => {
           logoUrl: editTourneyData.logoUrl,
           secondaryLogoUrl: editTourneyData.secondaryLogoUrl || undefined,
           emphasisLogos: [editTourneyData.logoUrl, editTourneyData.secondaryLogoUrl].filter(Boolean),
-          format: editTourneyData.format,
-          knockout: editTourneyData.knockout,
+          format: resolvedFormat,
+          knockout: resolvedKnockout,
+          courts: editTourneyData.courts,
           // Only update groups if structure changed; remap dates when only Inicio/Fin changed
           groups: structureChanged ? newFixtureData.groups : activeTournament.groups,
           fixtures: nextFixtures
@@ -1854,7 +1930,7 @@ export const App: React.FC = () => {
       setActiveTournamentId(updatedTournament.id); // Refresh active
       if (structureChanged) {
         setFixtureGroupFilter('ALL');
-        setShowBracket(editTourneyData.format === 'KNOCKOUT');
+        setShowBracket(resolvedFormat === 'KNOCKOUT');
       }
       pushData('tournaments', updatedList);
       
@@ -1913,28 +1989,49 @@ export const App: React.FC = () => {
   };
 
   const handleRunRandomFixtureDraw = (
-    targetFormat: 'GROUPS' | 'LEAGUE' | 'KNOCKOUT',
+    targetFormat: 'AUTO' | 'GROUPS' | 'LEAGUE' | 'KNOCKOUT',
     overrideStartDate?: string,
     overrideEndDate?: string,
-    overrideMatchDays: string[] = []
+    overrideMatchDays: string[] = [],
+    overrideCourts?: number,
+    overridePlan?: AutoStrategyId
   ) => {
     if (!activeTournament || activeTournament.teams.length < 2) return;
     const normalizedStart = overrideStartDate || activeTournament.startDate || toLocalDateInputString();
     const rawEnd = overrideEndDate || activeTournament.endDate || normalizedStart;
     const normalizedEnd = rawEnd < normalizedStart ? normalizedStart : rawEnd;
+    const courts = overrideCourts || activeTournament.courts || 1;
     const newData = generateBasicFixture(
       activeTournament.teams,
       normalizedStart,
       normalizedEnd,
       overrideMatchDays,
-      { format: targetFormat, knockout: activeTournament.knockout || 'SEMIS' }
+      {
+        format: targetFormat,
+        knockout: activeTournament.knockout || 'SEMIS',
+        courts,
+        planOverride: overridePlan
+      }
     );
+    const resolvedFormat: 'LEAGUE' | 'GROUPS' | 'KNOCKOUT' = newData.appliedPlan
+      ? newData.appliedPlan.effectiveFormat
+      : targetFormat === 'AUTO'
+        ? 'GROUPS'
+        : targetFormat;
+    const resolvedKnockout: 'SEMIS' | 'FINAL' | 'NONE' = newData.appliedPlan
+      ? newData.appliedPlan.knockoutStage === 'NONE'
+        ? 'NONE'
+        : newData.appliedPlan.knockoutStage === 'FINAL'
+          ? 'FINAL'
+          : 'SEMIS'
+      : activeTournament.knockout || 'SEMIS';
     const updatedTournament: Tournament = {
       ...activeTournament,
       startDate: normalizedStart,
       endDate: normalizedEnd,
-      format: targetFormat,
-      knockout: activeTournament.knockout || 'SEMIS',
+      format: resolvedFormat,
+      knockout: resolvedKnockout,
+      courts,
       groups: newData.groups,
       fixtures: newData.fixtures.map((f, i) => ({
         ...f,
@@ -1948,7 +2045,7 @@ export const App: React.FC = () => {
     setTournaments(updatedList);
     setActiveTournamentId(updatedTournament.id);
     setFixtureGroupFilter('ALL');
-    setShowBracket(targetFormat === 'KNOCKOUT');
+    setShowBracket(resolvedFormat === 'KNOCKOUT');
     setConfirmRandomDrawMode('NONE');
     pushData('tournaments', updatedList);
   };
@@ -4466,9 +4563,11 @@ export const App: React.FC = () => {
                               {confirmRandomDrawMode !== 'NONE' ? (
                                 <div className="flex items-center gap-2 bg-red-950/60 border border-red-400/40 rounded-lg px-3 py-1.5">
                                   <span className="text-[11px] font-bold text-red-200">
-                                    {confirmRandomDrawMode === 'KNOCKOUT'
-                                      ? `¿Crear llave directa (${activeTournament.teams.length} equipos)?`
-                                      : `¿Rehacer fixture (${activeTournament.teams.length} equipos)?`}
+                                    {confirmRandomDrawMode === 'AUTO'
+                                      ? `¿Ajustar automáticamente (${activeTournament.teams.length} eq. en sus días)?`
+                                      : confirmRandomDrawMode === 'KNOCKOUT'
+                                        ? `¿Crear llave directa (${activeTournament.teams.length} equipos)?`
+                                        : `¿Rehacer fixture (${activeTournament.teams.length} equipos)?`}
                                   </span>
                                   <button
                                     type="button"
@@ -4487,6 +4586,13 @@ export const App: React.FC = () => {
                                 </div>
                               ) : (
                                 <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmRandomDrawMode('AUTO')}
+                                    className="px-3.5 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider bg-emerald-500/20 hover:bg-emerald-500 text-emerald-200 hover:text-slate-950 border border-emerald-400/45 transition"
+                                  >
+                                    ⚡ Auto según Días
+                                  </button>
                                   <button
                                     type="button"
                                     onClick={() => setConfirmRandomDrawMode('KNOCKOUT')}
@@ -5049,28 +5155,108 @@ export const App: React.FC = () => {
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Formato</label>
                               <select 
                                 value={editTourneyData.format} 
-                                onChange={e => setEditTourneyData({...editTourneyData, format: e.target.value as any})} 
+                                onChange={e => setEditTourneyData({...editTourneyData, format: e.target.value as any, planOverride: undefined})} 
                                 className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]"
                               >
-                                  <option value="LEAGUE">Liga (Todos contra Todos)</option>
+                                  <option value="AUTO">⚡ Automático (Ajustado a equipos y días)</option>
                                   <option value="GROUPS">Fase de Grupos</option>
+                                  <option value="LEAGUE">Liga (Todos contra Todos)</option>
                                   <option value="KNOCKOUT">🏆 Eliminación Directa (Llaves desde el inicio)</option>
                               </select>
                           </div>
+                          {editTourneyData.format === 'AUTO' ? (
+                            <div className="min-w-0">
+                                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Canchas simultáneas</label>
+                                <select
+                                  value={editTourneyData.courts}
+                                  onChange={e => setEditTourneyData({...editTourneyData, courts: Number(e.target.value) || 1, planOverride: undefined})}
+                                  className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]"
+                                >
+                                    <option value={1}>1 Cancha</option>
+                                    <option value={2}>2 Canchas</option>
+                                    <option value={3}>3 Canchas</option>
+                                    <option value={4}>4 Canchas</option>
+                                </select>
+                            </div>
+                          ) : (
+                            <div className="min-w-0">
+                                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Fase Final</label>
+                                <select 
+                                  value={editTourneyData.knockout} 
+                                  onChange={e => setEditTourneyData({...editTourneyData, knockout: e.target.value as any})} 
+                                  className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]"
+                                >
+                                    <option value="SEMIS">Semifinal + Final (Top 4)</option>
+                                    <option value="FINAL">Solo Final (Top 2)</option>
+                                    <option value="NONE">Sin Fase Final</option>
+                                </select>
+                            </div>
+                          )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                           <div className="min-w-0">
-                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Fase Final</label>
-                              <select 
-                                value={editTourneyData.knockout} 
-                                onChange={e => setEditTourneyData({...editTourneyData, knockout: e.target.value as any})} 
-                                className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]"
-                              >
-                                  <option value="SEMIS">Semifinal + Final (Top 4)</option>
-                                  <option value="FINAL">Solo Final (Top 2)</option>
-                                  <option value="NONE">Sin Fase Final</option>
-                              </select>
+                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Inicio</label>
+                              <input type="date" value={editTourneyData.startDate} onChange={e => setEditTourneyData({...editTourneyData, startDate: e.target.value, planOverride: undefined})} className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]" />
+                          </div>
+                          <div className="min-w-0">
+                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Fin</label>
+                              <input type="date" value={editTourneyData.endDate} onChange={e => setEditTourneyData({...editTourneyData, endDate: e.target.value, planOverride: undefined})} className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]" />
                           </div>
                       </div>
 
+                      {editTourneyData.format === 'AUTO' && (activeTournament?.teams.length || 0) >= 2 && (() => {
+                        const teamCount = activeTournament?.teams.length || 0;
+                        const options = buildTournamentPlanOptions(teamCount, editTourneyData.startDate, editTourneyData.endDate, editTourneyData.matchDays, editTourneyData.courts);
+                        const selectedPlan = options.find(o => o.strategy === editTourneyData.planOverride) || options[0];
+                        return (
+                          <div className="bg-emerald-950/35 border border-emerald-400/35 rounded-xl p-3 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[10px] font-black text-emerald-300 uppercase tracking-widest">
+                                ⚡ Plan para {teamCount} equipos en {selectedPlan.totalDays} día{selectedPlan.totalDays > 1 ? 's' : ''}
+                              </span>
+                              <span className="text-[10px] font-mono font-bold text-emerald-200 bg-emerald-500/20 px-2 py-0.5 rounded">
+                                {selectedPlan.totalMatches}p · máx {selectedPlan.maxMatchesPerCourtDay}/cancha/día
+                              </span>
+                            </div>
+                            <div className="text-xs font-black text-white leading-snug">{selectedPlan.title}</div>
+                            <div className="text-[11px] text-slate-300 leading-snug">{selectedPlan.reason}</div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {selectedPlan.daySummary.map((line, i) => (
+                                <span key={i} className="text-[10px] font-bold text-cyan-100 bg-black/45 border border-white/10 px-2 py-1 rounded-lg">
+                                  {line}
+                                </span>
+                              ))}
+                            </div>
+                            {!selectedPlan.feasible && (
+                              <div className="text-[10px] font-bold text-amber-200 bg-amber-950/60 border border-amber-400/40 px-2.5 py-1.5 rounded-lg">
+                                ⚠️ Agenda ajustada: considera sumar 1 cancha, agregar 1 día o elegir Eliminación Directa.
+                              </div>
+                            )}
+                            {options.length > 1 && (
+                              <div className="pt-1.5 border-t border-white/10 flex flex-wrap gap-1.5">
+                                {options.map(opt => {
+                                  const isSelected = opt.strategy === selectedPlan.strategy;
+                                  return (
+                                    <button
+                                      key={opt.strategy}
+                                      type="button"
+                                      onClick={() => setEditTourneyData(prev => ({ ...prev, planOverride: opt.strategy }))}
+                                      className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition ${
+                                        isSelected
+                                          ? 'bg-emerald-400 text-slate-950 border-emerald-200'
+                                          : 'bg-black/40 text-slate-300 border-white/10 hover:border-emerald-400/50'
+                                      }`}
+                                    >
+                                      {opt.recommended ? '★ ' : ''}{opt.shortTag} ({opt.totalMatches}p){!opt.feasible ? ' ⚠️' : ''}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                       {editTourneyData.format === 'GROUPS' && (
                           <div className="bg-cyan-950/40 border border-vnl-accent/30 rounded-lg px-3 py-2.5 text-xs text-cyan-200 font-bold">
                               {formatGroupPreview(activeTournament?.teams.length || 0)}
@@ -5081,17 +5267,6 @@ export const App: React.FC = () => {
                               {formatKnockoutPreview(activeTournament?.teams.length || 0)}
                           </div>
                       )}
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          <div className="min-w-0">
-                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Inicio</label>
-                              <input type="date" value={editTourneyData.startDate} onChange={e => setEditTourneyData({...editTourneyData, startDate: e.target.value})} className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]" />
-                          </div>
-                          <div className="min-w-0">
-                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Fin</label>
-                              <input type="date" value={editTourneyData.endDate} onChange={e => setEditTourneyData({...editTourneyData, endDate: e.target.value})} className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]" />
-                          </div>
-                      </div>
                       
                       {/* Equipos participantes (quitar ausentes antes de regenerar) */}
                       {activeTournament && (
@@ -5156,7 +5331,9 @@ export const App: React.FC = () => {
                               editTourneyData.format,
                               editTourneyData.startDate,
                               editTourneyData.endDate,
-                              editTourneyData.matchDays
+                              editTourneyData.matchDays,
+                              editTourneyData.courts,
+                              editTourneyData.planOverride
                             );
                             setShowEditTourneyModal(false);
                           }}
@@ -5247,27 +5424,111 @@ export const App: React.FC = () => {
                               <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Formato</label>
                               <select 
                                 value={newTourneyData.format} 
-                                onChange={e => setNewTourneyData({...newTourneyData, format: e.target.value as 'LEAGUE' | 'GROUPS' | 'KNOCKOUT'})} 
+                                onChange={e => setNewTourneyData({...newTourneyData, format: e.target.value as 'AUTO' | 'LEAGUE' | 'GROUPS' | 'KNOCKOUT', planOverride: undefined})} 
                                 className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]"
                               >
-                                  <option value="LEAGUE">Liga (Todos contra Todos)</option>
+                                  <option value="AUTO">⚡ Automático (Ajustado a equipos y días)</option>
                                   <option value="GROUPS">Fase de Grupos</option>
+                                  <option value="LEAGUE">Liga (Todos contra Todos)</option>
                                   <option value="KNOCKOUT">🏆 Eliminación Directa (Llaves desde el inicio)</option>
                               </select>
                           </div>
+                          {newTourneyData.format === 'AUTO' ? (
+                            <div className="min-w-0">
+                                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Canchas simultáneas</label>
+                                <select
+                                  value={newTourneyData.courts}
+                                  onChange={e => setNewTourneyData({...newTourneyData, courts: Number(e.target.value) || 1, planOverride: undefined})}
+                                  className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]"
+                                >
+                                    <option value={1}>1 Cancha</option>
+                                    <option value={2}>2 Canchas</option>
+                                    <option value={3}>3 Canchas</option>
+                                    <option value={4}>4 Canchas</option>
+                                </select>
+                            </div>
+                          ) : (
+                            <div className="min-w-0">
+                                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Fase Final</label>
+                                <select 
+                                  value={newTourneyData.knockout} 
+                                  onChange={e => setNewTourneyData({...newTourneyData, knockout: e.target.value as 'SEMIS' | 'FINAL' | 'NONE'})} 
+                                  className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]"
+                                >
+                                    <option value="SEMIS">Semifinal + Final (Top 4)</option>
+                                    <option value="FINAL">Solo Final (Top 2)</option>
+                                    <option value="NONE">Sin Fase Final</option>
+                                </select>
+                            </div>
+                          )}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                           <div className="min-w-0">
-                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Fase Final</label>
-                              <select 
-                                value={newTourneyData.knockout} 
-                                onChange={e => setNewTourneyData({...newTourneyData, knockout: e.target.value as 'SEMIS' | 'FINAL' | 'NONE'})} 
-                                className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]"
-                              >
-                                  <option value="SEMIS">Semifinal + Final (Top 4)</option>
-                                  <option value="FINAL">Solo Final (Top 2)</option>
-                                  <option value="NONE">Sin Fase Final</option>
-                              </select>
+                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Inicio</label>
+                              <input type="date" value={newTourneyData.startDate} onChange={e => setNewTourneyData({...newTourneyData, startDate: e.target.value, planOverride: undefined})} className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]" />
+                          </div>
+                          <div className="min-w-0">
+                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Fin</label>
+                              <input type="date" value={newTourneyData.endDate} onChange={e => setNewTourneyData({...newTourneyData, endDate: e.target.value, planOverride: undefined})} className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]" />
                           </div>
                       </div>
+                      {newTourneyData.format === 'AUTO' && (
+                        selectedTeamIds.length < 2 ? (
+                          <div className="bg-emerald-950/25 border border-emerald-400/25 rounded-lg px-3 py-2 text-xs text-emerald-200/90 font-bold">
+                            Selecciona al menos 2 equipos para calcular automáticamente la mejor fórmula según los días elegidos.
+                          </div>
+                        ) : (() => {
+                          const options = buildTournamentPlanOptions(selectedTeamIds.length, newTourneyData.startDate, newTourneyData.endDate, newTourneyData.matchDays, newTourneyData.courts);
+                          const selectedPlan = options.find(o => o.strategy === newTourneyData.planOverride) || options[0];
+                          return (
+                            <div className="bg-emerald-950/35 border border-emerald-400/35 rounded-xl p-3 space-y-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[10px] font-black text-emerald-300 uppercase tracking-widest">
+                                  ⚡ Plan para {selectedTeamIds.length} equipos en {selectedPlan.totalDays} día{selectedPlan.totalDays > 1 ? 's' : ''}
+                                </span>
+                                <span className="text-[10px] font-mono font-bold text-emerald-200 bg-emerald-500/20 px-2 py-0.5 rounded">
+                                  {selectedPlan.totalMatches}p · máx {selectedPlan.maxMatchesPerCourtDay}/cancha/día
+                                </span>
+                              </div>
+                              <div className="text-xs font-black text-white leading-snug">{selectedPlan.title}</div>
+                              <div className="text-[11px] text-slate-300 leading-snug">{selectedPlan.reason}</div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {selectedPlan.daySummary.map((line, i) => (
+                                  <span key={i} className="text-[10px] font-bold text-cyan-100 bg-black/45 border border-white/10 px-2 py-1 rounded-lg">
+                                    {line}
+                                  </span>
+                                ))}
+                              </div>
+                              {!selectedPlan.feasible && (
+                                <div className="text-[10px] font-bold text-amber-200 bg-amber-950/60 border border-amber-400/40 px-2.5 py-1.5 rounded-lg">
+                                  ⚠️ Agenda ajustada: considera sumar 1 cancha, agregar 1 día o elegir Eliminación Directa.
+                                </div>
+                              )}
+                              {options.length > 1 && (
+                                <div className="pt-1.5 border-t border-white/10 flex flex-wrap gap-1.5">
+                                  {options.map(opt => {
+                                    const isSelected = opt.strategy === selectedPlan.strategy;
+                                    return (
+                                      <button
+                                        key={opt.strategy}
+                                        type="button"
+                                        onClick={() => setNewTourneyData(prev => ({ ...prev, planOverride: opt.strategy }))}
+                                        className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition ${
+                                          isSelected
+                                            ? 'bg-emerald-400 text-slate-950 border-emerald-200'
+                                            : 'bg-black/40 text-slate-300 border-white/10 hover:border-emerald-400/50'
+                                        }`}
+                                      >
+                                        {opt.recommended ? '★ ' : ''}{opt.shortTag} ({opt.totalMatches}p){!opt.feasible ? ' ⚠️' : ''}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()
+                      )}
                       {newTourneyData.format === 'GROUPS' && (
                           <div className="bg-cyan-950/40 border border-vnl-accent/30 rounded-lg px-3 py-2.5 text-xs text-cyan-200 font-bold">
                               {formatGroupPreview(selectedTeamIds.length)}
@@ -5278,16 +5539,6 @@ export const App: React.FC = () => {
                               {formatKnockoutPreview(selectedTeamIds.length)}
                           </div>
                       )}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          <div className="min-w-0">
-                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Inicio</label>
-                              <input type="date" value={newTourneyData.startDate} onChange={e => setNewTourneyData({...newTourneyData, startDate: e.target.value})} className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]" />
-                          </div>
-                          <div className="min-w-0">
-                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Fin</label>
-                              <input type="date" value={newTourneyData.endDate} onChange={e => setNewTourneyData({...newTourneyData, endDate: e.target.value})} className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-white font-bold focus:border-vnl-accent outline-none min-h-[44px]" />
-                          </div>
-                      </div>
                       <div>
                           <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Días de Partido (IA)</label>
                           <div className="flex flex-wrap gap-2">

@@ -1,4 +1,3 @@
-
 import { GoogleGenAI, Type } from "@google/genai";
 import { Team } from "../types";
 
@@ -29,6 +28,39 @@ const apiKey = getApiKey();
 
 const ai = apiKey ? new GoogleGenAI({ apiKey }) : null;
 
+export type FixtureFormat = 'AUTO' | 'LEAGUE' | 'GROUPS' | 'KNOCKOUT' | 'KNOCKOUT_4';
+export type AutoStrategyId = 'LEAGUE' | 'GROUPS_RR' | 'GROUPS_2M' | 'KNOCKOUT';
+export type KnockoutDepth = 'NONE' | 'FINAL' | 'SEMIS' | 'QUARTERS' | 'OCTAVOS';
+
+export interface TournamentPlan {
+  strategy: AutoStrategyId;
+  effectiveFormat: 'LEAGUE' | 'GROUPS' | 'KNOCKOUT';
+  title: string;
+  shortTag: string;
+  groupSizes: number[];
+  groupMatchesCount: number;
+  knockoutStage: KnockoutDepth;
+  includeThirdPlace: boolean;
+  knockoutMatchesCount: number;
+  totalMatches: number;
+  totalDays: number;
+  courts: number;
+  avgMatchesPerDay: number;
+  maxMatchesPerCourtDay: number;
+  dayBreakdown: Array<{ dayIndex: number; matches: number; label: string }>;
+  daySummary: string[];
+  recommended: boolean;
+  feasible: boolean;
+  reason: string;
+}
+
+export interface FixtureGenerationConfig {
+  format: FixtureFormat;
+  knockout: 'SEMIS' | 'FINAL' | 'NONE';
+  courts?: number;
+  planOverride?: AutoStrategyId;
+}
+
 const shuffleArray = <T,>(items: T[]): T[] => {
   const arr = [...items];
   for (let i = arr.length - 1; i > 0; i--) {
@@ -38,6 +70,13 @@ const shuffleArray = <T,>(items: T[]): T[] => {
   return arr;
 };
 
+const distributeBalancedSizes = (totalTeams: number, numGroups: number): number[] => {
+  const clampedGroups = Math.max(1, Math.min(numGroups, totalTeams));
+  const base = Math.floor(totalTeams / clampedGroups);
+  const remainder = totalTeams % clampedGroups;
+  return Array.from({ length: clampedGroups }, (_, idx) => (idx < remainder ? base + 1 : base));
+};
+
 export const computeGroupSizes = (totalTeams: number): number[] => {
   if (totalTeams <= 0) return [];
   if (totalTeams <= 3) return [totalTeams];
@@ -45,9 +84,32 @@ export const computeGroupSizes = (totalTeams: number): number[] => {
   if (totalTeams === 5) return [3, 2];
 
   const numGroups = Math.max(2, Math.floor(totalTeams / 3));
-  const base = Math.floor(totalTeams / numGroups);
-  const remainder = totalTeams % numGroups;
-  return Array.from({ length: numGroups }, (_, idx) => (idx < remainder ? base + 1 : base));
+  return distributeBalancedSizes(totalTeams, numGroups);
+};
+
+// Choose balanced groups of 3-5 teams ideal for full round-robin inside each group
+const computeRoundRobinGroupSizes = (totalTeams: number): number[] => {
+  if (totalTeams <= 5) return [totalTeams];
+  if (totalTeams <= 7) return distributeBalancedSizes(totalTeams, 2); // [3,3], [4,3]
+  if (totalTeams <= 10) return distributeBalancedSizes(totalTeams, 2); // [4,4], [5,4], [5,5]
+  if (totalTeams <= 11) return distributeBalancedSizes(totalTeams, 3); // [4,4,3]
+  if (totalTeams <= 16) return distributeBalancedSizes(totalTeams, 4); // [3,3,3,3]..[4,4,4,4]
+  const numGroups = Math.max(4, Math.ceil(totalTeams / 4));
+  return distributeBalancedSizes(totalTeams, numGroups);
+};
+
+const countRoundRobinMatches = (groupSizes: number[]): number =>
+  groupSizes.reduce((sum, s) => sum + (s * (s - 1)) / 2, 0);
+
+const countTwoMatchGroupMatches = (groupSizes: number[]): number =>
+  groupSizes.reduce((sum, s) => (s < 2 ? sum : s === 2 ? sum + 2 : sum + s), 0);
+
+const formatGroupSizesLabel = (sizes: number[]): string => {
+  if (sizes.length === 0) return '';
+  if (sizes.length === 1) return `1 grupo de ${sizes[0]}`;
+  const allEqual = sizes.every((s) => s === sizes[0]);
+  if (allEqual) return `${sizes.length} grupos de ${sizes[0]}`;
+  return `${sizes.length} grupos (${sizes.join('-')})`;
 };
 
 export const formatGroupPreview = (totalTeams: number): string => {
@@ -160,34 +222,447 @@ export const redistributeFixtureDates = <T extends { date: string }>(
   });
 };
 
+// Distribute a count of matches into `days` buckets sequentially as evenly as possible
+const splitMatchesAcrossDays = (totalMatches: number, days: number): number[] => {
+  const d = Math.max(1, days);
+  if (totalMatches <= 0) return Array(d).fill(0);
+  const base = Math.floor(totalMatches / d);
+  const rem = totalMatches % d;
+  return Array.from({ length: d }, (_, idx) => (idx < rem ? base + 1 : base));
+};
+
+const buildDayBreakdownForPlan = (
+  groupMatchesCount: number,
+  knockoutStage: KnockoutDepth,
+  includeThirdPlace: boolean,
+  totalTeams: number,
+  totalDays: number,
+  strategy: AutoStrategyId
+): Array<{ dayIndex: number; matches: number; label: string }> => {
+  const d = Math.max(1, totalDays);
+
+  if (strategy === 'KNOCKOUT') {
+    const rounds: Array<{ count: number; label: string }> = [];
+    if (totalTeams <= 2) {
+      rounds.push({ count: 1, label: 'Final' });
+    } else if (totalTeams === 3) {
+      rounds.push({ count: 1, label: 'Semifinal' });
+      rounds.push({ count: 1, label: 'Final' });
+    } else if (totalTeams === 4) {
+      rounds.push({ count: 2, label: 'Semis' });
+      rounds.push({ count: includeThirdPlace ? 2 : 1, label: includeThirdPlace ? '3ro y Final' : 'Final' });
+    } else if (totalTeams <= 8) {
+      const qfCount = totalTeams - 4;
+      rounds.push({ count: qfCount, label: 'Cuartos' });
+      rounds.push({ count: 2, label: 'Semis' });
+      rounds.push({ count: includeThirdPlace ? 2 : 1, label: includeThirdPlace ? '3ro y Final' : 'Final' });
+    } else {
+      const ofCount = Math.min(8, totalTeams - 8);
+      rounds.push({ count: ofCount, label: 'Octavos' });
+      rounds.push({ count: 4, label: 'Cuartos' });
+      rounds.push({ count: 2, label: 'Semis' });
+      rounds.push({ count: includeThirdPlace ? 2 : 1, label: includeThirdPlace ? '3ro y Final' : 'Final' });
+    }
+
+    const buckets = Array.from({ length: d }, (_, i) => ({
+      dayIndex: i,
+      matches: 0,
+      labels: [] as string[],
+    }));
+    rounds.forEach((r, idx) => {
+      const pos = d <= 1 ? 0 : Math.min(d - 1, Math.round((idx / Math.max(1, rounds.length - 1)) * (d - 1)));
+      buckets[pos].matches += r.count;
+      buckets[pos].labels.push(r.label);
+    });
+    return buckets.map((b) => ({
+      dayIndex: b.dayIndex,
+      matches: b.matches,
+      label: b.labels.length > 0 ? b.labels.join(' + ') : 'Libre',
+    }));
+  }
+
+  // Group / League + Knockout
+  const stageLabel = strategy === 'LEAGUE' ? 'Liga' : 'Grupos';
+  if (d === 1) {
+    const koLabels: string[] = [];
+    let koCount = 0;
+    if (knockoutStage === 'QUARTERS') {
+      koCount = 4 + 2 + (includeThirdPlace ? 2 : 1);
+      koLabels.push('Cuartos + Semis + Final');
+    } else if (knockoutStage === 'SEMIS') {
+      koCount = 2 + (includeThirdPlace ? 2 : 1);
+      koLabels.push('Semis + Final');
+    } else if (knockoutStage === 'FINAL') {
+      koCount = 1;
+      koLabels.push('Final');
+    }
+    return [{
+      dayIndex: 0,
+      matches: groupMatchesCount + koCount,
+      label: koLabels.length > 0 ? `${stageLabel} + ${koLabels[0]}` : stageLabel,
+    }];
+  }
+
+  if (knockoutStage === 'QUARTERS' && d >= 3) {
+    const groupDays = d - 2;
+    const perGroupDay = splitMatchesAcrossDays(groupMatchesCount, groupDays);
+    const out = perGroupDay.map((m, idx) => ({
+      dayIndex: idx,
+      matches: m,
+      label: stageLabel,
+    }));
+    out.push({ dayIndex: d - 2, matches: 4, label: 'Cuartos' });
+    out.push({
+      dayIndex: d - 1,
+      matches: 2 + (includeThirdPlace ? 2 : 1),
+      label: includeThirdPlace ? 'Semis, 3ro y Final' : 'Semis y Final',
+    });
+    return out;
+  }
+
+  if (knockoutStage === 'QUARTERS' && d === 2) {
+    return [
+      { dayIndex: 0, matches: groupMatchesCount, label: stageLabel },
+      { dayIndex: 1, matches: 4 + 2 + (includeThirdPlace ? 2 : 1), label: includeThirdPlace ? 'Cuartos, Semis, 3ro y Final' : 'Cuartos, Semis y Final' },
+    ];
+  }
+
+  if (knockoutStage === 'SEMIS') {
+    const groupDays = d - 1;
+    const perGroupDay = splitMatchesAcrossDays(groupMatchesCount, groupDays);
+    const out = perGroupDay.map((m, idx) => ({
+      dayIndex: idx,
+      matches: m,
+      label: stageLabel,
+    }));
+    out.push({
+      dayIndex: d - 1,
+      matches: 2 + (includeThirdPlace ? 2 : 1),
+      label: includeThirdPlace ? 'Semis, 3ro y Final' : 'Semis y Final',
+    });
+    return out;
+  }
+
+  if (knockoutStage === 'FINAL') {
+    const groupDays = d - 1;
+    const perGroupDay = splitMatchesAcrossDays(groupMatchesCount, groupDays);
+    const out = perGroupDay.map((m, idx) => ({
+      dayIndex: idx,
+      matches: m,
+      label: stageLabel,
+    }));
+    out.push({ dayIndex: d - 1, matches: 1, label: 'Gran Final' });
+    return out;
+  }
+
+  // No knockout stage
+  return splitMatchesAcrossDays(groupMatchesCount, d).map((m, idx) => ({
+    dayIndex: idx,
+    matches: m,
+    label: stageLabel,
+  }));
+};
+
+const summarizeKnockoutLabel = (stage: KnockoutDepth, includeThirdPlace: boolean): string => {
+  if (stage === 'NONE') return 'Sin fase final';
+  if (stage === 'FINAL') return 'Gran Final';
+  if (stage === 'SEMIS') return includeThirdPlace ? 'Semis + 3ro + Final' : 'Semis + Final';
+  if (stage === 'QUARTERS') return includeThirdPlace ? 'Cuartos + Semis + 3ro + Final' : 'Cuartos + Semis + Final';
+  return includeThirdPlace ? 'Octavos + Cuartos + Semis + 3ro + Final' : 'Octavos + Cuartos + Semis + Final';
+};
+
+export const buildTournamentPlanOptions = (
+  totalTeams: number,
+  startDate: string,
+  endDate: string,
+  matchDays: string[] = [],
+  courts = 1
+): TournamentPlan[] => {
+  const safeTeams = Math.max(2, totalTeams);
+  const safeCourts = Math.max(1, Math.min(8, Math.floor(courts || 1)));
+  const dates = buildAvailableDates(startDate || getLocalDateIso(), endDate || startDate || getLocalDateIso(), matchDays);
+  const totalDays = dates.length;
+  const maxComfortPerCourtDay = 8;
+  const maxHardPerCourtDay = 12;
+
+  const makePlan = (
+    strategy: AutoStrategyId,
+    groupSizes: number[],
+    groupMatchesCount: number,
+    knockoutStage: KnockoutDepth,
+    includeThirdPlace: boolean,
+    title: string,
+    shortTag: string,
+    reasonBase: string
+  ): TournamentPlan => {
+    const dayBreakdown = buildDayBreakdownForPlan(
+      groupMatchesCount,
+      knockoutStage,
+      includeThirdPlace,
+      safeTeams,
+      totalDays,
+      strategy
+    );
+    const totalMatches = dayBreakdown.reduce((sum, d) => sum + d.matches, 0);
+    const knockoutMatchesCount = totalMatches - groupMatchesCount;
+    const maxDayMatches = Math.max(1, ...dayBreakdown.map((d) => d.matches));
+    const maxMatchesPerCourtDay = Math.ceil(maxDayMatches / safeCourts);
+    const avgMatchesPerDay = Number((totalMatches / totalDays).toFixed(1));
+    const feasible = maxMatchesPerCourtDay <= maxHardPerCourtDay;
+    const daySummary = dayBreakdown.map((d) => `Día ${d.dayIndex + 1}: ${d.matches}p (${d.label})`);
+
+    return {
+      strategy,
+      effectiveFormat: strategy === 'KNOCKOUT' ? 'KNOCKOUT' : strategy === 'LEAGUE' ? 'LEAGUE' : 'GROUPS',
+      title,
+      shortTag,
+      groupSizes,
+      groupMatchesCount,
+      knockoutStage,
+      includeThirdPlace,
+      knockoutMatchesCount,
+      totalMatches,
+      totalDays,
+      courts: safeCourts,
+      avgMatchesPerDay,
+      maxMatchesPerCourtDay,
+      dayBreakdown,
+      daySummary,
+      recommended: false,
+      feasible,
+      reason: reasonBase,
+    };
+  };
+
+  const candidates: TournamentPlan[] = [];
+
+  // 1. DIRECT KNOCKOUT (Always finishes in minimum possible matches!)
+  const koStage: KnockoutDepth =
+    safeTeams <= 2 ? 'FINAL' : safeTeams <= 4 ? 'SEMIS' : safeTeams <= 8 ? 'QUARTERS' : 'OCTAVOS';
+  const koThird = safeTeams >= 4;
+  candidates.push(
+    makePlan(
+      'KNOCKOUT',
+      [],
+      0,
+      koStage,
+      koThird,
+      `Eliminación Directa (${summarizeKnockoutLabel(koStage, koThird)})`,
+      'Llave directa',
+      `Mínimo de partidos posible (${safeTeams >= 4 ? safeTeams : safeTeams - 1}p). Ideal cuando hay pocos días o muchos equipos.`
+    )
+  );
+
+  // 2. COMPACT GROUPS (2 matches per team) + KNOCKOUT
+  if (safeTeams >= 4) {
+    const g2Sizes = computeGroupSizes(safeTeams);
+    const g2Matches = countTwoMatchGroupMatches(g2Sizes);
+    const g2KoStage: KnockoutDepth =
+      safeTeams >= 8 && totalDays >= 3
+        ? 'QUARTERS'
+        : 'SEMIS';
+    const g2Third = true;
+    candidates.push(
+      makePlan(
+        'GROUPS_2M',
+        g2Sizes,
+        g2Matches,
+        g2KoStage,
+        g2Third,
+        `${formatGroupSizesLabel(g2Sizes)} (2p/eq) + ${summarizeKnockoutLabel(g2KoStage, g2Third)}`,
+        'Grupos rápido',
+        `Cada equipo juega mínimo 2 partidos en grupos y luego ${g2KoStage === 'QUARTERS' ? 'Cuartos, Semis y Final' : 'Semis y Final'} dentro de los ${totalDays} día${totalDays > 1 ? 's' : ''}.`
+      )
+    );
+  }
+
+  // 3. FULL ROUND-ROBIN GROUPS + KNOCKOUT
+  if (safeTeams >= 6) {
+    const rrSizes = computeRoundRobinGroupSizes(safeTeams);
+    const rrMatches = countRoundRobinMatches(rrSizes);
+    const rrKoStage: KnockoutDepth =
+      rrSizes.length >= 4 && totalDays >= 3
+        ? 'QUARTERS'
+        : totalDays >= 2
+          ? 'SEMIS'
+          : 'FINAL';
+    const rrThird = rrKoStage === 'SEMIS' || rrKoStage === 'QUARTERS';
+    candidates.push(
+      makePlan(
+        'GROUPS_RR',
+        rrSizes,
+        rrMatches,
+        rrKoStage,
+        rrThird,
+        `${formatGroupSizesLabel(rrSizes)} (Todos c/ todos) + ${summarizeKnockoutLabel(rrKoStage, rrThird)}`,
+        'Grupos completo',
+        `Todos se enfrentan dentro de su grupo (${rrMatches}p) y cierran con ${summarizeKnockoutLabel(rrKoStage, rrThird)}.`
+      )
+    );
+  }
+
+  // 4. SINGLE LEAGUE (Everyone vs Everyone) + optional knockout
+  if (safeTeams >= 2 && safeTeams <= 14) {
+    const lgMatches = (safeTeams * (safeTeams - 1)) / 2;
+    const lgKoStage: KnockoutDepth =
+      safeTeams >= 4 && totalDays >= 3 ? 'SEMIS' : safeTeams >= 2 && totalDays >= 2 ? 'FINAL' : 'NONE';
+    const lgThird = lgKoStage === 'SEMIS';
+    candidates.push(
+      makePlan(
+        'LEAGUE',
+        [safeTeams],
+        lgMatches,
+        lgKoStage,
+        lgThird,
+        `Liga Todos c/ Todos${lgKoStage !== 'NONE' ? ` + ${summarizeKnockoutLabel(lgKoStage, lgThird)}` : ''}`,
+        'Liga completa',
+        `Máxima justicia deportiva: cada equipo enfrenta a todos los demás.`
+      )
+    );
+  }
+
+  // Score candidates to pick the best tournament experience that genuinely finishes comfortably inside totalDays
+  let bestPlan = candidates[0];
+  let bestScore = -Infinity;
+
+  for (const plan of candidates) {
+    let score = 0;
+
+    // Strong penalty if a single day overwhelms the courts
+    if (plan.maxMatchesPerCourtDay > maxHardPerCourtDay) {
+      score -= 1000 + (plan.maxMatchesPerCourtDay - maxHardPerCourtDay) * 60;
+    } else if (plan.maxMatchesPerCourtDay > maxComfortPerCourtDay) {
+      score -= (plan.maxMatchesPerCourtDay - maxComfortPerCourtDay) * 30;
+    }
+
+    // Special handling for 1-day blitz: knockout is cleaner unless <= 4 teams
+    if (totalDays === 1) {
+      if (plan.strategy === 'KNOCKOUT' && safeTeams >= 4) score += 220;
+      else if (plan.strategy === 'LEAGUE' && safeTeams <= 4) score += 180;
+      else if (plan.strategy === 'GROUPS_2M' && safeTeams <= 6 && safeCourts >= 2) score += 190;
+      else score -= 80;
+    } else {
+      // Multi-day tournaments: prioritize guarantees of >= 2 matches/team + exciting knockout finale
+      if (plan.strategy === 'LEAGUE') {
+        if (safeTeams <= 5 && plan.maxMatchesPerCourtDay <= 6) score += 260;
+        else if (safeTeams <= 6 && plan.maxMatchesPerCourtDay <= 7) score += 220;
+        else score -= 90;
+      }
+
+      if (plan.strategy === 'GROUPS_RR') {
+        if (plan.maxMatchesPerCourtDay <= 7) score += 275;
+        else if (plan.maxMatchesPerCourtDay <= 10) score += 155;
+        else score -= 40;
+      }
+
+      if (plan.strategy === 'GROUPS_2M') {
+        if (plan.maxMatchesPerCourtDay <= 8) score += 235;
+        else if (plan.maxMatchesPerCourtDay <= 10) score += 210;
+        else score += 90;
+        // Bonus when it fits an exciting Quarters -> Semis -> Final curve across 3 days (e.g. 10 teams in 3 days on 1 court!)
+        if (totalDays === 3 && plan.knockoutStage === 'QUARTERS' && plan.maxMatchesPerCourtDay <= 10) {
+          score += 50;
+        }
+        // Bonus when 2 days is tight for full round-robin groups
+        if (totalDays === 2 && plan.maxMatchesPerCourtDay <= 10) {
+          score += 45;
+        }
+      }
+
+      if (plan.strategy === 'KNOCKOUT') {
+        // Prefer knockout automatically only when group formats exceed comfortable capacity
+        score += 110;
+      }
+    }
+
+    // Prefer balanced days (avoid empty/1-match filler days if another plan is better balanced)
+    const minDayMatches = Math.min(...plan.dayBreakdown.map((d) => d.matches));
+    if (minDayMatches === 0 && totalDays > 1) score -= 120;
+    if (plan.totalMatches >= totalDays * 2) score += 25;
+
+    // Slight tie-breaker favoring rich competition inside comfort capacity
+    if (plan.maxMatchesPerCourtDay <= maxComfortPerCourtDay) {
+      score += Math.min(plan.totalMatches, 28);
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestPlan = plan;
+    }
+  }
+
+  bestPlan.recommended = true;
+  // Sort so recommended is always first, then feasible before overloaded
+  return [...candidates].sort((a, b) => {
+    if (a.recommended !== b.recommended) return a.recommended ? -1 : 1;
+    if (a.feasible !== b.feasible) return a.feasible ? -1 : 1;
+    return b.totalMatches - a.totalMatches;
+  });
+};
+
+export const computeOptimalTournamentPlan = (
+  totalTeams: number,
+  startDate: string,
+  endDate: string,
+  matchDays: string[] = [],
+  courts = 1,
+  planOverride?: AutoStrategyId
+): TournamentPlan => {
+  const options = buildTournamentPlanOptions(totalTeams, startDate, endDate, matchDays, courts);
+  if (planOverride) {
+    const matched = options.find((o) => o.strategy === planOverride);
+    if (matched) return matched;
+  }
+  return options[0];
+};
+
+export const formatAutoPlanPreview = (
+  totalTeams: number,
+  startDate: string,
+  endDate: string,
+  matchDays: string[] = [],
+  courts = 1,
+  planOverride?: AutoStrategyId
+): string => {
+  if (totalTeams < 2) return 'Selecciona al menos 2 equipos para calcular el plan automático.';
+  const plan = computeOptimalTournamentPlan(totalTeams, startDate, endDate, matchDays, courts, planOverride);
+  return `${plan.title} · ${plan.totalMatches} partidos en ${plan.totalDays} día${plan.totalDays > 1 ? 's' : ''} (${plan.daySummary.join(' | ')})`;
+};
+
 export const generateSmartFixture = async (
   teams: Team[],
   startDate: string,
   endDate: string,
   matchDays: string[] = [],
-  config: { format: 'LEAGUE' | 'GROUPS' | 'KNOCKOUT' | 'KNOCKOUT_4', knockout: 'SEMIS' | 'FINAL' | 'NONE' } = { format: 'LEAGUE', knockout: 'SEMIS' }
-): Promise<{ groups: any, fixtures: any[] }> => {
-  
+  config: FixtureGenerationConfig = { format: 'AUTO', knockout: 'SEMIS', courts: 1 }
+): Promise<{ groups: any; fixtures: any[]; appliedPlan?: TournamentPlan }> => {
   try {
-    // Use deterministic scheduler for GROUPS and direct KNOCKOUT brackets
-    if (config.format === 'GROUPS' || config.format === 'KNOCKOUT' || config.format === 'KNOCKOUT_4') {
+    // Use deterministic duration-aware scheduler for AUTO, GROUPS, and direct KNOCKOUT brackets
+    if (
+      config.format === 'AUTO' ||
+      config.format === 'GROUPS' ||
+      config.format === 'KNOCKOUT' ||
+      config.format === 'KNOCKOUT_4'
+    ) {
       return generateBasicFixture(teams, startDate, endDate, matchDays, config);
     }
 
-    // Use Mock if no API key is present
+    // Use deterministic fallback if no API key is present
     if (!ai || !apiKey) {
-      console.warn("No API Key or AI client, returning mock fixture");
       return generateBasicFixture(teams, startDate, endDate, matchDays, config);
     }
 
     const shuffledInputTeams = shuffleArray(teams);
     const teamNames = shuffledInputTeams.map(t => ({ id: t.id, name: t.name }));
     const daysString = matchDays.length > 0 ? matchDays.join(', ') : "any day";
-    
+    const validDates = buildAvailableDates(startDate, endDate, matchDays);
+    const lastDate = validDates[validDates.length - 1] || endDate;
+
     const prompt = `
       Create a volleyball tournament fixture for these teams (already randomly shuffled): ${JSON.stringify(teamNames)}.
       The tournament runs from ${startDate} to ${endDate}.
-      
+      Valid dates: ${validDates.join(', ')}.
+
       CONFIGURATION:
       - Format: SINGLE LEAGUE (Round Robin - Everyone plays everyone).
       - Knockout Phase: ${config.knockout}.
@@ -196,463 +671,522 @@ export const generateSmartFixture = async (
       1. Put ALL teams in a single group called "Fase Regular".
       2. Generate a RANDOMIZED match schedule ensuring teams play according to the format. Do NOT keep teams in alphabetical or input order.
       3. **CRITICAL**: Matches MUST ONLY be scheduled on the following days of the week: ${daysString}.
-      4. Distribute matches evenly across the available dates.
+      4. Schedule regular phase matches strictly BEFORE ${lastDate} when there are multiple valid dates and a knockout phase.
 
       **KNOCKOUT PHASE INSTRUCTIONS:**
       ${config.knockout === 'SEMIS' ? `
-      - Schedule 2 Semifinal matches AFTER the regular phase.
-      - Semifinal 1: "PLACEHOLDER_SF1_A" (1st Place) vs "PLACEHOLDER_SF1_B" (4th Place/2nd Group B).
-      - Semifinal 2: "PLACEHOLDER_SF2_A" (2nd Place) vs "PLACEHOLDER_SF2_B" (3rd Place/2nd Group A).
-      - Final: "PLACEHOLDER_FINAL_A" vs "PLACEHOLDER_FINAL_B" (Winners of SF).
+      - Schedule 2 Semifinal matches on ${lastDate}.
+      - Semifinal 1: "PLACEHOLDER_SF1_A" vs "PLACEHOLDER_SF1_B".
+      - Semifinal 2: "PLACEHOLDER_SF2_A" vs "PLACEHOLDER_SF2_B".
+      - Final on ${lastDate}: "PLACEHOLDER_FINAL_A" vs "PLACEHOLDER_FINAL_B".
       ` : config.knockout === 'FINAL' ? `
-      - Schedule 1 Final match AFTER the regular phase.
-      - Final: "PLACEHOLDER_FINAL_A" (1st Place) vs "PLACEHOLDER_FINAL_B" (2nd Place).
+      - Schedule 1 Final match on ${lastDate}: "PLACEHOLDER_FINAL_A" vs "PLACEHOLDER_FINAL_B".
       ` : ''}
-      
+
       Set the 'group' property for knockout matches to "Semifinal" or "Final".
-      
-      5. Return JSON with 'groupsArray' (list of groups with name and teamIds) and 'fixtures'.
+      5. Return JSON with 'groupsArray' and 'fixtures'.
     `;
 
-    // Retry logic for robust API calls
-    let retries = 3;
+    let retries = 2;
     let lastError = null;
-    
+
     while (retries > 0) {
-        try {
-            const response = await ai.models.generateContent({
-              model: 'gemini-2.5-flash',
-              contents: prompt,
-              config: {
-                responseMimeType: "application/json",
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    groupsArray: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          groupName: { type: Type.STRING },
-                          teamIds: {
-                            type: Type.ARRAY,
-                            items: { type: Type.STRING }
-                          }
-                        },
-                        required: ["groupName", "teamIds"]
+      try {
+        const response = await ai.models.generateContent({
+          model: 'gemini-2.5-flash',
+          contents: prompt,
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                groupsArray: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      groupName: { type: Type.STRING },
+                      teamIds: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING }
                       }
                     },
-                    fixtures: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          date: { type: Type.STRING, description: "YYYY-MM-DD format" },
-                          teamAId: { type: Type.STRING },
-                          teamBId: { type: Type.STRING },
-                          group: { type: Type.STRING }
-                        },
-                        required: ["date", "teamAId", "teamBId", "group"]
-                      }
-                    }
-                  },
-                  required: ["groupsArray", "fixtures"]
+                    required: ["groupName", "teamIds"]
+                  }
+                },
+                fixtures: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      date: { type: Type.STRING, description: "YYYY-MM-DD format" },
+                      teamAId: { type: Type.STRING },
+                      teamBId: { type: Type.STRING },
+                      group: { type: Type.STRING }
+                    },
+                    required: ["date", "teamAId", "teamBId", "group"]
+                  }
                 }
-              }
-            });
-
-            let text = response.text;
-            if (!text) throw new Error("Empty response from AI");
-            
-            // Clean up potential markdown formatting from AI
-            text = text.replace(/```json/g, '').replace(/```/g, '').trim();
-            
-            const data = JSON.parse(text);
-            
-            // Transform groupsArray back to Map for the app: { "Group A": ["id1", "id2"] }
-            const groupsMap: Record<string, string[]> = {};
-            if (data.groupsArray && Array.isArray(data.groupsArray)) {
-                data.groupsArray.forEach((g: any) => {
-                    if (g.groupName && g.teamIds) {
-                        groupsMap[g.groupName] = g.teamIds;
-                    }
-                });
+              },
+              required: ["groupsArray", "fixtures"]
             }
+          }
+        });
 
-            // Safety check for fixtures and clamp AI dates strictly within [startDate, endDate]
-            const rawFixtures = Array.isArray(data.fixtures) ? data.fixtures : [];
+        let text = response.text;
+        if (!text) throw new Error("Empty response from AI");
 
-            if (rawFixtures.length === 0) {
-                console.warn("AI returned empty fixtures, using fallback");
-                return generateBasicFixture(teams, startDate, endDate, matchDays, config);
+        text = text.replace(/```json/g, '').replace(/```/g, '').trim();
+        const data = JSON.parse(text);
+
+        const groupsMap: Record<string, string[]> = {};
+        if (data.groupsArray && Array.isArray(data.groupsArray)) {
+          data.groupsArray.forEach((g: any) => {
+            if (g.groupName && g.teamIds) {
+              groupsMap[g.groupName] = g.teamIds;
             }
-
-            const validDates = buildAvailableDates(startDate, endDate, matchDays);
-            const validDateSet = new Set(validDates);
-            const fixtures = rawFixtures.map((f: any, idx: number) => {
-                const candidate = typeof f.date === 'string' ? f.date.slice(0, 10) : '';
-                return {
-                    ...f,
-                    date: validDateSet.has(candidate)
-                        ? candidate
-                        : validDates[idx % validDates.length]
-                };
-            });
-
-            return { groups: groupsMap, fixtures };
-
-        } catch (err: any) {
-            console.warn(`Gemini attempt failed (${retries} left):`, err.message);
-            lastError = err;
-            retries--;
-            if (retries > 0) {
-                // Exponential backoff: 1s, 2s, 4s...
-                await new Promise(resolve => setTimeout(resolve, 1000 * (4 - retries)));
-            }
+          });
         }
-    }
-    
-    throw lastError || new Error("All retry attempts failed");
 
+        const rawFixtures = Array.isArray(data.fixtures) ? data.fixtures : [];
+        if (rawFixtures.length === 0) {
+          return generateBasicFixture(teams, startDate, endDate, matchDays, config);
+        }
+
+        const validDateSet = new Set(validDates);
+        const fixtures = rawFixtures.map((f: any, idx: number) => {
+          const candidate = typeof f.date === 'string' ? f.date.slice(0, 10) : '';
+          return {
+            ...f,
+            date: validDateSet.has(candidate)
+              ? candidate
+              : validDates[idx % validDates.length]
+          };
+        });
+
+        return { groups: groupsMap, fixtures };
+      } catch (err: any) {
+        console.warn(`Gemini attempt failed (${retries} left):`, err.message);
+        lastError = err;
+        retries--;
+        if (retries > 0) {
+          await new Promise(resolve => setTimeout(resolve, 800));
+        }
+      }
+    }
+
+    throw lastError || new Error("All retry attempts failed");
   } catch (error) {
-    console.error("Gemini Service Failed - Using Fallback Generator", error);
-    // Fallback to mock generation if AI fails entirely
+    console.error("Gemini Service Failed - Using Deterministic Generator", error);
     return generateBasicFixture(teams, startDate, endDate, matchDays, config);
   }
 };
 
 export const analyzeMatchStats = async (matchStats: any) => {
-    if (!ai || !apiKey) return "Análisis de IA no disponible (Falta API Key).";
+  if (!ai || !apiKey) return "Análisis de IA no disponible (Falta API Key).";
 
-    try {
-        const response = await ai.models.generateContent({
-            model: "gemini-2.5-flash",
-            contents: `Analyze these volleyball match statistics and provide a brief, professional commentary in Spanish highlighting the MVP and key moments: ${JSON.stringify(matchStats)}`
-        });
-        return response.text;
-    } catch (e) {
-        return "Error generando análisis.";
+  try {
+    const response = await ai.models.generateContent({
+      model: "gemini-2.5-flash",
+      contents: `Analyze these volleyball match statistics and provide a brief, professional commentary in Spanish highlighting the MVP and key moments: ${JSON.stringify(matchStats)}`
+    });
+    return response.text;
+  } catch (e) {
+    return "Error generando análisis.";
+  }
+};
+
+// Build quarterfinal pairings based on number of groups (2, 3, or 4+)
+const buildQuarterfinalPairingsFromGroups = (numGroups: number): Array<[string, string]> => {
+  if (numGroups === 2) {
+    return [
+      ['PLACEHOLDER_GRP_1A', 'PLACEHOLDER_GRP_4B'],
+      ['PLACEHOLDER_GRP_2B', 'PLACEHOLDER_GRP_3A'],
+      ['PLACEHOLDER_GRP_1B', 'PLACEHOLDER_GRP_4A'],
+      ['PLACEHOLDER_GRP_2A', 'PLACEHOLDER_GRP_3B'],
+    ];
+  }
+  if (numGroups === 3) {
+    return [
+      ['PLACEHOLDER_GRP_1A', 'PLACEHOLDER_BEST3_1'],
+      ['PLACEHOLDER_GRP_2B', 'PLACEHOLDER_GRP_2C'],
+      ['PLACEHOLDER_GRP_1B', 'PLACEHOLDER_BEST3_2'],
+      ['PLACEHOLDER_GRP_1C', 'PLACEHOLDER_GRP_2A'],
+    ];
+  }
+  if (numGroups >= 4) {
+    return [
+      ['PLACEHOLDER_GRP_1A', 'PLACEHOLDER_GRP_2B'],
+      ['PLACEHOLDER_GRP_1C', 'PLACEHOLDER_GRP_2D'],
+      ['PLACEHOLDER_GRP_1B', 'PLACEHOLDER_GRP_2A'],
+      ['PLACEHOLDER_GRP_1D', 'PLACEHOLDER_GRP_2C'],
+    ];
+  }
+  // Single group fallback: 1v8, 4v5, 2v7, 3v6
+  return [
+    ['PLACEHOLDER_SEED_1', 'PLACEHOLDER_SEED_8'],
+    ['PLACEHOLDER_SEED_4', 'PLACEHOLDER_SEED_5'],
+    ['PLACEHOLDER_SEED_2', 'PLACEHOLDER_SEED_7'],
+    ['PLACEHOLDER_SEED_3', 'PLACEHOLDER_SEED_6'],
+  ];
+};
+
+const buildSemifinalPairingsFromGroups = (numGroups: number): Array<[string, string]> => {
+  if (numGroups === 2) {
+    return [
+      ['PLACEHOLDER_SF1_A', 'PLACEHOLDER_SF1_B'], // 1ºA vs 2ºB
+      ['PLACEHOLDER_SF2_A', 'PLACEHOLDER_SF2_B'], // 1ºB vs 2ºA
+    ];
+  }
+  if (numGroups === 3) {
+    return [
+      ['PLACEHOLDER_GRP_1A', 'PLACEHOLDER_BEST2_1'],
+      ['PLACEHOLDER_GRP_1B', 'PLACEHOLDER_GRP_1C'],
+    ];
+  }
+  if (numGroups >= 4) {
+    return [
+      ['PLACEHOLDER_GRP_1A', 'PLACEHOLDER_GRP_1D'],
+      ['PLACEHOLDER_GRP_1B', 'PLACEHOLDER_GRP_1C'],
+    ];
+  }
+  return [
+    ['PLACEHOLDER_SF1_A', 'PLACEHOLDER_SF1_B'],
+    ['PLACEHOLDER_SF2_A', 'PLACEHOLDER_SF2_B'],
+  ];
+};
+
+// Build round-robin matches ordered by circle rounds so every team gets rest between games
+const buildRoundRobinQueue = (groupTeams: Team[], groupName: string) => {
+  const randomized = shuffleArray(groupTeams);
+  const items: Array<Team | null> = [...randomized];
+  if (items.length % 2 === 1) {
+    items.push(null); // bye slot
+  }
+  const n = items.length;
+  const totalRounds = n - 1;
+  const matches: Array<{ teamAId: string; teamBId: string; group: string }> = [];
+
+  for (let round = 0; round < totalRounds; round++) {
+    const roundMatches: Array<{ teamAId: string; teamBId: string; group: string }> = [];
+    for (let i = 0; i < n / 2; i++) {
+      const a = items[i];
+      const b = items[n - 1 - i];
+      if (!a || !b) continue;
+      const flip = Math.random() < 0.5;
+      roundMatches.push({
+        teamAId: flip ? b.id : a.id,
+        teamBId: flip ? a.id : b.id,
+        group: groupName,
+      });
     }
-}
+    matches.push(...shuffleArray(roundMatches));
+    // Rotate all except index 0
+    const last = items.pop()!;
+    items.splice(1, 0, last);
+  }
+  return matches;
+};
 
-// Robust Fallback Generator (Exported for App.tsx usage)
-export const generateBasicFixture = (
-  teams: Team[], 
-  startDate: string, 
-  endDate: string, 
-  matchDays: string[],
-  config: { format: 'LEAGUE' | 'GROUPS' | 'KNOCKOUT' | 'KNOCKOUT_4', knockout: 'SEMIS' | 'FINAL' | 'NONE' } = { format: 'LEAGUE', knockout: 'SEMIS' }
-) => {
-  const groups: Record<string, string[]> = {};
-  const fixtures: any[] = [];
-  
-  // 1. Calculate available dates strictly from YYYY-MM-DD (no timezone shifts)
-  const dates = buildAvailableDates(startDate || getLocalDateIso(), endDate || startDate || getLocalDateIso(), matchDays);
+// Build compact 2-match-per-team queue minimizing consecutive games
+const buildTwoMatchGroupQueue = (groupTeams: Team[], groupName: string) => {
+  const randomizedTeams = shuffleArray(groupTeams);
+  const count = randomizedTeams.length;
+  if (count < 2) return [];
 
-  // 2. Generate Randomized Matches
-  if ((config.format === 'KNOCKOUT' || config.format === 'KNOCKOUT_4') && teams.length >= 2) {
-      // DIRECT ELIMINATION BRACKET FROM THE START (2 to 16 teams, automatic byes)
-      const shuffledTeams = shuffleArray(teams).slice(0, 16);
-      groups["Eliminatoria"] = shuffledTeams.map(t => t.id);
-
-      const getDateAt = (roundIdx: number, totalRounds: number) => {
-        if (dates.length <= 1) return dates[0];
-        const pos = Math.round((roundIdx / Math.max(1, totalRounds - 1)) * (dates.length - 1));
-        return dates[Math.min(dates.length - 1, Math.max(0, pos))];
-      };
-
-      const n = shuffledTeams.length;
-
-      if (n === 2) {
-        fixtures.push({
-          date: getDateAt(0, 1),
-          teamAId: shuffledTeams[0].id,
-          teamBId: shuffledTeams[1].id,
-          group: 'Final'
-        });
-      } else if (n === 3) {
-        // 1 Semifinal + 1 team with bye directly to Final
-        fixtures.push({
-          date: getDateAt(0, 2),
-          teamAId: shuffledTeams[0].id,
-          teamBId: shuffledTeams[1].id,
-          group: 'Semifinal'
-        });
-        fixtures.push({
-          date: getDateAt(1, 2),
-          teamAId: 'PLACEHOLDER_FINAL_A',
-          teamBId: shuffledTeams[2].id,
-          group: 'Final'
-        });
-      } else if (n === 4) {
-        const semiDate = getDateAt(0, 2);
-        const finalDate = getDateAt(1, 2);
-        fixtures.push({
-          date: semiDate,
-          teamAId: shuffledTeams[0].id,
-          teamBId: shuffledTeams[1].id,
-          group: 'Semifinal'
-        });
-        fixtures.push({
-          date: semiDate,
-          teamAId: shuffledTeams[2].id,
-          teamBId: shuffledTeams[3].id,
-          group: 'Semifinal'
-        });
-        if (config.knockout !== 'FINAL') {
-          fixtures.push({
-            date: finalDate,
-            teamAId: 'PLACEHOLDER_3RD_A',
-            teamBId: 'PLACEHOLDER_3RD_B',
-            group: 'Tercer Puesto'
-          });
-        }
-        fixtures.push({
-          date: finalDate,
-          teamAId: 'PLACEHOLDER_FINAL_A',
-          teamBId: 'PLACEHOLDER_FINAL_B',
-          group: 'Final'
-        });
-      } else if (n <= 8) {
-        // 5-8 teams -> Cuartos de Final (with automatic byes straight into Semis)
-        const qfDate = getDateAt(0, 3);
-        const sfDate = getDateAt(1, 3);
-        const finalDate = getDateAt(2, 3);
-        const byeCount = 8 - n; // 0..3 teams advance directly to Semis
-        const sfSlots = ['PLACEHOLDER_QF1', 'PLACEHOLDER_QF2', 'PLACEHOLDER_QF3', 'PLACEHOLDER_QF4'];
-        const qfMatchesNeeded = 4 - byeCount;
-        let teamCursor = 0;
-
-        for (let q = 0; q < qfMatchesNeeded; q++) {
-          const teamA = shuffledTeams[teamCursor++];
-          const teamB = shuffledTeams[teamCursor++];
-          fixtures.push({
-            date: qfDate,
-            teamAId: teamA.id,
-            teamBId: teamB.id,
-            group: 'Cuartos de Final'
-          });
-          sfSlots[q] = `PLACEHOLDER_QF${q + 1}_W`;
-        }
-        // Remaining teams receive a direct BYE into the Semifinals
-        for (let s = qfMatchesNeeded; s < 4; s++) {
-          sfSlots[s] = shuffledTeams[teamCursor++].id;
-        }
-
-        fixtures.push({
-          date: sfDate,
-          teamAId: sfSlots[0],
-          teamBId: sfSlots[1],
-          group: 'Semifinal'
-        });
-        fixtures.push({
-          date: sfDate,
-          teamAId: sfSlots[2],
-          teamBId: sfSlots[3],
-          group: 'Semifinal'
-        });
-        fixtures.push({
-          date: finalDate,
-          teamAId: 'PLACEHOLDER_3RD_A',
-          teamBId: 'PLACEHOLDER_3RD_B',
-          group: 'Tercer Puesto'
-        });
-        fixtures.push({
-          date: finalDate,
-          teamAId: 'PLACEHOLDER_FINAL_A',
-          teamBId: 'PLACEHOLDER_FINAL_B',
-          group: 'Final'
-        });
-      } else {
-        // 9-16 teams -> Octavos de Final (with automatic byes straight into Cuartos)
-        const ofDate = getDateAt(0, 4);
-        const qfDate = getDateAt(1, 4);
-        const sfDate = getDateAt(2, 4);
-        const finalDate = getDateAt(3, 4);
-        const byeCount = 16 - n;
-        const qfSlots: string[] = [];
-        const ofMatchesNeeded = 8 - byeCount;
-        let teamCursor = 0;
-
-        for (let o = 0; o < ofMatchesNeeded; o++) {
-          const teamA = shuffledTeams[teamCursor++];
-          const teamB = shuffledTeams[teamCursor++];
-          fixtures.push({
-            date: ofDate,
-            teamAId: teamA.id,
-            teamBId: teamB.id,
-            group: 'Octavos de Final'
-          });
-          qfSlots.push(`PLACEHOLDER_OF${o + 1}_W`);
-        }
-        while (qfSlots.length < 8) {
-          qfSlots.push(shuffledTeams[teamCursor++].id);
-        }
-
-        for (let q = 0; q < 4; q++) {
-          fixtures.push({
-            date: qfDate,
-            teamAId: qfSlots[q * 2],
-            teamBId: qfSlots[q * 2 + 1],
-            group: 'Cuartos de Final'
-          });
-        }
-        fixtures.push({
-          date: sfDate,
-          teamAId: 'PLACEHOLDER_QF1_W',
-          teamBId: 'PLACEHOLDER_QF2_W',
-          group: 'Semifinal'
-        });
-        fixtures.push({
-          date: sfDate,
-          teamAId: 'PLACEHOLDER_QF3_W',
-          teamBId: 'PLACEHOLDER_QF4_W',
-          group: 'Semifinal'
-        });
-        fixtures.push({
-          date: finalDate,
-          teamAId: 'PLACEHOLDER_3RD_A',
-          teamBId: 'PLACEHOLDER_3RD_B',
-          group: 'Tercer Puesto'
-        });
-        fixtures.push({
-          date: finalDate,
-          teamAId: 'PLACEHOLDER_FINAL_A',
-          teamBId: 'PLACEHOLDER_FINAL_B',
-          group: 'Final'
-        });
-      }
-
-  } else {
-      // ROUND ROBIN / GROUPS LOGIC
-      const generateRoundRobinFixtures = (groupTeams: Team[], groupName: string) => {
-          const randomizedTeams = shuffleArray(groupTeams);
-          const pairings: Array<{ teamAId: string; teamBId: string; group: string }> = [];
-          for (let i = 0; i < randomizedTeams.length; i++) {
-            for (let j = i + 1; j < randomizedTeams.length; j++) {
-              const flip = Math.random() < 0.5;
-              pairings.push({
-                teamAId: flip ? randomizedTeams[j].id : randomizedTeams[i].id,
-                teamBId: flip ? randomizedTeams[i].id : randomizedTeams[j].id,
-                group: groupName
-              });
-            }
-          }
-          const shuffledPairings = shuffleArray(pairings);
-          shuffledPairings.forEach((pairing, idx) => {
-            fixtures.push({
-              ...pairing,
-              date: dates[idx % dates.length]
-            });
-          });
-      };
-
-      const buildTwoMatchGroupQueue = (groupTeams: Team[], groupName: string) => {
-          const randomizedTeams = shuffleArray(groupTeams);
-          const count = randomizedTeams.length;
-          if (count < 2) return [];
-
-          if (count === 2) {
-              // Ida y vuelta en orden aleatorio: cada equipo juega exactamente 2 partidos
-              const firstLocal = Math.random() < 0.5 ? 0 : 1;
-              const secondLocal = firstLocal === 0 ? 1 : 0;
-              return [
-                { teamAId: randomizedTeams[firstLocal].id, teamBId: randomizedTeams[secondLocal].id, group: groupName },
-                { teamAId: randomizedTeams[secondLocal].id, teamBId: randomizedTeams[firstLocal].id, group: groupName }
-              ];
-          }
-
-          // Ciclo regular sobre orden aleatorio: exactamente 2 partidos por equipo.
-          // Separar índices pares e impares, mezclar cada tanda y sortear cuál sale primero
-          // para que el orden sea aleatorio minimizando partidos consecutivos.
-          const evenMatches: Array<{ teamAId: string; teamBId: string; group: string }> = [];
-          const oddMatches: Array<{ teamAId: string; teamBId: string; group: string }> = [];
-
-          for (let i = 0; i < count; i++) {
-              const a = randomizedTeams[i].id;
-              const b = randomizedTeams[(i + 1) % count].id;
-              const flip = Math.random() < 0.5;
-              const match = {
-                  teamAId: flip ? b : a,
-                  teamBId: flip ? a : b,
-                  group: groupName
-              };
-              if (i % 2 === 0) evenMatches.push(match);
-              else oddMatches.push(match);
-          }
-
-          const shuffledEven = shuffleArray(evenMatches);
-          const shuffledOdd = shuffleArray(oddMatches);
-          return Math.random() < 0.5
-            ? [...shuffledEven, ...shuffledOdd]
-            : [...shuffledOdd, ...shuffledEven];
-      };
-
-      if (config.format === 'GROUPS' && teams.length >= 2) {
-          // Sorteo aleatorio de equipos antes de repartirlos en Grupo A, Grupo B, ...
-          const randomizedAllTeams = shuffleArray(teams);
-          const sizes = computeGroupSizes(randomizedAllTeams.length);
-          const groupQueues: Array<Array<{ teamAId: string; teamBId: string; group: string }>> = [];
-          let cursor = 0;
-
-          sizes.forEach((size, gIdx) => {
-              const groupName = `Grupo ${String.fromCharCode(65 + gIdx)}`;
-              const groupTeams = randomizedAllTeams.slice(cursor, cursor + size);
-              cursor += size;
-              groups[groupName] = groupTeams.map(t => t.id);
-              groupQueues.push(buildTwoMatchGroupQueue(groupTeams, groupName));
-          });
-
-          // Interleave matches round-by-round across groups in shuffled group order per round
-          const maxQueueLen = groupQueues.reduce((max, q) => Math.max(max, q.length), 0);
-          let globalDateIndex = 0;
-          for (let round = 0; round < maxQueueLen; round++) {
-              const activeQueues = shuffleArray(groupQueues.filter(q => round < q.length));
-              for (const q of activeQueues) {
-                  fixtures.push({
-                      ...q[round],
-                      date: dates[globalDateIndex % dates.length]
-                  });
-                  globalDateIndex++;
-              }
-          }
-      } else {
-          const randomizedLeagueTeams = shuffleArray(teams);
-          groups["Fase Regular"] = randomizedLeagueTeams.map(t => t.id);
-          generateRoundRobinFixtures(randomizedLeagueTeams, "Fase Regular");
-      }
-
-      // 3. Add Knockout Phase Placeholders (Only for League/Groups)
-      const lastDate = dates[dates.length - 1] || endDate;
-      
-      if (config.knockout === 'SEMIS' && teams.length >= 4) {
-          fixtures.push({
-              date: lastDate,
-              teamAId: 'PLACEHOLDER_SF1_A',
-              teamBId: 'PLACEHOLDER_SF1_B',
-              group: 'Semifinal'
-          });
-          fixtures.push({
-              date: lastDate,
-              teamAId: 'PLACEHOLDER_SF2_A',
-              teamBId: 'PLACEHOLDER_SF2_B',
-              group: 'Semifinal'
-          });
-          fixtures.push({
-              date: lastDate,
-              teamAId: 'PLACEHOLDER_FINAL_A',
-              teamBId: 'PLACEHOLDER_FINAL_B',
-              group: 'Final'
-          });
-      } else if (config.knockout === 'FINAL' && teams.length >= 2) {
-          fixtures.push({
-              date: lastDate,
-              teamAId: 'PLACEHOLDER_FINAL_A',
-              teamBId: 'PLACEHOLDER_FINAL_B',
-              group: 'Final'
-          });
-      }
+  if (count === 2) {
+    const firstLocal = Math.random() < 0.5 ? 0 : 1;
+    const secondLocal = firstLocal === 0 ? 1 : 0;
+    return [
+      { teamAId: randomizedTeams[firstLocal].id, teamBId: randomizedTeams[secondLocal].id, group: groupName },
+      { teamAId: randomizedTeams[secondLocal].id, teamBId: randomizedTeams[firstLocal].id, group: groupName }
+    ];
   }
 
-  return { groups, fixtures };
+  const evenMatches: Array<{ teamAId: string; teamBId: string; group: string }> = [];
+  const oddMatches: Array<{ teamAId: string; teamBId: string; group: string }> = [];
+
+  for (let i = 0; i < count; i++) {
+    const a = randomizedTeams[i].id;
+    const b = randomizedTeams[(i + 1) % count].id;
+    const flip = Math.random() < 0.5;
+    const match = {
+      teamAId: flip ? b : a,
+      teamBId: flip ? a : b,
+      group: groupName
+    };
+    if (i % 2 === 0) evenMatches.push(match);
+    else oddMatches.push(match);
+  }
+
+  const shuffledEven = shuffleArray(evenMatches);
+  const shuffledOdd = shuffleArray(oddMatches);
+  return Math.random() < 0.5
+    ? [...shuffledEven, ...shuffledOdd]
+    : [...shuffledOdd, ...shuffledEven];
+};
+
+// Assign ordered matches strictly across a list of day strings sequentially in balanced buckets
+const assignMatchesToDates = (
+  orderedMatches: Array<{ teamAId: string; teamBId: string; group: string }>,
+  targetDates: string[]
+) => {
+  if (targetDates.length === 0) return orderedMatches.map((m) => ({ ...m, date: getLocalDateIso() }));
+  const counts = splitMatchesAcrossDays(orderedMatches.length, targetDates.length);
+  const result: Array<{ date: string; teamAId: string; teamBId: string; group: string }> = [];
+  let cursor = 0;
+  counts.forEach((cnt, dIdx) => {
+    for (let k = 0; k < cnt && cursor < orderedMatches.length; k++) {
+      result.push({
+        ...orderedMatches[cursor++],
+        date: targetDates[dIdx],
+      });
+    }
+  });
+  return result;
+};
+
+// Robust Deterministic Generator (supports AUTO, GROUPS, LEAGUE, KNOCKOUT)
+export const generateBasicFixture = (
+  teams: Team[],
+  startDate: string,
+  endDate: string,
+  matchDays: string[],
+  config: FixtureGenerationConfig = { format: 'AUTO', knockout: 'SEMIS', courts: 1 }
+): { groups: Record<string, string[]>; fixtures: any[]; appliedPlan?: TournamentPlan } => {
+  const groups: Record<string, string[]> = {};
+  const fixtures: any[] = [];
+
+  // 1. Calculate available dates strictly from YYYY-MM-DD (no timezone shifts)
+  const dates = buildAvailableDates(startDate || getLocalDateIso(), endDate || startDate || getLocalDateIso(), matchDays);
+  const totalDays = dates.length;
+  const courts = Math.max(1, config.courts || 1);
+
+  // Resolve plan when AUTO mode is selected
+  const appliedPlan: TournamentPlan | undefined =
+    config.format === 'AUTO'
+      ? computeOptimalTournamentPlan(teams.length, startDate, endDate, matchDays, courts, config.planOverride)
+      : undefined;
+
+  const effectiveFormat: 'LEAGUE' | 'GROUPS' | 'KNOCKOUT' | 'KNOCKOUT_4' = appliedPlan
+    ? appliedPlan.effectiveFormat
+    : config.format === 'AUTO'
+      ? 'GROUPS'
+      : config.format;
+
+  const strategy: AutoStrategyId = appliedPlan
+    ? appliedPlan.strategy
+    : effectiveFormat === 'KNOCKOUT' || effectiveFormat === 'KNOCKOUT_4'
+      ? 'KNOCKOUT'
+      : effectiveFormat === 'GROUPS'
+        ? (config.planOverride === 'GROUPS_RR' ? 'GROUPS_RR' : 'GROUPS_2M')
+        : 'LEAGUE';
+
+  const knockoutDepth: KnockoutDepth = appliedPlan
+    ? appliedPlan.knockoutStage
+    : config.knockout === 'NONE'
+      ? 'NONE'
+      : config.knockout === 'FINAL'
+        ? 'FINAL'
+        : 'SEMIS';
+
+  const includeThirdPlace = appliedPlan
+    ? appliedPlan.includeThirdPlace
+    : config.knockout !== 'FINAL' && teams.length >= 4;
+
+  // 2. DIRECT ELIMINATION BRACKET (strictly distributed across all available dates)
+  if ((effectiveFormat === 'KNOCKOUT' || effectiveFormat === 'KNOCKOUT_4') && teams.length >= 2) {
+    const shuffledTeams = shuffleArray(teams);
+    const bracketTeams = shuffledTeams.slice(0, 16);
+    groups["Eliminatoria"] = shuffledTeams.map(t => t.id);
+
+    const getDateAt = (roundIdx: number, totalRounds: number) => {
+      if (dates.length <= 1) return dates[0];
+      const pos = Math.round((roundIdx / Math.max(1, totalRounds - 1)) * (dates.length - 1));
+      return dates[Math.min(dates.length - 1, Math.max(0, pos))];
+    };
+
+    const n = bracketTeams.length;
+
+    if (n === 2) {
+      fixtures.push({
+        date: getDateAt(0, 1),
+        teamAId: bracketTeams[0].id,
+        teamBId: bracketTeams[1].id,
+        group: 'Final'
+      });
+    } else if (n === 3) {
+      fixtures.push({
+        date: getDateAt(0, 2),
+        teamAId: bracketTeams[0].id,
+        teamBId: bracketTeams[1].id,
+        group: 'Semifinal'
+      });
+      fixtures.push({
+        date: getDateAt(1, 2),
+        teamAId: 'PLACEHOLDER_FINAL_A',
+        teamBId: bracketTeams[2].id,
+        group: 'Final'
+      });
+    } else if (n === 4) {
+      const semiDate = getDateAt(0, 2);
+      const finalDate = getDateAt(1, 2);
+      fixtures.push({ date: semiDate, teamAId: bracketTeams[0].id, teamBId: bracketTeams[1].id, group: 'Semifinal' });
+      fixtures.push({ date: semiDate, teamAId: bracketTeams[2].id, teamBId: bracketTeams[3].id, group: 'Semifinal' });
+      if (includeThirdPlace) {
+        fixtures.push({ date: finalDate, teamAId: 'PLACEHOLDER_3RD_A', teamBId: 'PLACEHOLDER_3RD_B', group: 'Tercer Puesto' });
+      }
+      fixtures.push({ date: finalDate, teamAId: 'PLACEHOLDER_FINAL_A', teamBId: 'PLACEHOLDER_FINAL_B', group: 'Final' });
+    } else if (n <= 8) {
+      const qfDate = getDateAt(0, 3);
+      const sfDate = getDateAt(1, 3);
+      const finalDate = getDateAt(2, 3);
+      const byeCount = 8 - n;
+      const sfSlots = ['PLACEHOLDER_QF1', 'PLACEHOLDER_QF2', 'PLACEHOLDER_QF3', 'PLACEHOLDER_QF4'];
+      const qfMatchesNeeded = 4 - byeCount;
+      let teamCursor = 0;
+
+      for (let q = 0; q < qfMatchesNeeded; q++) {
+        const teamA = bracketTeams[teamCursor++];
+        const teamB = bracketTeams[teamCursor++];
+        fixtures.push({ date: qfDate, teamAId: teamA.id, teamBId: teamB.id, group: 'Cuartos de Final' });
+        sfSlots[q] = `PLACEHOLDER_QF${q + 1}_W`;
+      }
+      for (let s = qfMatchesNeeded; s < 4; s++) {
+        sfSlots[s] = bracketTeams[teamCursor++].id;
+      }
+
+      fixtures.push({ date: sfDate, teamAId: sfSlots[0], teamBId: sfSlots[1], group: 'Semifinal' });
+      fixtures.push({ date: sfDate, teamAId: sfSlots[2], teamBId: sfSlots[3], group: 'Semifinal' });
+      if (includeThirdPlace) {
+        fixtures.push({ date: finalDate, teamAId: 'PLACEHOLDER_3RD_A', teamBId: 'PLACEHOLDER_3RD_B', group: 'Tercer Puesto' });
+      }
+      fixtures.push({ date: finalDate, teamAId: 'PLACEHOLDER_FINAL_A', teamBId: 'PLACEHOLDER_FINAL_B', group: 'Final' });
+    } else {
+      // 9-16 teams (if >16, AUTO mode uses groups automatically; here we cap direct bracket cleanly to 16)
+      const ofDate = getDateAt(0, 4);
+      const qfDate = getDateAt(1, 4);
+      const sfDate = getDateAt(2, 4);
+      const finalDate = getDateAt(3, 4);
+      const byeCount = 16 - n;
+      const qfSlots: string[] = [];
+      const ofMatchesNeeded = 8 - byeCount;
+      let teamCursor = 0;
+
+      for (let o = 0; o < ofMatchesNeeded; o++) {
+        const teamA = bracketTeams[teamCursor++];
+        const teamB = bracketTeams[teamCursor++];
+        fixtures.push({ date: ofDate, teamAId: teamA.id, teamBId: teamB.id, group: 'Octavos de Final' });
+        qfSlots.push(`PLACEHOLDER_OF${o + 1}_W`);
+      }
+      while (qfSlots.length < 8) {
+        qfSlots.push(bracketTeams[teamCursor++].id);
+      }
+
+      for (let q = 0; q < 4; q++) {
+        fixtures.push({
+          date: qfDate,
+          teamAId: qfSlots[q * 2],
+          teamBId: qfSlots[q * 2 + 1],
+          group: 'Cuartos de Final'
+        });
+      }
+      fixtures.push({ date: sfDate, teamAId: 'PLACEHOLDER_QF1_W', teamBId: 'PLACEHOLDER_QF2_W', group: 'Semifinal' });
+      fixtures.push({ date: sfDate, teamAId: 'PLACEHOLDER_QF3_W', teamBId: 'PLACEHOLDER_QF4_W', group: 'Semifinal' });
+      if (includeThirdPlace) {
+        fixtures.push({ date: finalDate, teamAId: 'PLACEHOLDER_3RD_A', teamBId: 'PLACEHOLDER_3RD_B', group: 'Tercer Puesto' });
+      }
+      fixtures.push({ date: finalDate, teamAId: 'PLACEHOLDER_FINAL_A', teamBId: 'PLACEHOLDER_FINAL_B', group: 'Final' });
+    }
+
+    return { groups, fixtures, appliedPlan };
+  }
+
+  // 3. GROUPS (2M or full Round-Robin) / LEAGUE
+  const reservedKnockoutDays =
+    totalDays <= 1 || knockoutDepth === 'NONE'
+      ? 0
+      : knockoutDepth === 'QUARTERS' && totalDays >= 3
+        ? 2
+        : 1;
+
+  const groupDates = reservedKnockoutDays > 0
+    ? dates.slice(0, Math.max(1, totalDays - reservedKnockoutDays))
+    : dates;
+
+  const orderedGroupMatches: Array<{ teamAId: string; teamBId: string; group: string }> = [];
+  let numGroups = 1;
+
+  if (effectiveFormat === 'GROUPS' && teams.length >= 2) {
+    const randomizedAllTeams = shuffleArray(teams);
+    const sizes =
+      appliedPlan && appliedPlan.groupSizes.length > 0
+        ? appliedPlan.groupSizes
+        : strategy === 'GROUPS_RR'
+          ? computeRoundRobinGroupSizes(randomizedAllTeams.length)
+          : computeGroupSizes(randomizedAllTeams.length);
+    numGroups = sizes.length;
+
+    const groupQueues: Array<Array<{ teamAId: string; teamBId: string; group: string }>> = [];
+    let cursor = 0;
+
+    sizes.forEach((size, gIdx) => {
+      const groupName = `Grupo ${String.fromCharCode(65 + gIdx)}`;
+      const groupTeams = randomizedAllTeams.slice(cursor, cursor + size);
+      cursor += size;
+      groups[groupName] = groupTeams.map(t => t.id);
+      groupQueues.push(
+        strategy === 'GROUPS_RR'
+          ? buildRoundRobinQueue(groupTeams, groupName)
+          : buildTwoMatchGroupQueue(groupTeams, groupName)
+      );
+    });
+
+    // Interleave matches round-by-round across groups so every team rests between matches
+    const maxQueueLen = groupQueues.reduce((max, q) => Math.max(max, q.length), 0);
+    for (let round = 0; round < maxQueueLen; round++) {
+      const activeQueues = shuffleArray(groupQueues.filter(q => round < q.length));
+      for (const q of activeQueues) {
+        orderedGroupMatches.push(q[round]);
+      }
+    }
+  } else {
+    const randomizedLeagueTeams = shuffleArray(teams);
+    groups["Fase Regular"] = randomizedLeagueTeams.map(t => t.id);
+    orderedGroupMatches.push(...buildRoundRobinQueue(randomizedLeagueTeams, "Fase Regular"));
+  }
+
+  fixtures.push(...assignMatchesToDates(orderedGroupMatches, groupDates));
+
+  // 4. Add Knockout Phase strictly on the final day(s)
+  const lastDate = dates[totalDays - 1] || endDate;
+  const secondLastDate = totalDays >= 2 ? dates[totalDays - 2] : lastDate;
+
+  if (knockoutDepth === 'QUARTERS' && teams.length >= 4) {
+    const qfDate = totalDays >= 3 ? secondLastDate : lastDate;
+    const sfDate = lastDate;
+    const qfPairings = buildQuarterfinalPairingsFromGroups(effectiveFormat === 'GROUPS' ? numGroups : 1);
+    qfPairings.forEach(([teamAId, teamBId]) => {
+      fixtures.push({ date: qfDate, teamAId, teamBId, group: 'Cuartos de Final' });
+    });
+    fixtures.push({ date: sfDate, teamAId: 'PLACEHOLDER_QF1_W', teamBId: 'PLACEHOLDER_QF2_W', group: 'Semifinal' });
+    fixtures.push({ date: sfDate, teamAId: 'PLACEHOLDER_QF3_W', teamBId: 'PLACEHOLDER_QF4_W', group: 'Semifinal' });
+    if (includeThirdPlace) {
+      fixtures.push({ date: lastDate, teamAId: 'PLACEHOLDER_3RD_A', teamBId: 'PLACEHOLDER_3RD_B', group: 'Tercer Puesto' });
+    }
+    fixtures.push({ date: lastDate, teamAId: 'PLACEHOLDER_FINAL_A', teamBId: 'PLACEHOLDER_FINAL_B', group: 'Final' });
+  } else if (knockoutDepth === 'SEMIS' && teams.length >= 4) {
+    const sfPairings = buildSemifinalPairingsFromGroups(effectiveFormat === 'GROUPS' ? numGroups : 1);
+    sfPairings.forEach(([teamAId, teamBId]) => {
+      fixtures.push({ date: lastDate, teamAId, teamBId, group: 'Semifinal' });
+    });
+    if (includeThirdPlace) {
+      fixtures.push({ date: lastDate, teamAId: 'PLACEHOLDER_3RD_A', teamBId: 'PLACEHOLDER_3RD_B', group: 'Tercer Puesto' });
+    }
+    fixtures.push({ date: lastDate, teamAId: 'PLACEHOLDER_FINAL_A', teamBId: 'PLACEHOLDER_FINAL_B', group: 'Final' });
+  } else if (knockoutDepth === 'FINAL' && teams.length >= 2) {
+    fixtures.push({ date: lastDate, teamAId: 'PLACEHOLDER_FINAL_A', teamBId: 'PLACEHOLDER_FINAL_B', group: 'Final' });
+  }
+
+  return { groups, fixtures, appliedPlan };
 };
