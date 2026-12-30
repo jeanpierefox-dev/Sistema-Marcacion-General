@@ -1,5 +1,5 @@
 
-import React, { ReactNode } from 'react';
+import React, { ReactNode, useState } from 'react';
 import { User, UserRole } from '../types';
 
 export const getRoleDisplayLabel = (role: UserRole): string => {
@@ -32,6 +32,7 @@ interface LayoutProps {
   onOpenCloudConfig: () => void;
   siteLogoUrl?: string;
   siteBgUrl?: string;
+  onChangeOwnPassword?: (newPassword: string) => void;
 }
 
 // Corporate Hexagon Logo with stylized "J" (fallback when no custom site logo is set)
@@ -138,10 +139,53 @@ export const Layout: React.FC<LayoutProps> = ({
   onOpenCloudConfig,
   siteLogoUrl,
   siteBgUrl,
+  onChangeOwnPassword,
 }) => {
   const isAdmin = currentUser.role === 'ADMIN';
+  const isCoach = currentUser.role === 'COACH_A' || currentUser.role === 'COACH_B';
   // Admin custom background image is ONLY displayed on Inicio, Torneos, and Equipos
   const isCustomBgView = currentView === 'home' || currentView === 'lobby' || currentView === 'teams';
+
+  const [showOwnPassModal, setShowOwnPassModal] = useState(false);
+  const [ownCurrentPass, setOwnCurrentPass] = useState('');
+  const [ownNewPass, setOwnNewPass] = useState('');
+  const [ownConfirmPass, setOwnConfirmPass] = useState('');
+  const [ownPassError, setOwnPassError] = useState('');
+  const [ownPassSuccess, setOwnPassSuccess] = useState(false);
+
+  const handleOpenOwnPassModal = () => {
+    setOwnCurrentPass('');
+    setOwnNewPass('');
+    setOwnConfirmPass('');
+    setOwnPassError('');
+    setOwnPassSuccess(false);
+    setShowOwnPassModal(true);
+  };
+
+  const handleSubmitOwnPassword = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onChangeOwnPassword) return;
+    if (currentUser.password && ownCurrentPass !== currentUser.password) {
+      setOwnPassError('La contraseña actual es incorrecta.');
+      return;
+    }
+    const trimmedNew = ownNewPass.trim();
+    if (!trimmedNew) {
+      setOwnPassError('Ingresa una nueva contraseña.');
+      return;
+    }
+    if (trimmedNew !== ownConfirmPass.trim()) {
+      setOwnPassError('Las contraseñas no coinciden.');
+      return;
+    }
+    onChangeOwnPassword(trimmedNew);
+    setOwnPassError('');
+    setOwnPassSuccess(true);
+    setTimeout(() => {
+      setShowOwnPassModal(false);
+      setOwnPassSuccess(false);
+    }, 900);
+  };
 
   // Helper for Nav Items
   const NavItem = ({ view, label, icon, isMobile = false }: { view: string, label: string, icon: React.ReactNode, isMobile?: boolean }) => {
@@ -241,9 +285,18 @@ export const Layout: React.FC<LayoutProps> = ({
                    <div className="w-8 h-8 bg-corp-accent rounded-full flex items-center justify-center font-bold text-xs text-white shadow-lg ring-2 ring-[#091526]">
                        {currentUser.username[0].toUpperCase()}
                    </div>
+                   {isCoach && onChangeOwnPassword && (
+                     <button
+                       onClick={handleOpenOwnPassModal}
+                       className="text-sky-200 hover:text-white bg-slate-700/80 hover:bg-slate-600 border border-sky-200/30 rounded-lg transition min-w-[36px] min-h-[36px] flex items-center justify-center"
+                       title="Cambiar mi contraseña"
+                     >
+                       <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m21 2-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+                     </button>
+                   )}
                    <button 
                      onClick={onLogout} 
-                     className="text-slate-400 hover:text-white transition min-w-[36px] min-h-[36px] flex items-center justify-center"
+                     className="text-slate-300 hover:text-white transition min-w-[36px] min-h-[36px] flex items-center justify-center"
                      title="Cerrar Sesión"
                    >
                       {Icons.Logout}
@@ -267,6 +320,103 @@ export const Layout: React.FC<LayoutProps> = ({
                {isAdmin && <NavItem isMobile view="users" label="Admin" icon={Icons.Shield} />}
           </div>
       </div>
+
+      {/* --- COACH SELF CHANGE PASSWORD MODAL --- */}
+      {showOwnPassModal && (
+        <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-[90] backdrop-blur-sm p-4">
+          <form
+            onSubmit={handleSubmitOwnPassword}
+            className="bg-vnl-panel border border-sky-200/25 rounded-2xl p-6 shadow-2xl w-full max-w-sm space-y-4"
+          >
+            <div>
+              <h3 className="font-black text-white text-lg uppercase italic">Cambiar mi Contraseña</h3>
+              <p className="text-xs text-slate-300 font-bold mt-0.5">
+                Usuario: <span className="text-vnl-accent">{currentUser.username}</span>
+              </p>
+            </div>
+
+            {currentUser.password && (
+              <div>
+                <label className="block text-[10px] font-bold text-slate-300 uppercase mb-1">
+                  Contraseña actual
+                </label>
+                <input
+                  type="password"
+                  value={ownCurrentPass}
+                  onChange={(e) => {
+                    setOwnCurrentPass(e.target.value);
+                    if (ownPassError) setOwnPassError('');
+                  }}
+                  className="w-full p-3 bg-black/40 border border-white/15 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:outline-none"
+                  placeholder="••••••••"
+                  autoFocus
+                />
+              </div>
+            )}
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-300 uppercase mb-1">
+                Nueva contraseña
+              </label>
+              <input
+                type="password"
+                value={ownNewPass}
+                onChange={(e) => {
+                  setOwnNewPass(e.target.value);
+                  if (ownPassError) setOwnPassError('');
+                }}
+                className="w-full p-3 bg-black/40 border border-white/15 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:outline-none"
+                placeholder="••••••••"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-300 uppercase mb-1">
+                Confirmar nueva contraseña
+              </label>
+              <input
+                type="password"
+                value={ownConfirmPass}
+                onChange={(e) => {
+                  setOwnConfirmPass(e.target.value);
+                  if (ownPassError) setOwnPassError('');
+                }}
+                className="w-full p-3 bg-black/40 border border-white/15 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:outline-none"
+                placeholder="••••••••"
+              />
+            </div>
+
+            {ownPassError && (
+              <div className="bg-red-500/15 border border-red-400/35 text-red-200 px-3 py-2 rounded-lg text-xs font-bold">
+                {ownPassError}
+              </div>
+            )}
+
+            {ownPassSuccess && (
+              <div className="bg-emerald-500/15 border border-emerald-400/35 text-emerald-200 px-3 py-2 rounded-lg text-xs font-bold text-center">
+                Contraseña actualizada correctamente.
+              </div>
+            )}
+
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowOwnPassModal(false)}
+                className="px-4 py-2 text-slate-300 hover:text-white font-bold uppercase text-xs transition"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={ownPassSuccess}
+                className="px-6 py-2 bg-vnl-accent text-black font-black rounded-lg uppercase text-xs hover:bg-cyan-400 transition disabled:opacity-60"
+              >
+                Guardar
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
     </div>
   );

@@ -831,7 +831,12 @@ export const App: React.FC = () => {
 
   const handleAddUser = (user: User) => updateUsers([...users, user]);
   const handleDeleteUser = (userId: string) => updateUsers(users.filter(u => u.id !== userId));
-  const handleUpdateUser = (updatedUser: User) => { updateUsers(users.map(u => u.id === updatedUser.id ? updatedUser : u)); };
+  const handleUpdateUser = (updatedUser: User) => {
+    updateUsers(users.map(u => u.id === updatedUser.id ? updatedUser : u));
+    if (currentUser && currentUser.id === updatedUser.id) {
+      setCurrentUser(updatedUser);
+    }
+  };
 
   const handleCreateTournament = async () => {
     try {
@@ -3417,6 +3422,7 @@ export const App: React.FC = () => {
           onOpenCloudConfig={() => setShowCloudConfig(true)}
           siteLogoUrl={siteLogoUrl}
           siteBgUrl={siteBgUrl}
+          onChangeOwnPassword={(newPassword) => handleUpdateUser({ ...currentUser, password: newPassword })}
         >
       {/* CLOUD CONFIG MODAL */}
       {showCloudConfig && (

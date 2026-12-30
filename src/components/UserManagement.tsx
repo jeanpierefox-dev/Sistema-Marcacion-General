@@ -58,6 +58,13 @@ export const UserManagement: React.FC<UserManagementProps> = ({
 
   const [passwordModalUser, setPasswordModalUser] = useState<User | null>(null);
   const [newPass, setNewPass] = useState('');
+  const [showAllPasswords, setShowAllPasswords] = useState(false);
+  const [revealedPasswordIds, setRevealedPasswordIds] = useState<Record<string, boolean>>({});
+  const [editModalUser, setEditModalUser] = useState<User | null>(null);
+  const [editUsername, setEditUsername] = useState('');
+  const [editPassword, setEditPassword] = useState('');
+  const [editLinkedTeamId, setEditLinkedTeamId] = useState('');
+  const [editError, setEditError] = useState('');
   const [accessModalUser, setAccessModalUser] = useState<User | null>(null);
   const [accessDraftIds, setAccessDraftIds] = useState<string[]>([]);
   const [showSiteLogoModal, setShowSiteLogoModal] = useState(false);
@@ -164,6 +171,52 @@ export const UserManagement: React.FC<UserManagementProps> = ({
       setPasswordModalUser(null);
       setNewPass('');
     }
+  };
+
+  const handleOpenEditUser = (user: User) => {
+    setEditModalUser(user);
+    setEditUsername(user.username);
+    setEditPassword('');
+    setEditLinkedTeamId(user.linkedTeamId || '');
+    setEditError('');
+  };
+
+  const handleSaveEditUser = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editModalUser) return;
+    const trimmedUsername = editUsername.trim();
+    if (!trimmedUsername) {
+      setEditError('El usuario de ingreso no puede estar vacío.');
+      return;
+    }
+    const duplicate = users.some(
+      (u) => u.id !== editModalUser.id && u.username.toLowerCase() === trimmedUsername.toLowerCase()
+    );
+    if (duplicate) {
+      setEditError('Ya existe otro usuario con ese nombre de ingreso.');
+      return;
+    }
+
+    const updated: User = {
+      ...editModalUser,
+      username: trimmedUsername,
+      ...(editPassword.trim() ? { password: editPassword.trim() } : {}),
+    };
+
+    if (editModalUser.role === 'COACH_A' || editModalUser.role === 'COACH_B') {
+      if (editLinkedTeamId) {
+        updated.linkedTeamId = editLinkedTeamId;
+      } else {
+        delete updated.linkedTeamId;
+      }
+    }
+
+    onUpdateUser(updated);
+    setEditModalUser(null);
+    setEditUsername('');
+    setEditPassword('');
+    setEditLinkedTeamId('');
+    setEditError('');
   };
 
   const handleOpenAccessModal = (user: User) => {
@@ -501,6 +554,22 @@ export const UserManagement: React.FC<UserManagementProps> = ({
                 <thead className="bg-black/40 text-slate-400 uppercase font-bold text-[10px] tracking-widest border-b border-white/10">
                   <tr>
                     <th className="px-5 py-4">Usuario</th>
+                    <th className="px-5 py-4">
+                      <div className="flex items-center gap-2">
+                        <span>Contraseña</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowAllPasswords((prev) => !prev);
+                            setRevealedPasswordIds({});
+                          }}
+                          className="text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded bg-slate-700/90 hover:bg-slate-600 text-sky-200 border border-sky-200/25 transition"
+                          title={showAllPasswords ? 'Ocultar todas las contraseñas' : 'Mostrar todas las contraseñas'}
+                        >
+                          {showAllPasswords ? 'Ocultar' : 'Ver todas'}
+                        </button>
+                      </div>
+                    </th>
                     <th className="px-5 py-4">Rol y Acceso</th>
                     <th className="px-5 py-4">Creado Por</th>
                     <th className="px-5 py-4 text-right">Acciones</th>
@@ -521,6 +590,41 @@ export const UserManagement: React.FC<UserManagementProps> = ({
                     return (
                       <tr key={user.id} className="hover:bg-white/5 transition duration-150">
                         <td className="px-5 py-4 font-bold text-white">{user.username}</td>
+                        <td className="px-5 py-4">
+                          {(() => {
+                            const isVisible = showAllPasswords || Boolean(revealedPasswordIds[user.id]);
+                            return (
+                              <div className="flex items-center gap-2">
+                                <span className={`font-mono text-xs ${isVisible ? 'text-amber-200 font-bold' : 'text-slate-400 tracking-widest'}`}>
+                                  {isVisible ? (user.password || '—') : '••••••'}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (showAllPasswords) {
+                                      setShowAllPasswords(false);
+                                      const next: Record<string, boolean> = {};
+                                      visibleUsers.forEach((u) => {
+                                        if (u.id !== user.id) next[u.id] = true;
+                                      });
+                                      setRevealedPasswordIds(next);
+                                    } else {
+                                      setRevealedPasswordIds((prev) => ({ ...prev, [user.id]: !prev[user.id] }));
+                                    }
+                                  }}
+                                  className="text-slate-300 hover:text-white transition p-1 rounded hover:bg-white/10"
+                                  title={isVisible ? 'Ocultar contraseña' : 'Ver contraseña'}
+                                >
+                                  {isVisible ? (
+                                    <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                                  ) : (
+                                    <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                                  )}
+                                </button>
+                              </div>
+                            );
+                          })()}
+                        </td>
                         <td className="px-5 py-4">
                           <div className="flex flex-col items-start gap-1">
                             <span
@@ -584,6 +688,13 @@ export const UserManagement: React.FC<UserManagementProps> = ({
                               </button>
                             )}
                             <button
+                              onClick={() => handleOpenEditUser(user)}
+                              className="text-sky-300 hover:text-white font-bold text-xs uppercase"
+                              title="Editar usuario de ingreso"
+                            >
+                              Editar
+                            </button>
+                            <button
                               onClick={() => {
                                 setPasswordModalUser(user);
                                 setNewPass('');
@@ -593,7 +704,7 @@ export const UserManagement: React.FC<UserManagementProps> = ({
                             >
                               Pass
                             </button>
-                            {user.username !== 'admin' && (
+                            {user.username !== 'admin' && user.id !== currentUser.id && (
                               <button
                                 onClick={() => onDeleteUser(user.id)}
                                 className="text-red-500 hover:text-red-400 font-bold text-xs uppercase"
@@ -712,6 +823,98 @@ export const UserManagement: React.FC<UserManagementProps> = ({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* EDIT USER MODAL */}
+      {editModalUser && (
+        <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-50 backdrop-blur-sm p-4">
+          <form
+            onSubmit={handleSaveEditUser}
+            className="bg-vnl-panel border border-white/20 rounded-2xl p-6 shadow-2xl w-full max-w-sm space-y-4"
+          >
+            <div>
+              <h3 className="font-black text-white text-lg uppercase italic">Editar Usuario</h3>
+              <p className="text-xs text-slate-300 font-bold mt-0.5">
+                Rol: <span className="text-vnl-accent">{getRoleLabel(editModalUser.role)}</span>
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-300 uppercase mb-1">
+                Usuario de ingreso
+              </label>
+              <input
+                type="text"
+                value={editUsername}
+                onChange={(e) => {
+                  setEditUsername(e.target.value);
+                  if (editError) setEditError('');
+                }}
+                className="w-full p-3 bg-black/40 border border-white/15 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:outline-none"
+                placeholder="Ej. jsport"
+                autoFocus
+              />
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-300 uppercase mb-1">
+                Nueva contraseña (opcional)
+              </label>
+              <input
+                type="text"
+                value={editPassword}
+                onChange={(e) => setEditPassword(e.target.value)}
+                className="w-full p-3 bg-black/40 border border-white/15 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:outline-none"
+                placeholder="Dejar vacío para mantener"
+              />
+            </div>
+
+            {(editModalUser.role === 'COACH_A' || editModalUser.role === 'COACH_B') && (
+              <div>
+                <label className="block text-[10px] font-bold text-slate-300 uppercase mb-1">
+                  Equipo asignado
+                </label>
+                <select
+                  value={editLinkedTeamId}
+                  onChange={(e) => setEditLinkedTeamId(e.target.value)}
+                  className="w-full p-3 bg-black/40 border border-white/15 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:outline-none"
+                >
+                  <option value="">Sin equipo asignado</option>
+                  {teams.map((team) => (
+                    <option key={team.id} value={team.id}>
+                      {team.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {editError && (
+              <div className="bg-red-500/15 border border-red-400/35 text-red-200 px-3 py-2 rounded-lg text-xs font-bold">
+                {editError}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditModalUser(null);
+                  setEditError('');
+                }}
+                className="px-4 py-2 text-slate-300 hover:text-white font-bold uppercase text-xs transition"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="px-6 py-2 bg-vnl-accent text-black font-black rounded-lg uppercase text-xs hover:bg-cyan-400 transition"
+              >
+                Guardar
+              </button>
+            </div>
+          </form>
         </div>
       )}
 
