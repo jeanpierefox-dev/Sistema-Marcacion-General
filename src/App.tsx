@@ -259,6 +259,7 @@ export const App: React.FC = () => {
   }, [activeTournament?.id]);
   const [confirmClearFixtures, setConfirmClearFixtures] = useState(false);
   const [confirmRemoveTeamId, setConfirmRemoveTeamId] = useState<string | null>(null);
+  const [showResetStatsConfirm, setShowResetStatsConfirm] = useState(false);
   const [manualMatchDraft, setManualMatchDraft] = useState({
     teamAId: '',
     teamBId: '',
@@ -836,6 +837,22 @@ export const App: React.FC = () => {
     if (currentUser && currentUser.id === updatedUser.id) {
       setCurrentUser(updatedUser);
     }
+  };
+
+  const handleResetTournamentStats = () => {
+    if (!isAdmin || !activeTournament) return;
+    const resetTeams = (activeTournament.teams || []).map(team => ({
+      ...team,
+      players: (team.players || []).map(player => ({
+        ...player,
+        stats: createEmptyPlayerStats(),
+      })),
+    }));
+    updateActiveTournament({
+      teams: resetTeams,
+      semifinalPlayerStats: {},
+    });
+    setShowResetStatsConfirm(false);
   };
 
   const handleCreateTournament = async () => {
@@ -5966,11 +5983,56 @@ export const App: React.FC = () => {
       {/* 7. STATS VIEW */}
       {currentView === 'stats' && activeTournament && (
           <div className="space-y-6">
-             <div className="flex items-center gap-4 border-b border-white/10 pb-4">
-                 <button onClick={() => setCurrentView('dashboard')} className="bg-slate-800/95 hover:bg-slate-700 text-white border border-sky-200/35 px-3 py-2 rounded-lg text-xs font-bold transition shrink-0 min-h-[40px]">← Volver</button>
-                 <h2 className="text-3xl font-black text-white uppercase italic tracking-tighter">Top <span className="text-vnl-accent">Players</span></h2>
+             <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
+                 <div className="flex items-center gap-4">
+                     <button onClick={() => setCurrentView('dashboard')} className="bg-slate-800/95 hover:bg-slate-700 text-white border border-sky-200/35 px-3 py-2 rounded-lg text-xs font-bold transition shrink-0 min-h-[40px]">← Volver</button>
+                     <h2 className="text-3xl font-black text-white uppercase italic tracking-tighter">Top <span className="text-vnl-accent">Players</span></h2>
+                 </div>
+                 {isAdmin && (
+                     <button
+                         type="button"
+                         onClick={() => setShowResetStatsConfirm(true)}
+                         className="bg-red-600/85 hover:bg-red-500 text-white border border-red-300/50 px-4 py-2 rounded-lg text-xs font-black uppercase tracking-wider transition shadow-sm min-h-[40px] flex items-center gap-1.5"
+                     >
+                         <span>↺</span>
+                         <span>Reiniciar Conteo</span>
+                     </button>
+                 )}
              </div>
              <TopPlayers tournament={activeTournament} />
+          </div>
+      )}
+
+      {/* CONFIRM RESET STATS MODAL (ADMIN ONLY) */}
+      {showResetStatsConfirm && isAdmin && activeTournament && (
+          <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-[90] backdrop-blur-sm p-4">
+              <div className="bg-vnl-panel border border-red-400/40 rounded-2xl p-6 shadow-2xl w-full max-w-md space-y-4">
+                  <div className="space-y-1">
+                      <h3 className="font-black text-white text-lg uppercase italic">Reiniciar Conteo de Estadísticas</h3>
+                      <p className="text-xs text-slate-300 font-bold">
+                          Torneo: <span className="text-vnl-accent">{activeTournament.name}</span>
+                      </p>
+                  </div>
+                  <p className="text-xs text-slate-200 leading-relaxed">
+                      Esta acción pondrá en <span className="text-white font-black">0</span> todas las estadísticas acumuladas de jugadores (MVP, bloqueos, aces, armadores, líberos, puntas, opuestos, centrales y fase semifinal) de este torneo. Los equipos, jugadores, fixture y resultados de partidos se mantendrán intactos.
+                  </p>
+                  <div className="flex justify-end gap-3 pt-2">
+                      <button
+                          type="button"
+                          onClick={() => setShowResetStatsConfirm(false)}
+                          className="px-4 py-2 rounded-lg bg-slate-700/90 hover:bg-slate-600 text-white border border-sky-200/30 font-bold uppercase text-xs transition"
+                      >
+                          Cancelar
+                      </button>
+                      <button
+                          type="button"
+                          onClick={handleResetTournamentStats}
+                          className="px-5 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white border border-red-300/50 font-black uppercase text-xs transition"
+                      >
+                          Confirmar Reinicio
+                      </button>
+                  </div>
+              </div>
           </div>
       )}
 
