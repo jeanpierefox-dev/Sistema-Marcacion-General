@@ -3062,14 +3062,14 @@ export const App: React.FC = () => {
               </button>
             )}
 
-            {(isLive || isFinished) && !canControlMatch && currentUser?.role !== 'REFEREE' && (
+            {(isLive || isFinished) && !canControlMatch && currentUser?.role !== 'REFEREE' && !(isLive && isCoach) && (
               <button
                 onClick={() => {
                   setLiveMatch(liveMatch);
                   setCurrentView('match');
                   setTvMode(true);
                 }}
-                className="bg-white/10 hover:bg-white/20 text-white px-4 py-2 rounded text-xs font-black uppercase tracking-widest border border-white/10 transition"
+                className="bg-slate-700/90 hover:bg-slate-600 text-white px-4 py-2 rounded-lg text-xs font-black uppercase tracking-widest border border-sky-200/35 transition"
               >
                 {isLive ? '🔴 Ver en Vivo' : 'Ver Resultado'}
               </button>
