@@ -6,6 +6,8 @@ export const getRoleDisplayLabel = (role: UserRole): string => {
   switch (role) {
     case 'ADMIN':
       return 'Administrador';
+    case 'CLUB':
+      return 'Club / Empresa';
     case 'MAIN_REFEREE':
       return 'Árbitro General';
     case 'REFEREE':
@@ -142,6 +144,8 @@ export const Layout: React.FC<LayoutProps> = ({
   onChangeOwnPassword,
 }) => {
   const isAdmin = currentUser.role === 'ADMIN';
+  const isClub = currentUser.role === 'CLUB';
+  const canManageUsers = isAdmin || isClub;
   const isCoach = currentUser.role === 'COACH_A' || currentUser.role === 'COACH_B';
   // Admin custom background image is ONLY displayed on Inicio, Torneos, and Equipos
   const isCustomBgView = currentView === 'home' || currentView === 'lobby' || currentView === 'teams';
@@ -251,12 +255,12 @@ export const Layout: React.FC<LayoutProps> = ({
               </div>
             </div>
 
-            {/* Desktop Navigation — Admin/Users menu ONLY for General Admin */}
+            {/* Desktop Navigation — Admin sees Admin; Club/Empresa sees Usuarios */}
             <nav className="hidden md:flex items-center h-full gap-2 ml-10">
                <NavItem view="home" label="Inicio" icon={Icons.Home} />
                <NavItem view="lobby" label="Torneos" icon={Icons.Trophy} />
                <NavItem view="teams" label="Equipos" icon={Icons.Users} />
-               {isAdmin && <NavItem view="users" label="Admin" icon={Icons.Shield} />}
+               {canManageUsers && <NavItem view="users" label={isAdmin ? 'Admin' : 'Usuarios'} icon={Icons.Shield} />}
             </nav>
 
             {/* Right Actions */}
@@ -285,7 +289,7 @@ export const Layout: React.FC<LayoutProps> = ({
                    <div className="w-8 h-8 bg-corp-accent rounded-full flex items-center justify-center font-bold text-xs text-white shadow-lg ring-2 ring-[#091526]">
                        {currentUser.username[0].toUpperCase()}
                    </div>
-                   {isCoach && onChangeOwnPassword && (
+                   {(isCoach || isClub) && onChangeOwnPassword && (
                      <button
                        onClick={handleOpenOwnPassModal}
                        className="text-sky-200 hover:text-white bg-slate-700/80 hover:bg-slate-600 border border-sky-200/30 rounded-lg transition min-w-[36px] min-h-[36px] flex items-center justify-center"
@@ -317,7 +321,7 @@ export const Layout: React.FC<LayoutProps> = ({
                <NavItem isMobile view="home" label="Inicio" icon={Icons.Home} />
                <NavItem isMobile view="lobby" label="Torneos" icon={Icons.Trophy} />
                <NavItem isMobile view="teams" label="Equipos" icon={Icons.Users} />
-               {isAdmin && <NavItem isMobile view="users" label="Admin" icon={Icons.Shield} />}
+               {canManageUsers && <NavItem isMobile view="users" label={isAdmin ? 'Admin' : 'Usuarios'} icon={Icons.Shield} />}
           </div>
       </div>
 

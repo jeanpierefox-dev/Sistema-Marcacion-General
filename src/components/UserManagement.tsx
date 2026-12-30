@@ -22,6 +22,8 @@ const getRoleLabel = (role: UserRole): string => {
   switch (role) {
     case 'ADMIN':
       return 'Administrador';
+    case 'CLUB':
+      return 'Club / Empresa';
     case 'MAIN_REFEREE':
       return 'Árbitro General';
     case 'REFEREE':
@@ -48,10 +50,15 @@ export const UserManagement: React.FC<UserManagementProps> = ({
   onUpdateUser,
   onSystemReset,
 }) => {
+  const isSuperAdmin = currentUser.role === 'ADMIN';
+  const isClubUser = currentUser.role === 'CLUB';
+
   const [newUser, setNewUser] = useState({
     username: '',
     password: '',
-    role: 'COACH_A' as UserRole,
+    role: (isSuperAdmin ? 'CLUB' : 'COACH_A') as UserRole,
+    organizationName: '',
+    ownerId: '',
     linkedTeamId: '',
     allowedTournamentIds: [] as string[],
   });
@@ -70,6 +77,8 @@ export const UserManagement: React.FC<UserManagementProps> = ({
   const [showSiteLogoModal, setShowSiteLogoModal] = useState(false);
   const [bgUrlInput, setBgUrlInput] = useState('');
   const [showBgUrlBox, setShowBgUrlBox] = useState(false);
+  const [createError, setCreateError] = useState('');
+  const [createSuccess, setCreateSuccess] = useState('');
 
   const handleUploadCustomBg = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -105,18 +114,40 @@ export const UserManagement: React.FC<UserManagementProps> = ({
     e.target.value = '';
   };
 
-  const isSuperAdmin = currentUser.role === 'ADMIN';
-
-  if (!isSuperAdmin) {
+  if (!isSuperAdmin && !isClubUser) {
     return (
       <div className="py-20 text-center text-slate-400 font-bold uppercase tracking-widest text-xs">
-        Solo el Administrador General puede gestionar usuarios y configuración.
+        Solo el Administrador General o un Club/Empresa puede gestionar usuarios.
       </div>
     );
   }
 
-  // Hide removed roles (VIEWER / PLAYER)
-  const visibleUsers = users.filter((u) => u.role !== 'VIEWER' && u.role !== 'PLAYER');
+  const clubAccounts = users.filter((u) => u.role === 'CLUB');
+
+  // Admin sees all non-legacy-viewer/player users; Club sees ONLY its own sub-users
+  const visibleUsers = users.filter((u) => {
+    if (u.role === 'VIEWER' || u.role === 'PLAYER') return false;
+    if (isSuperAdmin) return true;
+    return (
+      u.id !== currentUser.id &&
+      u.role !== 'ADMIN' &&
+      u.role !== 'CLUB' &&
+      (u.ownerId === currentUser.id || u.createdBy === currentUser.id)
+    );
+  });
+
+  // Teams & tournaments scoped consistently: Club sees its own; Admin/legacy sub-users see non-Club records
+  const clubOwnerIds = new Set(clubAccounts.map((c) => c.id));
+  const filterByOwnerScope = <T extends { ownerId?: string }>(items: T[], targetOwnerId?: string): T[] => {
+    if (isClubUser) return items.filter((item) => item.ownerId === currentUser.id);
+    if (targetOwnerId && clubOwnerIds.has(targetOwnerId)) {
+      return items.filter((item) => item.ownerId === targetOwnerId);
+    }
+    return items.filter((item) => !item.ownerId || !clubOwnerIds.has(item.ownerId));
+  };
+  const effectiveOwnerId = isClubUser ? currentUser.id : newUser.ownerId || '';
+  const selectableTeamsForNew = filterByOwnerScope(teams, effectiveOwnerId);
+  const selectableTournamentsForNew = filterByOwnerScope(tournaments, effectiveOwnerId);
 
   const toggleNewUserTournament = (tournamentId: string) => {
     setNewUser((prev) => {
@@ -138,17 +169,46 @@ export const UserManagement: React.FC<UserManagementProps> = ({
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newUser.username.trim() || !newUser.password.trim()) return;
+    setCreateError('');
+    setCreateSuccess('');
+    const cleanName = newUser.username.trim();
+    const cleanPassword = newUser.password.trim();
+    if (!cleanName || !cleanPassword) {
+      setCreateError('Ingresa un nombre de usuario y una contraseña válidos.');
+      return;
+    }
+    if (users.some((u) => u.username.toLowerCase() === cleanName.toLowerCase())) {
+      setCreateError(`Ya existe un usuario con el nombre "${cleanName}".`);
+      return;
+    }
+
+    const userId = `u-${Date.now()}`;
+    const resolvedRole: UserRole = isClubUser
+      ? newUser.role === 'ADMIN' || newUser.role === 'CLUB'
+        ? 'COACH_A'
+        : newUser.role
+      : newUser.role;
 
     const user: User = {
-      id: `u-${Date.now()}`,
-      username: newUser.username.trim(),
-      password: newUser.password,
-      role: newUser.role,
+      id: userId,
+      username: cleanName,
+      password: cleanPassword,
+      role: resolvedRole,
       createdBy: currentUser.id,
     };
 
-    if (newUser.role === 'COACH_A' || newUser.role === 'COACH_B') {
+    if (resolvedRole === 'CLUB') {
+      user.ownerId = userId;
+      if (newUser.organizationName.trim()) {
+        user.organizationName = newUser.organizationName.trim();
+      }
+    } else if (isClubUser) {
+      user.ownerId = currentUser.id;
+    } else if (newUser.ownerId) {
+      user.ownerId = newUser.ownerId;
+    }
+
+    if (resolvedRole === 'COACH_A' || resolvedRole === 'COACH_B') {
       if (newUser.linkedTeamId) {
         user.linkedTeamId = newUser.linkedTeamId;
       }
@@ -156,10 +216,13 @@ export const UserManagement: React.FC<UserManagementProps> = ({
     }
 
     onAddUser(user);
+    setCreateSuccess(`Usuario "${cleanName}" (${getRoleLabel(resolvedRole)}) creado correctamente.`);
     setNewUser({
       username: '',
       password: '',
-      role: 'COACH_A',
+      role: isSuperAdmin ? 'CLUB' : 'COACH_A',
+      organizationName: '',
+      ownerId: '',
       linkedTeamId: '',
       allowedTournamentIds: [],
     });
@@ -240,14 +303,47 @@ export const UserManagement: React.FC<UserManagementProps> = ({
 
   return (
     <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4">
-      <div className="flex justify-between items-end border-b border-white/10 pb-2">
-        <h2 className="text-3xl font-black text-white uppercase italic tracking-tighter">
-          Panel <span className="text-vnl-accent">Administrador</span>
-        </h2>
+      <div className="flex flex-wrap justify-between items-end gap-3 border-b border-white/10 pb-2">
+        <div>
+          <h2 className="text-3xl font-black text-white uppercase italic tracking-tighter">
+            {isSuperAdmin ? (
+              <>Panel <span className="text-vnl-accent">Administrador</span></>
+            ) : (
+              <>Usuarios · <span className="text-vnl-accent">{currentUser.organizationName || currentUser.username}</span></>
+            )}
+          </h2>
+          <p className="text-xs text-slate-300 mt-1">
+            {isSuperAdmin
+              ? 'Supervisión global de clubes/empresas, torneos, equipos, usuarios y contraseñas.'
+              : 'Crea y administra los entrenadores y árbitros de tu club o empresa.'}
+          </p>
+        </div>
       </div>
 
+      {/* ADMIN-ONLY: SYSTEM OVERVIEW STATS */}
+      {isSuperAdmin && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="bg-corp-panel/90 border border-sky-200/15 rounded-xl p-4">
+            <div className="text-[10px] font-black text-slate-300 uppercase tracking-widest">Clubes / Empresas</div>
+            <div className="text-2xl font-black text-sky-300 mt-1">{clubAccounts.length}</div>
+          </div>
+          <div className="bg-corp-panel/90 border border-sky-200/15 rounded-xl p-4">
+            <div className="text-[10px] font-black text-slate-300 uppercase tracking-widest">Torneos Totales</div>
+            <div className="text-2xl font-black text-emerald-300 mt-1">{tournaments.length}</div>
+          </div>
+          <div className="bg-corp-panel/90 border border-sky-200/15 rounded-xl p-4">
+            <div className="text-[10px] font-black text-slate-300 uppercase tracking-widest">Equipos Totales</div>
+            <div className="text-2xl font-black text-amber-300 mt-1">{teams.length}</div>
+          </div>
+          <div className="bg-corp-panel/90 border border-sky-200/15 rounded-xl p-4">
+            <div className="text-[10px] font-black text-slate-300 uppercase tracking-widest">Usuarios Totales</div>
+            <div className="text-2xl font-black text-white mt-1">{visibleUsers.length}</div>
+          </div>
+        </div>
+      )}
+
       {/* ADMIN-ONLY: SITE LOGO & CUSTOM BACKGROUND CONFIGURATION */}
-      {(onUpdateSiteLogo || onUpdateSiteBg) && (
+      {isSuperAdmin && (onUpdateSiteLogo || onUpdateSiteBg) && (
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
           {onUpdateSiteLogo && (
             <div className="bg-corp-panel/85 backdrop-blur border border-sky-200/15 rounded-2xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-xl">
@@ -392,7 +488,11 @@ export const UserManagement: React.FC<UserManagementProps> = ({
                 <input
                   type="text"
                   value={newUser.username}
-                  onChange={(e) => setNewUser({ ...newUser, username: e.target.value })}
+                  onChange={(e) => {
+                    setNewUser({ ...newUser, username: e.target.value });
+                    if (createError) setCreateError('');
+                    if (createSuccess) setCreateSuccess('');
+                  }}
                   className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:ring-1 focus:ring-vnl-accent outline-none transition"
                   placeholder="Nombre de usuario"
                   required
@@ -403,46 +503,99 @@ export const UserManagement: React.FC<UserManagementProps> = ({
                 <input
                   type="text"
                   value={newUser.password}
-                  onChange={(e) => setNewUser({ ...newUser, password: e.target.value })}
+                  onChange={(e) => {
+                    setNewUser({ ...newUser, password: e.target.value });
+                    if (createError) setCreateError('');
+                    if (createSuccess) setCreateSuccess('');
+                  }}
                   className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:ring-1 focus:ring-vnl-accent outline-none transition"
                   placeholder="Contraseña"
                   required
                 />
               </div>
               <div>
-                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Rol</label>
+                <label className="block text-[10px] font-bold text-slate-300 uppercase mb-1">Rol</label>
                 <select
                   value={newUser.role}
-                  onChange={(e) =>
+                  onChange={(e) => {
                     setNewUser({
                       ...newUser,
                       role: e.target.value as UserRole,
-                    })
-                  }
-                  className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:ring-1 focus:ring-vnl-accent outline-none transition appearance-none"
+                      linkedTeamId: '',
+                      allowedTournamentIds: [],
+                    });
+                    if (createError) setCreateError('');
+                    if (createSuccess) setCreateSuccess('');
+                  }}
+                  className="w-full p-3 bg-slate-900 border border-white/20 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:ring-1 focus:ring-vnl-accent outline-none transition"
                 >
-                  <option value="COACH_A">Entrenador (Coach)</option>
-                  <option value="MAIN_REFEREE">Árbitro General (Control)</option>
-                  <option value="REFEREE">Árbitro de Piso (Rotaciones)</option>
-                  <option value="ADMIN">Administrador</option>
+                  {isSuperAdmin && <option className="bg-slate-900 text-white" value="CLUB">Club / Empresa (Usuario General)</option>}
+                  <option className="bg-slate-900 text-white" value="COACH_A">Entrenador (Coach)</option>
+                  <option className="bg-slate-900 text-white" value="MAIN_REFEREE">Árbitro General (Control)</option>
+                  <option className="bg-slate-900 text-white" value="REFEREE">Árbitro de Piso (Rotaciones)</option>
+                  {isSuperAdmin && <option className="bg-slate-900 text-white" value="ADMIN">Administrador</option>}
                 </select>
               </div>
+
+              {/* CLUB / EMPRESA display name when ADMIN creates a general user */}
+              {isSuperAdmin && newUser.role === 'CLUB' && (
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-300 uppercase mb-1">
+                    Nombre del Club / Empresa
+                  </label>
+                  <input
+                    type="text"
+                    value={newUser.organizationName}
+                    onChange={(e) => setNewUser({ ...newUser, organizationName: e.target.value })}
+                    className="w-full p-3 bg-black/40 border border-white/15 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:ring-1 focus:ring-vnl-accent outline-none transition"
+                    placeholder="Ej. Club Los Andes / Liga Empresarial"
+                  />
+                </div>
+              )}
+
+              {/* Optional Club/Empresa assignment when ADMIN creates a sub-user */}
+              {isSuperAdmin && (newUser.role === 'COACH_A' || newUser.role === 'MAIN_REFEREE' || newUser.role === 'REFEREE') && clubAccounts.length > 0 && (
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-300 uppercase mb-1">
+                    Pertenece a Club / Empresa
+                  </label>
+                  <select
+                    value={newUser.ownerId}
+                    onChange={(e) =>
+                      setNewUser({
+                        ...newUser,
+                        ownerId: e.target.value,
+                        linkedTeamId: '',
+                        allowedTournamentIds: [],
+                      })
+                    }
+                    className="w-full p-3 bg-black/40 border border-white/15 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:ring-1 focus:ring-vnl-accent outline-none transition appearance-none"
+                  >
+                    <option value="">Sistema Principal (Admin)</option>
+                    {clubAccounts.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.organizationName || c.username}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               {/* Conditional Linking based on Coach Role */}
               {(newUser.role === 'COACH_A' || newUser.role === 'COACH_B') && (
                 <>
                   <div>
-                    <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">
+                    <label className="block text-[10px] font-bold text-slate-300 uppercase mb-1">
                       Vincular a Equipo
                     </label>
                     <select
                       value={newUser.linkedTeamId}
                       onChange={(e) => setNewUser({ ...newUser, linkedTeamId: e.target.value })}
-                      className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:ring-1 focus:ring-vnl-accent outline-none transition appearance-none"
-                      required
+                      className="w-full p-3 bg-black/40 border border-white/15 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:ring-1 focus:ring-vnl-accent outline-none transition appearance-none"
+                      required={selectableTeamsForNew.length > 0}
                     >
                       <option value="">Seleccionar Equipo...</option>
-                      {teams.map((t) => (
+                      {selectableTeamsForNew.map((t) => (
                         <option key={t.id} value={t.id}>
                           {t.name}
                         </option>
@@ -452,17 +605,17 @@ export const UserManagement: React.FC<UserManagementProps> = ({
 
                   <div>
                     <div className="flex items-center justify-between mb-1.5">
-                      <label className="block text-[10px] font-bold text-slate-400 uppercase">
+                      <label className="block text-[10px] font-bold text-slate-300 uppercase">
                         Torneos Permitidos ({newUser.allowedTournamentIds.length})
                       </label>
-                      {tournaments.length > 0 && (
+                      {selectableTournamentsForNew.length > 0 && (
                         <div className="flex gap-2 text-[9px] font-black uppercase">
                           <button
                             type="button"
                             onClick={() =>
                               setNewUser((prev) => ({
                                 ...prev,
-                                allowedTournamentIds: tournaments.map((t) => t.id),
+                                allowedTournamentIds: selectableTournamentsForNew.map((t) => t.id),
                               }))
                             }
                             className="text-cyan-300 hover:text-white"
@@ -482,7 +635,7 @@ export const UserManagement: React.FC<UserManagementProps> = ({
                       )}
                     </div>
                     <div className="bg-black/40 border border-white/10 rounded-lg p-2.5 space-y-1.5 max-h-40 overflow-y-auto">
-                      {tournaments.map((t) => {
+                      {selectableTournamentsForNew.map((t) => {
                         const checked = newUser.allowedTournamentIds.includes(t.id);
                         return (
                           <label
@@ -506,7 +659,7 @@ export const UserManagement: React.FC<UserManagementProps> = ({
                           </label>
                         );
                       })}
-                      {tournaments.length === 0 && (
+                      {selectableTournamentsForNew.length === 0 && (
                         <p className="text-[10px] text-slate-500 text-center py-2 font-bold uppercase">
                           Aún no hay torneos creados
                         </p>
@@ -514,6 +667,18 @@ export const UserManagement: React.FC<UserManagementProps> = ({
                     </div>
                   </div>
                 </>
+              )}
+
+              {createError && (
+                <div className="bg-red-500/15 border border-red-400/40 text-red-200 px-3 py-2.5 rounded-lg text-xs font-bold">
+                  {createError}
+                </div>
+              )}
+
+              {createSuccess && (
+                <div className="bg-emerald-500/15 border border-emerald-400/40 text-emerald-200 px-3 py-2.5 rounded-lg text-xs font-bold">
+                  {createSuccess}
+                </div>
               )}
 
               <button
@@ -526,7 +691,7 @@ export const UserManagement: React.FC<UserManagementProps> = ({
           </div>
 
           {/* DANGER ZONE - ADMIN ONLY */}
-          {onSystemReset && (
+          {isSuperAdmin && onSystemReset && (
             <div className="bg-red-900/10 p-6 border border-red-500/30 rounded-2xl relative overflow-hidden">
               <h3 className="font-black text-xs text-red-500 uppercase tracking-widest mb-2">
                 Zona de Peligro
@@ -551,25 +716,27 @@ export const UserManagement: React.FC<UserManagementProps> = ({
 
             <div className="overflow-x-auto">
               <table className="w-full text-sm text-left">
-                <thead className="bg-black/40 text-slate-400 uppercase font-bold text-[10px] tracking-widest border-b border-white/10">
+                <thead className="bg-black/40 text-slate-300 uppercase font-bold text-[10px] tracking-widest border-b border-white/10">
                   <tr>
                     <th className="px-5 py-4">Usuario</th>
-                    <th className="px-5 py-4">
-                      <div className="flex items-center gap-2">
-                        <span>Contraseña</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowAllPasswords((prev) => !prev);
-                            setRevealedPasswordIds({});
-                          }}
-                          className="text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded bg-slate-700/90 hover:bg-slate-600 text-sky-200 border border-sky-200/25 transition"
-                          title={showAllPasswords ? 'Ocultar todas las contraseñas' : 'Mostrar todas las contraseñas'}
-                        >
-                          {showAllPasswords ? 'Ocultar' : 'Ver todas'}
-                        </button>
-                      </div>
-                    </th>
+                    {isSuperAdmin && (
+                      <th className="px-5 py-4">
+                        <div className="flex items-center gap-2">
+                          <span>Contraseña</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowAllPasswords((prev) => !prev);
+                              setRevealedPasswordIds({});
+                            }}
+                            className="text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded bg-slate-700/90 hover:bg-slate-600 text-sky-200 border border-sky-200/25 transition"
+                            title={showAllPasswords ? 'Ocultar todas las contraseñas' : 'Mostrar todas las contraseñas'}
+                          >
+                            {showAllPasswords ? 'Ocultar' : 'Ver todas'}
+                          </button>
+                        </div>
+                      </th>
+                    )}
                     <th className="px-5 py-4">Rol y Acceso</th>
                     <th className="px-5 py-4">Creado Por</th>
                     <th className="px-5 py-4 text-right">Acciones</th>
@@ -589,57 +756,84 @@ export const UserManagement: React.FC<UserManagementProps> = ({
 
                     return (
                       <tr key={user.id} className="hover:bg-white/5 transition duration-150">
-                        <td className="px-5 py-4 font-bold text-white">{user.username}</td>
                         <td className="px-5 py-4">
-                          {(() => {
-                            const isVisible = showAllPasswords || Boolean(revealedPasswordIds[user.id]);
-                            return (
-                              <div className="flex items-center gap-2">
-                                <span className={`font-mono text-xs ${isVisible ? 'text-amber-200 font-bold' : 'text-slate-400 tracking-widest'}`}>
-                                  {isVisible ? (user.password || '—') : '••••••'}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (showAllPasswords) {
-                                      setShowAllPasswords(false);
-                                      const next: Record<string, boolean> = {};
-                                      visibleUsers.forEach((u) => {
-                                        if (u.id !== user.id) next[u.id] = true;
-                                      });
-                                      setRevealedPasswordIds(next);
-                                    } else {
-                                      setRevealedPasswordIds((prev) => ({ ...prev, [user.id]: !prev[user.id] }));
-                                    }
-                                  }}
-                                  className="text-slate-300 hover:text-white transition p-1 rounded hover:bg-white/10"
-                                  title={isVisible ? 'Ocultar contraseña' : 'Ver contraseña'}
-                                >
-                                  {isVisible ? (
-                                    <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
-                                  ) : (
-                                    <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-                                  )}
-                                </button>
-                              </div>
-                            );
-                          })()}
+                          <div className="font-bold text-white">{user.username}</div>
+                          {user.role === 'CLUB' && user.organizationName && (
+                            <div className="text-[10px] text-sky-300 font-bold">{user.organizationName}</div>
+                          )}
                         </td>
+                        {isSuperAdmin && (
+                          <td className="px-5 py-4">
+                            {(() => {
+                              const isVisible = showAllPasswords || Boolean(revealedPasswordIds[user.id]);
+                              return (
+                                <div className="flex items-center gap-2">
+                                  <span className={`font-mono text-xs ${isVisible ? 'text-amber-200 font-bold' : 'text-slate-400 tracking-widest'}`}>
+                                    {isVisible ? (user.password || '—') : '••••••'}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (showAllPasswords) {
+                                        setShowAllPasswords(false);
+                                        const next: Record<string, boolean> = {};
+                                        visibleUsers.forEach((u) => {
+                                          if (u.id !== user.id) next[u.id] = true;
+                                        });
+                                        setRevealedPasswordIds(next);
+                                      } else {
+                                        setRevealedPasswordIds((prev) => ({ ...prev, [user.id]: !prev[user.id] }));
+                                      }
+                                    }}
+                                    className="text-slate-300 hover:text-white transition p-1 rounded hover:bg-white/10"
+                                    title={isVisible ? 'Ocultar contraseña' : 'Ver contraseña'}
+                                  >
+                                    {isVisible ? (
+                                      <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                                    ) : (
+                                      <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                                    )}
+                                  </button>
+                                </div>
+                              );
+                            })()}
+                          </td>
+                        )}
                         <td className="px-5 py-4">
                           <div className="flex flex-col items-start gap-1">
                             <span
                               className={`px-2 py-0.5 text-[9px] font-black uppercase tracking-wider border rounded ${
                                 user.role === 'ADMIN'
-                                  ? 'bg-purple-900/30 text-purple-300 border-purple-500/30'
-                                  : user.role === 'REFEREE'
-                                    ? 'bg-yellow-900/30 text-yellow-300 border-yellow-500/30'
-                                    : user.role === 'MAIN_REFEREE'
-                                      ? 'bg-emerald-900/30 text-emerald-300 border-emerald-500/30'
-                                      : 'bg-blue-900/30 text-blue-300 border-blue-500/30'
+                                  ? 'bg-purple-900/40 text-purple-200 border-purple-400/40'
+                                  : user.role === 'CLUB'
+                                    ? 'bg-cyan-900/45 text-cyan-200 border-cyan-400/45'
+                                    : user.role === 'REFEREE'
+                                      ? 'bg-yellow-900/35 text-yellow-200 border-yellow-400/35'
+                                      : user.role === 'MAIN_REFEREE'
+                                        ? 'bg-emerald-900/35 text-emerald-200 border-emerald-400/35'
+                                        : 'bg-blue-900/35 text-blue-200 border-blue-400/35'
                               }`}
                             >
                               {getRoleLabel(user.role)}
                             </span>
+                            {isSuperAdmin && user.role !== 'ADMIN' && user.role !== 'CLUB' && user.ownerId && (() => {
+                              const ownerClub = users.find((u) => u.id === user.ownerId);
+                              return ownerClub ? (
+                                <span className="text-[9px] font-bold text-sky-300 bg-sky-500/15 border border-sky-400/30 px-1.5 py-0.5 rounded">
+                                  Club: {ownerClub.organizationName || ownerClub.username}
+                                </span>
+                              ) : null;
+                            })()}
+                            {isSuperAdmin && user.role === 'CLUB' && (() => {
+                              const clubTourneys = tournaments.filter((t) => t.ownerId === user.id).length;
+                              const clubTeams = teams.filter((t) => t.ownerId === user.id).length;
+                              const clubUsers = users.filter((u) => u.ownerId === user.id && u.id !== user.id).length;
+                              return (
+                                <span className="text-[9px] font-bold text-slate-300">
+                                  {clubTourneys} torneos · {clubTeams} equipos · {clubUsers} usuarios
+                                </span>
+                              );
+                            })()}
                             {user.linkedTeamId &&
                               (() => {
                                 const linkedTeam = teams.find((t) => t.id === user.linkedTeamId);
@@ -757,54 +951,61 @@ export const UserManagement: React.FC<UserManagementProps> = ({
               </p>
             </div>
 
-            <div className="flex justify-end gap-3 text-[10px] font-black uppercase">
-              <button
-                type="button"
-                onClick={() => setAccessDraftIds(tournaments.map((t) => t.id))}
-                className="text-cyan-300 hover:text-white"
-              >
-                Marcar todos
-              </button>
-              <button
-                type="button"
-                onClick={() => setAccessDraftIds([])}
-                className="text-slate-400 hover:text-white"
-              >
-                Quitar todos
-              </button>
-            </div>
+            {(() => {
+              const modalTourneys = filterByOwnerScope(tournaments, accessModalUser.ownerId);
+              return (
+                <>
+                  <div className="flex justify-end gap-3 text-[10px] font-black uppercase">
+                    <button
+                      type="button"
+                      onClick={() => setAccessDraftIds(modalTourneys.map((t) => t.id))}
+                      className="text-cyan-300 hover:text-white"
+                    >
+                      Marcar todos
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAccessDraftIds([])}
+                      className="text-slate-400 hover:text-white"
+                    >
+                      Quitar todos
+                    </button>
+                  </div>
 
-            <div className="bg-black/40 border border-white/10 rounded-xl p-3 space-y-2 max-h-64 overflow-y-auto">
-              {tournaments.map((t) => {
-                const checked = accessDraftIds.includes(t.id);
-                return (
-                  <label
-                    key={t.id}
-                    className={`flex items-center gap-3 px-3 py-2.5 rounded-lg border cursor-pointer transition text-xs font-bold ${
-                      checked
-                        ? 'bg-emerald-500/15 border-emerald-400/45 text-white'
-                        : 'bg-white/[0.02] border-white/5 text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleAccessDraftTournament(t.id)}
-                      className="accent-emerald-400 w-4 h-4 shrink-0"
-                    />
-                    {t.logoUrl && (
-                      <img src={t.logoUrl} alt="" className="w-6 h-6 object-contain shrink-0" />
+                  <div className="bg-black/40 border border-white/10 rounded-xl p-3 space-y-2 max-h-64 overflow-y-auto">
+                    {modalTourneys.map((t) => {
+                      const checked = accessDraftIds.includes(t.id);
+                      return (
+                        <label
+                          key={t.id}
+                          className={`flex items-center gap-3 px-3 py-2.5 rounded-lg border cursor-pointer transition text-xs font-bold ${
+                            checked
+                              ? 'bg-emerald-500/15 border-emerald-400/45 text-white'
+                              : 'bg-white/[0.02] border-white/5 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleAccessDraftTournament(t.id)}
+                            className="accent-emerald-400 w-4 h-4 shrink-0"
+                          />
+                          {t.logoUrl && (
+                            <img src={t.logoUrl} alt="" className="w-6 h-6 object-contain shrink-0" />
+                          )}
+                          <span className="truncate">{t.name}</span>
+                        </label>
+                      );
+                    })}
+                    {modalTourneys.length === 0 && (
+                      <p className="text-xs text-slate-500 text-center py-4 font-bold uppercase">
+                        No hay torneos disponibles
+                      </p>
                     )}
-                    <span className="truncate">{t.name}</span>
-                  </label>
-                );
-              })}
-              {tournaments.length === 0 && (
-                <p className="text-xs text-slate-500 text-center py-4 font-bold uppercase">
-                  No hay torneos disponibles
-                </p>
-              )}
-            </div>
+                  </div>
+                </>
+              );
+            })()}
 
             <div className="flex justify-end gap-3 pt-2">
               <button
@@ -870,25 +1071,28 @@ export const UserManagement: React.FC<UserManagementProps> = ({
               />
             </div>
 
-            {(editModalUser.role === 'COACH_A' || editModalUser.role === 'COACH_B') && (
-              <div>
-                <label className="block text-[10px] font-bold text-slate-300 uppercase mb-1">
-                  Equipo asignado
-                </label>
-                <select
-                  value={editLinkedTeamId}
-                  onChange={(e) => setEditLinkedTeamId(e.target.value)}
-                  className="w-full p-3 bg-black/40 border border-white/15 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:outline-none"
-                >
-                  <option value="">Sin equipo asignado</option>
-                  {teams.map((team) => (
-                    <option key={team.id} value={team.id}>
-                      {team.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
+            {(editModalUser.role === 'COACH_A' || editModalUser.role === 'COACH_B') && (() => {
+              const editTeamsPool = filterByOwnerScope(teams, editModalUser.ownerId);
+              return (
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-300 uppercase mb-1">
+                    Equipo asignado
+                  </label>
+                  <select
+                    value={editLinkedTeamId}
+                    onChange={(e) => setEditLinkedTeamId(e.target.value)}
+                    className="w-full p-3 bg-black/40 border border-white/15 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:outline-none"
+                  >
+                    <option value="">Sin equipo asignado</option>
+                    {editTeamsPool.map((team) => (
+                      <option key={team.id} value={team.id}>
+                        {team.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              );
+            })()}
 
             {editError && (
               <div className="bg-red-500/15 border border-red-400/35 text-red-200 px-3 py-2 rounded-lg text-xs font-bold">

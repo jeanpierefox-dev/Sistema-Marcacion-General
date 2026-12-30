@@ -182,18 +182,27 @@ export const App: React.FC = () => {
   }, []);
 
   const isAdmin = currentUser?.role === 'ADMIN';
+  const isClub = currentUser?.role === 'CLUB';
+  const isTenantManager = isAdmin || isClub;
   const isMainReferee = currentUser?.role === 'MAIN_REFEREE';
   const isCoach = currentUser?.role === 'COACH_A' || currentUser?.role === 'COACH_B';
   const coachTeamId = isCoach ? currentUser?.linkedTeamId : undefined;
-  const canEditTeam = (teamId: string) => isAdmin || (isCoach && Boolean(coachTeamId) && coachTeamId === teamId);
-  // Privilege Check for Match Control (Admin or Main Referee)
-  const canControlMatch = isAdmin || isMainReferee;
   
   // Navigation
   const [currentView, setCurrentView] = useState('home'); 
   
   // App Data State
   const [users, setUsers] = useState<User[]>([DEFAULT_ADMIN]);
+  const clubOwnerIds = new Set(users.filter(u => u.role === 'CLUB').map(u => u.id));
+  const currentTenantId = isClub ? currentUser?.id : currentUser?.ownerId;
+  const isClubSubUser = Boolean(currentTenantId && clubOwnerIds.has(currentTenantId));
+  const belongsToCurrentTenant = (ownerId?: string) => {
+    if (isAdmin) return true;
+    if (isClub) return ownerId === currentUser?.id;
+    if (isClubSubUser) return ownerId === currentTenantId;
+    // Legacy or Admin-created sub-users see all non-Club-owned records
+    return !ownerId || !clubOwnerIds.has(ownerId);
+  };
   const [siteLogoUrl, setSiteLogoUrl] = useState<string>(() => {
     try {
       return localStorage.getItem('vnl_site_logo') || '';
@@ -224,6 +233,20 @@ export const App: React.FC = () => {
   const [activeTournamentId, setActiveTournamentId] = useState<string | null>(null);
   
   const activeTournament = tournaments.find(t => t.id === activeTournamentId) || null;
+  const canManageTournament = (tourney?: Tournament | null) =>
+    Boolean(isAdmin || (isClub && tourney && tourney.ownerId === currentUser?.id));
+  const canManageActiveTournament = canManageTournament(activeTournament);
+  const canEditTeam = (teamId: string) => {
+    if (isAdmin) return true;
+    if (isClub) {
+      const team = registeredTeams.find(t => t.id === teamId);
+      return Boolean(team && team.ownerId === currentUser?.id);
+    }
+    return Boolean(isCoach && coachTeamId && coachTeamId === teamId);
+  };
+  const canControlMatch = isAdmin || isMainReferee || (isClub && canManageActiveTournament);
+  const scopedTeams = isAdmin ? registeredTeams : registeredTeams.filter(t => belongsToCurrentTenant(t.ownerId));
+  const scopedTournaments = isAdmin ? tournaments : tournaments.filter(t => belongsToCurrentTenant(t.ownerId));
 
   const [liveMatch, setLiveMatch] = useState<LiveMatchState | null>(null);
   
@@ -580,23 +603,28 @@ export const App: React.FC = () => {
   // --- ROLE & TOURNAMENT ACCESS GUARD ---
   useEffect(() => {
     if (!currentUser) return;
-    if (currentView === 'users' && currentUser.role !== 'ADMIN') {
+    if (currentView === 'users' && currentUser.role !== 'ADMIN' && currentUser.role !== 'CLUB') {
       setCurrentView('home');
       return;
     }
-    if (isCoach && activeTournamentId && ['dashboard', 'fixture', 'standings', 'stats'].includes(currentView)) {
-      const allowed = Array.isArray(currentUser.allowedTournamentIds)
-        ? currentUser.allowedTournamentIds.includes(activeTournamentId)
-        : Boolean(
-            coachTeamId &&
-              tournaments.find(t => t.id === activeTournamentId)?.teams?.some(tm => tm.id === coachTeamId)
-          );
-      if (!allowed) {
+    if (!isAdmin && activeTournamentId && ['dashboard', 'fixture', 'standings', 'stats'].includes(currentView)) {
+      const targetTourney = tournaments.find(t => t.id === activeTournamentId);
+      if (!targetTourney || !belongsToCurrentTenant(targetTourney.ownerId)) {
         setActiveTournamentId(null);
         setCurrentView('lobby');
+        return;
+      }
+      if (isCoach) {
+        const allowed = Array.isArray(currentUser.allowedTournamentIds)
+          ? currentUser.allowedTournamentIds.includes(activeTournamentId)
+          : Boolean(coachTeamId && targetTourney.teams?.some(tm => tm.id === coachTeamId));
+        if (!allowed) {
+          setActiveTournamentId(null);
+          setCurrentView('lobby');
+        }
       }
     }
-  }, [currentUser, currentView, isCoach, coachTeamId, activeTournamentId, tournaments]);
+  }, [currentUser, currentView, isAdmin, isClub, isCoach, coachTeamId, activeTournamentId, tournaments, users]);
 
   // --- AUTOMATIC SET TRANSITION EFFECT & AUTO-OPEN MODAL ---
   useEffect(() => {
@@ -631,7 +659,6 @@ export const App: React.FC = () => {
 
 
   // --- SYNC HELPERS ---
-  const updateUsers = (newUsers: User[]) => { setUsers(newUsers); pushData('users', newUsers); };
   const handleUpdateSiteLogo = (url: string) => {
       if (!isAdmin) return;
       setSiteLogoUrl(url);
@@ -727,10 +754,11 @@ export const App: React.FC = () => {
         }
         setEditingTeamId(null);
     } else {
-        if (!isAdmin) return;
+        if (!isTenantManager) return;
         const newTeamId = `t-${Date.now()}`;
         const newTeam: Team = {
           id: newTeamId,
+          ownerId: isClub ? currentUser?.id : undefined,
           name: trimmedName,
           color: newTeamColor || '#1e3a8a',
           coachName: newTeamCoach.trim() || 'Sin entrenador',
@@ -768,7 +796,8 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteTeam = (teamId: string) => {
-      if (!isAdmin) return;
+      const targetTeam = registeredTeams.find(t => t.id === teamId);
+      if (!isAdmin && !(isClub && targetTeam && targetTeam.ownerId === currentUser?.id)) return;
       if (!confirm("¿Estás seguro de eliminar este equipo?")) return;
       updateTeams(prev => prev.filter(t => t.id !== teamId));
   };
@@ -830,17 +859,33 @@ export const App: React.FC = () => {
       }
   };
 
-  const handleAddUser = (user: User) => updateUsers([...users, user]);
-  const handleDeleteUser = (userId: string) => updateUsers(users.filter(u => u.id !== userId));
+  const handleAddUser = (user: User) => {
+    setUsers(prev => {
+      const next = [...prev, user];
+      pushData('users', next);
+      return next;
+    });
+  };
+  const handleDeleteUser = (userId: string) => {
+    setUsers(prev => {
+      const next = prev.filter(u => u.id !== userId);
+      pushData('users', next);
+      return next;
+    });
+  };
   const handleUpdateUser = (updatedUser: User) => {
-    updateUsers(users.map(u => u.id === updatedUser.id ? updatedUser : u));
+    setUsers(prev => {
+      const next = prev.map(u => u.id === updatedUser.id ? updatedUser : u);
+      pushData('users', next);
+      return next;
+    });
     if (currentUser && currentUser.id === updatedUser.id) {
       setCurrentUser(updatedUser);
     }
   };
 
   const handleResetTournamentStats = () => {
-    if (!isAdmin || !activeTournament) return;
+    if (!canManageActiveTournament || !activeTournament) return;
     const resetTeams = (activeTournament.teams || []).map(team => ({
       ...team,
       players: (team.players || []).map(player => ({
@@ -864,8 +909,8 @@ export const App: React.FC = () => {
         setLoading(true);
         let fixtureData: { groups: any; fixtures: any[]; appliedPlan?: TournamentPlan; suggestedEndDate?: string } = { groups: {}, fixtures: [] };
         
-        // Filter teams and reset all player stats to 0 for the new tournament
-        const tournamentTeams: Team[] = registeredTeams
+        // Filter teams within current tenant scope and reset all player stats to 0 for the new tournament
+        const tournamentTeams: Team[] = scopedTeams
           .filter(t => selectedTeamIds.includes(t.id))
           .map(t => ({
             ...t,
@@ -1040,7 +1085,8 @@ export const App: React.FC = () => {
 
   const handleDeleteTournament = async (id?: string) => {
       const targetId = id || activeTournamentId;
-      if (!targetId || currentUser?.role !== 'ADMIN') return;
+      const targetTourney = tournaments.find(t => t.id === targetId);
+      if (!targetId || !canManageTournament(targetTourney)) return;
       if (!confirm("⚠️ ¿Borrar Torneo?")) return;
       const updatedList = tournaments.filter(t => t.id !== targetId);
       if (activeTournamentId === targetId) {
@@ -2951,7 +2997,7 @@ export const App: React.FC = () => {
                   </button>
                 )
               )}
-              {isAdmin && (
+              {canManageActiveTournament && (
                 <button
                   type="button"
                   onClick={() => handleDeleteFixture(fix.id)}
@@ -3431,7 +3477,7 @@ export const App: React.FC = () => {
           currentUser={currentUser}
           onLogout={() => { setCurrentUser(null); setLiveMatch(null); setCurrentView('home'); }}
           onNavigate={(v) => {
-            if (v === 'users' && !isAdmin) return;
+            if (v === 'users' && !isTenantManager) return;
             setCurrentView(v);
           }}
           currentView={currentView}
@@ -3479,11 +3525,13 @@ export const App: React.FC = () => {
                      <h3 className="text-lg sm:text-xl font-bold text-white uppercase italic">Equipos</h3>
                      <p className="text-xs sm:text-sm text-slate-300/80 mt-1">Administrar plantillas y jugadores</p>
                  </button>
-                 {isAdmin && (
+                 {isTenantManager && (
                     <button onClick={() => setCurrentView('users')} className="bg-corp-panel/95 hover:bg-[#102342] border border-sky-200/15 hover:border-sky-300/40 shadow-xl p-5 sm:p-6 rounded-xl group transition duration-300 md:col-span-2 min-h-[100px]">
                         <span className="text-3xl sm:text-4xl mb-2 block group-hover:scale-110 transition">⚙️</span>
-                        <h3 className="text-lg sm:text-xl font-bold text-white uppercase italic">Administración</h3>
-                        <p className="text-xs sm:text-sm text-slate-300/80 mt-1">Usuarios y Configuración del Sistema</p>
+                        <h3 className="text-lg sm:text-xl font-bold text-white uppercase italic">{isAdmin ? 'Administración' : 'Usuarios del Club'}</h3>
+                        <p className="text-xs sm:text-sm text-slate-300/80 mt-1">
+                          {isAdmin ? 'Clubes, Usuarios, Contraseñas y Configuración' : 'Crear entrenadores y árbitros de tu club o empresa'}
+                        </p>
                     </button>
                  )}
              </div>
@@ -3493,18 +3541,18 @@ export const App: React.FC = () => {
       {/* 2. LOBBY VIEW (Tournaments List) */}
       {currentView === 'lobby' && (() => {
           const visibleTournaments = isCoach
-            ? tournaments.filter((t) =>
+            ? scopedTournaments.filter((t) =>
                 Array.isArray(currentUser.allowedTournamentIds)
                   ? currentUser.allowedTournamentIds.includes(t.id)
                   : Boolean(coachTeamId && (t.teams || []).some((tm) => tm.id === coachTeamId))
               )
-            : tournaments;
+            : scopedTournaments;
 
           return (
           <div className="space-y-5 sm:space-y-6 animate-in slide-in-from-right-4">
               <div className="flex flex-wrap justify-between items-center gap-3">
                   <h2 className="text-2xl sm:text-3xl font-black text-white uppercase italic tracking-tighter">Torneos <span className="text-vnl-accent">Activos</span></h2>
-                  {isAdmin && (
+                  {isTenantManager && (
                       <button onClick={() => setShowCreateTourneyModal(true)} className="bg-vnl-accent hover:bg-cyan-400 text-black font-black px-4 sm:px-6 py-3 rounded-xl shadow-[0_0_15px_rgba(6,182,212,0.3)] transition uppercase text-xs tracking-widest min-h-[44px]">
                           + Nuevo Torneo
                       </button>
@@ -3512,7 +3560,9 @@ export const App: React.FC = () => {
               </div>
               
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
-                  {visibleTournaments.map(t => (
+                  {visibleTournaments.map(t => {
+                      const ownerUser = isAdmin ? users.find(u => u.id === t.ownerId) : undefined;
+                      return (
                       <div key={t.id} className="relative group">
                           <div onClick={() => { setActiveTournamentId(t.id); setCurrentView('dashboard'); }} className="bg-corp-panel/85 backdrop-blur border border-white/10 rounded-xl overflow-hidden hover:border-vnl-accent/50 transition cursor-pointer h-full">
                               <div className="h-28 sm:h-32 bg-gradient-to-br from-blue-900/40 to-black relative flex items-center justify-center p-4">
@@ -3520,6 +3570,11 @@ export const App: React.FC = () => {
                               </div>
                               <div className="p-4">
                                   <h3 className="text-lg sm:text-xl font-black text-white uppercase italic tracking-tight truncate">{t.name}</h3>
+                                  {isAdmin && ownerUser && ownerUser.role === 'CLUB' && (
+                                      <span className="inline-block mt-1 text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-400/35 text-cyan-200">
+                                        {ownerUser.organizationName || ownerUser.username}
+                                      </span>
+                                  )}
                                   <p className="text-xs text-slate-400 font-bold uppercase mt-1">{t.teams.length} Equipos • {t.fixtures?.length || 0} Partidos</p>
                                   <div className="mt-4 flex justify-between items-center">
                                       <span className="text-[10px] bg-white/10 px-2 py-1 rounded text-slate-300">{parseFixtureDate(t.startDate).toLocaleDateString()}</span>
@@ -3527,16 +3582,17 @@ export const App: React.FC = () => {
                                   </div>
                               </div>
                           </div>
-                          {isAdmin && (
+                          {canManageTournament(t) && (
                               <button onClick={(e) => { e.stopPropagation(); handleDeleteTournament(t.id); }} className="absolute top-2 right-2 bg-red-600/85 hover:bg-red-500 text-white w-9 h-9 rounded-full flex items-center justify-center sm:opacity-0 sm:group-hover:opacity-100 transition z-10 shadow-lg" title="Eliminar torneo">
                                   🗑️
                               </button>
                           )}
                       </div>
-                  ))}
+                      );
+                  })}
                   {visibleTournaments.length === 0 && (
                       <div className="col-span-full py-20 text-center text-slate-400 font-bold uppercase tracking-widest text-xs">
-                        {isCoach ? 'No tienes torneos asignados por el administrador' : 'No hay torneos creados'}
+                        {isCoach ? 'No tienes torneos asignados' : 'No hay torneos creados'}
                       </div>
                   )}
               </div>
@@ -3570,7 +3626,7 @@ export const App: React.FC = () => {
                        <button onClick={() => setCurrentView('fixture')} className="flex-1 sm:flex-none bg-slate-700/90 hover:bg-slate-600 text-white border border-sky-200/35 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px] shadow-sm">Fixture</button>
                        <button onClick={() => setCurrentView('standings')} className="flex-1 sm:flex-none bg-slate-700/90 hover:bg-slate-600 text-white border border-sky-200/35 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px] shadow-sm">Tabla</button>
                        <button onClick={() => setCurrentView('stats')} className="flex-1 sm:flex-none bg-slate-700/90 hover:bg-slate-600 text-white border border-sky-200/35 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px] shadow-sm">Estadísticas</button>
-                       {isAdmin && (
+                       {canManageActiveTournament && (
                            <>
                                <button onClick={handleOpenEditTournament} className="bg-blue-600/85 hover:bg-blue-500 text-white border border-blue-300/50 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px] shadow-sm">Editar</button>
                                <button onClick={() => handleDeleteTournament()} className="bg-red-600/85 hover:bg-red-500 text-white border border-red-300/50 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px] shadow-sm">Eliminar</button>
@@ -4020,7 +4076,7 @@ export const App: React.FC = () => {
                                                     Siguiente Set
                                                 </button>
                                             )}
-                                            {liveMatch.status === 'warmup' && isAdmin && (
+                                            {liveMatch.status === 'warmup' && canManageActiveTournament && (
                                                 <button onClick={handleStartGame} className="mt-2 bg-green-600 hover:bg-green-500 text-white px-4 py-1 rounded-full text-xs font-bold uppercase animate-pulse shadow-lg whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-green-400">
                                                     Iniciar Partido
                                                 </button>
@@ -4925,8 +4981,8 @@ export const App: React.FC = () => {
                    <h2 className="text-3xl font-black text-white uppercase italic tracking-tighter">Gestión de <span className="text-vnl-accent">Equipos</span></h2>
                </div>
                
-               {/* Team Form (Add or Edit - Coach can edit ONLY their own team) */}
-               {(isAdmin || (isCoach && editingTeamId && canEditTeam(editingTeamId))) && (
+               {/* Team Form (Add or Edit - Admin/Club can create & edit own; Coach can edit ONLY their own team) */}
+               {(isTenantManager || (isCoach && editingTeamId && canEditTeam(editingTeamId))) && (
                    <div className={`p-4 sm:p-6 border rounded-2xl relative overflow-hidden transition-all duration-300 shadow-xl ${
                        editingTeamId 
                            ? 'bg-gradient-to-br from-yellow-950/20 via-corp-panel to-corp-panel border-yellow-500/50 shadow-yellow-500/10' 
@@ -5066,7 +5122,7 @@ export const App: React.FC = () => {
 
                {/* Teams List (Coach's assigned team prioritized first at the top) */}
                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                   {[...registeredTeams]
+                   {[...scopedTeams]
                      .sort((a, b) => {
                        if (coachTeamId) {
                          if (a.id === coachTeamId) return -1;
@@ -5077,6 +5133,7 @@ export const App: React.FC = () => {
                      .map(team => {
                        const isOwnCoachTeam = Boolean(isCoach && coachTeamId && team.id === coachTeamId);
                        const editable = canEditTeam(team.id);
+                       const ownerClub = isAdmin && team.ownerId ? users.find(u => u.id === team.ownerId) : undefined;
                        return (
                        <div
                          key={team.id}
@@ -5111,8 +5168,13 @@ export const App: React.FC = () => {
                                          {isCoach && !isOwnCoachTeam && (
                                            <span className="px-2 py-0.5 rounded-md bg-white/10 border border-white/15 text-slate-300 text-[9px] font-bold uppercase tracking-wider shrink-0">
                                              Solo visualización
-                                           </span>
-                                         )}
+                                            </span>
+                                          )}
+                                          {isAdmin && ownerClub && ownerClub.role === 'CLUB' && (
+                                            <span className="px-2 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-400/35 text-cyan-200 text-[9px] font-bold uppercase tracking-wider shrink-0">
+                                              {ownerClub.organizationName || ownerClub.username}
+                                            </span>
+                                          )}
                                        </div>
                                        <div className="flex items-center gap-2 mt-0.5">
                                            <span className="text-[11px] font-bold text-slate-400 tracking-wider">
@@ -5136,7 +5198,7 @@ export const App: React.FC = () => {
                                            <span>✏️</span>
                                            <span>Modificar</span>
                                        </button>
-                                       {isAdmin && (
+                                       {canEditTeam(team.id) && isTenantManager && (
                                            <button 
                                                onClick={() => handleDeleteTeam(team.id)} 
                                                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-red-500/15 hover:bg-red-500/30 border border-red-500/40 text-red-300 hover:text-red-200 font-bold text-xs uppercase tracking-wider transition active:scale-95 min-h-[40px]"
@@ -5193,21 +5255,21 @@ export const App: React.FC = () => {
           </div>
       )}
 
-      {/* 5. USERS VIEW (Admin General only) */}
-      {currentView === 'users' && isAdmin && (
+      {/* 5. USERS VIEW (Admin General & Club/Empresa managers) */}
+      {currentView === 'users' && isTenantManager && (
           <UserManagement 
             users={users} 
             teams={registeredTeams}
             tournaments={tournaments}
             currentUser={currentUser}
-            siteLogoUrl={siteLogoUrl}
-            onUpdateSiteLogo={handleUpdateSiteLogo}
-            siteBgUrl={siteBgUrl}
-            onUpdateSiteBg={handleUpdateSiteBg}
+            siteLogoUrl={isAdmin ? siteLogoUrl : undefined}
+            onUpdateSiteLogo={isAdmin ? handleUpdateSiteLogo : undefined}
+            siteBgUrl={isAdmin ? siteBgUrl : undefined}
+            onUpdateSiteBg={isAdmin ? handleUpdateSiteBg : undefined}
             onAddUser={handleAddUser}
             onDeleteUser={handleDeleteUser}
             onUpdateUser={handleUpdateUser}
-            onSystemReset={handleSystemReset}
+            onSystemReset={isAdmin ? handleSystemReset : undefined}
           />
       )}
 
@@ -5251,7 +5313,7 @@ export const App: React.FC = () => {
                               <span>{isDownloadingFixture ? 'Generando PNG...' : 'Descargar Fixture (PNG)'}</span>
                             </button>
                           )}
-                          {isAdmin && (
+                          {canManageActiveTournament && (
                             <>
                               <button
                                 type="button"
@@ -5297,7 +5359,7 @@ export const App: React.FC = () => {
                             </>
                           )}
                       </div>
-                      {isAdmin && activeTournament.teams.length >= 2 && (() => {
+                      {canManageActiveTournament && activeTournament.teams.length >= 2 && (() => {
                           const sizes = computeGroupSizes(activeTournament.teams.length);
                           const allEqual = sizes.every(s => s === sizes[0]);
                           const currentGroupCount = Object.keys(activeTournament.groups || {}).filter(g => !isKnockoutGroupName(g)).length;
@@ -5413,8 +5475,8 @@ export const App: React.FC = () => {
                   </div>
 
                   {/* PANEL 1: Gestión de Equipos del Fixture (quitar equipos ausentes / volver a agregar) */}
-                  {isAdmin && fixtureEditMode === 'teams' && (() => {
-                    const availableToAdd = registeredTeams.filter(
+                  {canManageActiveTournament && fixtureEditMode === 'teams' && (() => {
+                    const availableToAdd = scopedTeams.filter(
                       rt => !activeTournament.teams.some(t => t.id === rt.id)
                     );
                     return (
@@ -5530,7 +5592,7 @@ export const App: React.FC = () => {
                   })()}
 
                   {/* PANEL 1B: Editor Manual de Grupos (mover equipos entre grupos y regenerar fixture aleatorio) */}
-                  {isAdmin && fixtureEditMode === 'groups' && (() => {
+                  {canManageActiveTournament && fixtureEditMode === 'groups' && (() => {
                     const groupNames = sortGroupKeys(Object.keys(groupEditorDraft));
                     const assignedIds = new Set<string>();
                     groupNames.forEach((gName) => {
@@ -5792,7 +5854,7 @@ export const App: React.FC = () => {
                   })()}
 
                   {/* PANEL 2: Constructor Manual de Fixture */}
-                  {isAdmin && fixtureEditMode === 'manual' && (() => {
+                  {canManageActiveTournament && fixtureEditMode === 'manual' && (() => {
                     const existingGroups = Array.from(
                       new Set([
                         ...sortGroupKeys([
@@ -5988,7 +6050,7 @@ export const App: React.FC = () => {
                      <button onClick={() => setCurrentView('dashboard')} className="bg-slate-800/95 hover:bg-slate-700 text-white border border-sky-200/35 px-3 py-2 rounded-lg text-xs font-bold transition shrink-0 min-h-[40px]">← Volver</button>
                      <h2 className="text-3xl font-black text-white uppercase italic tracking-tighter">Top <span className="text-vnl-accent">Players</span></h2>
                  </div>
-                 {isAdmin && (
+                 {canManageActiveTournament && (
                      <button
                          type="button"
                          onClick={() => setShowResetStatsConfirm(true)}
@@ -6003,8 +6065,8 @@ export const App: React.FC = () => {
           </div>
       )}
 
-      {/* CONFIRM RESET STATS MODAL (ADMIN ONLY) */}
-      {showResetStatsConfirm && isAdmin && activeTournament && (
+      {/* CONFIRM RESET STATS MODAL (ADMIN / OWNER CLUB) */}
+      {showResetStatsConfirm && canManageActiveTournament && activeTournament && (
           <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-[90] backdrop-blur-sm p-4">
               <div className="bg-vnl-panel border border-red-400/40 rounded-2xl p-6 shadow-2xl w-full max-w-md space-y-4">
                   <div className="space-y-1">
@@ -6785,9 +6847,9 @@ export const App: React.FC = () => {
                               </div>
                             ))}
                           </div>
-                          {registeredTeams.filter(rt => !activeTournament.teams.some(t => t.id === rt.id)).length > 0 && (
+                          {scopedTeams.filter(rt => !activeTournament.teams.some(t => t.id === rt.id)).length > 0 && (
                             <div className="flex flex-wrap gap-1.5 pt-1.5 border-t border-white/10">
-                              {registeredTeams
+                              {scopedTeams
                                 .filter(rt => !activeTournament.teams.some(t => t.id === rt.id))
                                 .map(team => (
                                   <button
@@ -7401,7 +7463,7 @@ export const App: React.FC = () => {
                       <div>
                           <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Equipos Participantes ({selectedTeamIds.length})</label>
                           <div className="grid grid-cols-2 gap-2 max-h-40 overflow-y-auto p-2 bg-black/20 rounded border border-white/5">
-                              {registeredTeams.map(team => (
+                              {scopedTeams.map(team => (
                                   <button
                                       key={team.id}
                                       onClick={() => toggleTeamSelection(team.id)}
@@ -7412,7 +7474,7 @@ export const App: React.FC = () => {
                                   </button>
                               ))}
                           </div>
-                          {registeredTeams.length === 0 && <p className="text-xs text-red-400 mt-1">No hay equipos registrados.</p>}
+                          {scopedTeams.length === 0 && <p className="text-xs text-red-400 mt-1">No hay equipos registrados.</p>}
                       </div>
                       <button onClick={handleCreateTournament} disabled={loading} className="w-full bg-vnl-accent hover:bg-cyan-400 text-black font-black py-4 uppercase tracking-widest text-sm shadow-lg transition mt-4 flex items-center justify-center gap-2">
                           {loading ? 'Generando Fixture...' : 'Crear & Generar Fixture'}

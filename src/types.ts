@@ -85,6 +85,7 @@ export const isSemifinalOrFinalGroup = (groupName?: string): boolean => {
 
 export interface Team {
   id: string;
+  ownerId?: string; // ID of the CLUB (or ADMIN) that owns this team
   name: string;
   color: string;
   logoUrl?: string;
@@ -332,7 +333,7 @@ export interface RequestItem {
   status: 'pending' | 'approved' | 'rejected';
 }
 
-export type UserRole = 'ADMIN' | 'COACH_A' | 'COACH_B' | 'PLAYER' | 'VIEWER' | 'REFEREE' | 'MAIN_REFEREE';
+export type UserRole = 'ADMIN' | 'CLUB' | 'COACH_A' | 'COACH_B' | 'PLAYER' | 'VIEWER' | 'REFEREE' | 'MAIN_REFEREE';
 
 export interface User {
   id: string;
@@ -340,7 +341,9 @@ export interface User {
   password?: string; // For demo purposes only
   role: UserRole;
   createdBy?: string; // ID of the user who created this user (Hierarchy)
+  ownerId?: string; // Tenant ID: ID of the CLUB (Club o Empresa) owning this user
+  organizationName?: string; // Display name for CLUB / Empresa accounts
   linkedPlayerId?: string; // If the user is a player, this links to their player data
   linkedTeamId?: string; // If coach
-  allowedTournamentIds?: string[]; // Tournaments this coach is allowed to enter (admin-managed)
+  allowedTournamentIds?: string[]; // Tournaments this coach is allowed to enter (admin/club-managed)
 }

@@ -33,8 +33,9 @@ export const Login: React.FC<LoginProps> = ({ onLogin, users, isCloudConnected, 
 
   const handleLogin = (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanUsername = username.trim();
     const foundUser = users.find(
-      u => u.username === username && u.password === password && u.role !== 'VIEWER' && u.role !== 'PLAYER'
+      u => u.username.trim() === cleanUsername && u.password === password && u.role !== 'VIEWER' && u.role !== 'PLAYER'
     );
     if (foundUser) {
         onLogin(foundUser);
