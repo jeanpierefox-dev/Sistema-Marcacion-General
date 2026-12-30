@@ -348,7 +348,7 @@ type AppStateEvent = {
 };
 
 // --- AUTOMATIC BIDIRECTIONAL P2P WEBRTC MESH (WORKS ACROSS DEVICES/ORIGINS WITH 0 FIRESTORE QUOTA) ---
-const MESH_CORE_PATHS = ['liveMatch', 'users', 'teams', 'tournaments'] as const;
+const MESH_CORE_PATHS = ['liveMatch', 'users', 'teams', 'tournaments', 'siteSettings'] as const;
 const MESH_SLOT_COUNT = 6;
 const MESH_SHORT_PROJECT = String(firebaseConfig.projectId || 'vnl')
   .toLowerCase()

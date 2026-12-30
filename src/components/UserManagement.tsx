@@ -1,155 +1,471 @@
 
 import React, { useState } from 'react';
-import { User, UserRole, Team } from '../types';
+import { User, UserRole, Team, Tournament } from '../types';
+import { ImageSelectorModal } from './ImageSelectorModal';
 
 interface UserManagementProps {
   users: User[];
-  teams: Team[]; // Needed to link coaches to teams
+  teams: Team[];
+  tournaments: Tournament[];
   currentUser: User;
+  siteLogoUrl?: string;
+  onUpdateSiteLogo?: (url: string) => void;
+  siteBgUrl?: string;
+  onUpdateSiteBg?: (url: string) => void;
   onAddUser: (user: User) => void;
   onDeleteUser: (userId: string) => void;
   onUpdateUser: (user: User) => void;
-  onSystemReset?: () => void; // New prop for admin reset
+  onSystemReset?: () => void;
 }
 
-export const UserManagement: React.FC<UserManagementProps> = ({ users, teams, currentUser, onAddUser, onDeleteUser, onUpdateUser, onSystemReset }) => {
+const getRoleLabel = (role: UserRole): string => {
+  switch (role) {
+    case 'ADMIN':
+      return 'Administrador';
+    case 'MAIN_REFEREE':
+      return 'Árbitro General';
+    case 'REFEREE':
+      return 'Árbitro de Piso';
+    case 'COACH_A':
+    case 'COACH_B':
+      return 'Entrenador';
+    default:
+      return role;
+  }
+};
+
+export const UserManagement: React.FC<UserManagementProps> = ({
+  users,
+  teams,
+  tournaments,
+  currentUser,
+  siteLogoUrl,
+  onUpdateSiteLogo,
+  siteBgUrl,
+  onUpdateSiteBg,
+  onAddUser,
+  onDeleteUser,
+  onUpdateUser,
+  onSystemReset,
+}) => {
   const [newUser, setNewUser] = useState({
     username: '',
     password: '',
-    role: 'VIEWER' as UserRole,
+    role: 'COACH_A' as UserRole,
     linkedTeamId: '',
-    linkedPlayerId: ''
+    allowedTournamentIds: [] as string[],
   });
 
   const [passwordModalUser, setPasswordModalUser] = useState<User | null>(null);
   const [newPass, setNewPass] = useState('');
+  const [accessModalUser, setAccessModalUser] = useState<User | null>(null);
+  const [accessDraftIds, setAccessDraftIds] = useState<string[]>([]);
+  const [showSiteLogoModal, setShowSiteLogoModal] = useState(false);
+  const [bgUrlInput, setBgUrlInput] = useState('');
+  const [showBgUrlBox, setShowBgUrlBox] = useState(false);
+
+  const handleUploadCustomBg = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !onUpdateSiteBg) return;
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const rawData = reader.result as string;
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const MAX_W = 1280;
+        let width = img.width;
+        let height = img.height;
+        if (width > MAX_W) {
+          height = Math.round((height * MAX_W) / width);
+          width = MAX_W;
+        }
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, width, height);
+          const compressed = canvas.toDataURL('image/jpeg', 0.68);
+          onUpdateSiteBg(compressed);
+        } else {
+          onUpdateSiteBg(rawData);
+        }
+      };
+      img.onerror = () => onUpdateSiteBg(rawData);
+      img.src = rawData;
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
 
   const isSuperAdmin = currentUser.role === 'ADMIN';
 
-  // Filter users based on hierarchy
-  // Admin sees all. Coach sees users they created OR users linked to their team.
-  const visibleUsers = isSuperAdmin 
-    ? users 
-    : users.filter(u => u.createdBy === currentUser.id || (currentUser.linkedTeamId && u.linkedTeamId === currentUser.linkedTeamId && u.id !== currentUser.id));
+  if (!isSuperAdmin) {
+    return (
+      <div className="py-20 text-center text-slate-400 font-bold uppercase tracking-widest text-xs">
+        Solo el Administrador General puede gestionar usuarios y configuración.
+      </div>
+    );
+  }
+
+  // Hide removed roles (VIEWER / PLAYER)
+  const visibleUsers = users.filter((u) => u.role !== 'VIEWER' && u.role !== 'PLAYER');
+
+  const toggleNewUserTournament = (tournamentId: string) => {
+    setNewUser((prev) => {
+      const exists = prev.allowedTournamentIds.includes(tournamentId);
+      return {
+        ...prev,
+        allowedTournamentIds: exists
+          ? prev.allowedTournamentIds.filter((id) => id !== tournamentId)
+          : [...prev.allowedTournamentIds, tournamentId],
+      };
+    });
+  };
+
+  const toggleAccessDraftTournament = (tournamentId: string) => {
+    setAccessDraftIds((prev) =>
+      prev.includes(tournamentId) ? prev.filter((id) => id !== tournamentId) : [...prev, tournamentId]
+    );
+  };
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newUser.username || !newUser.password) return;
+    if (!newUser.username.trim() || !newUser.password.trim()) return;
 
     const user: User = {
       id: `u-${Date.now()}`,
-      username: newUser.username,
+      username: newUser.username.trim(),
       password: newUser.password,
       role: newUser.role,
       createdBy: currentUser.id,
     };
 
-    if (newUser.linkedTeamId) {
+    if (newUser.role === 'COACH_A' || newUser.role === 'COACH_B') {
+      if (newUser.linkedTeamId) {
         user.linkedTeamId = newUser.linkedTeamId;
-    }
-    if (newUser.linkedPlayerId) {
-        user.linkedPlayerId = newUser.linkedPlayerId;
-    }
-    
-    // Auto-link to coach's team if coach is creating
-    if (!isSuperAdmin && currentUser.linkedTeamId) {
-        user.linkedTeamId = currentUser.linkedTeamId;
+      }
+      user.allowedTournamentIds = [...newUser.allowedTournamentIds];
     }
 
     onAddUser(user);
-    setNewUser({ username: '', password: '', role: 'VIEWER', linkedTeamId: '', linkedPlayerId: '' });
+    setNewUser({
+      username: '',
+      password: '',
+      role: 'COACH_A',
+      linkedTeamId: '',
+      allowedTournamentIds: [],
+    });
   };
 
   const handleSavePassword = () => {
     if (passwordModalUser && newPass) {
-        onUpdateUser({ ...passwordModalUser, password: newPass });
-        setPasswordModalUser(null);
-        setNewPass('');
+      onUpdateUser({ ...passwordModalUser, password: newPass });
+      setPasswordModalUser(null);
+      setNewPass('');
     }
+  };
+
+  const handleOpenAccessModal = (user: User) => {
+    const existing = Array.isArray(user.allowedTournamentIds)
+      ? user.allowedTournamentIds
+      : tournaments
+          .filter((t) => (t.teams || []).some((tm) => tm.id === user.linkedTeamId))
+          .map((t) => t.id);
+    setAccessDraftIds(existing);
+    setAccessModalUser(user);
+  };
+
+  const handleSaveAccess = () => {
+    if (!accessModalUser) return;
+    onUpdateUser({
+      ...accessModalUser,
+      allowedTournamentIds: [...accessDraftIds],
+    });
+    setAccessModalUser(null);
   };
 
   return (
     <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4">
       <div className="flex justify-between items-end border-b border-white/10 pb-2">
-         <h2 className="text-3xl font-black text-white uppercase italic tracking-tighter">Gestión de <span className="text-vnl-accent">Usuarios</span></h2>
-         {!isSuperAdmin && <div className="text-xs text-slate-400 font-bold uppercase tracking-widest">Mis Usuarios</div>}
+        <h2 className="text-3xl font-black text-white uppercase italic tracking-tighter">
+          Panel <span className="text-vnl-accent">Administrador</span>
+        </h2>
       </div>
+
+      {/* ADMIN-ONLY: SITE LOGO & CUSTOM BACKGROUND CONFIGURATION */}
+      {(onUpdateSiteLogo || onUpdateSiteBg) && (
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+          {onUpdateSiteLogo && (
+            <div className="bg-corp-panel/85 backdrop-blur border border-sky-200/15 rounded-2xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-xl">
+              <div className="flex items-center gap-4 min-w-0">
+                <div className="w-16 h-16 rounded-xl bg-black/45 border border-white/15 flex items-center justify-center overflow-hidden p-1.5 shrink-0">
+                  {siteLogoUrl ? (
+                    <img src={siteLogoUrl} alt="Logo de la página" className="w-full h-full object-contain" />
+                  ) : (
+                    <span className="text-2xl">🏐</span>
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-black text-vnl-accent uppercase tracking-widest">
+                    Logo de la Página
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Solo el Administrador puede cambiar el logo principal del sistema.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
+                <button
+                  type="button"
+                  onClick={() => setShowSiteLogoModal(true)}
+                  className="flex-1 sm:flex-none px-4 py-2.5 rounded-xl bg-vnl-accent hover:bg-cyan-400 text-black font-black text-xs uppercase tracking-wider transition min-h-[42px]"
+                >
+                  {siteLogoUrl ? 'Cambiar' : 'Colocar Logo'}
+                </button>
+                {siteLogoUrl && (
+                  <button
+                    type="button"
+                    onClick={() => onUpdateSiteLogo('')}
+                    className="px-3.5 py-2.5 rounded-xl bg-red-500/15 hover:bg-red-500/30 border border-red-500/35 text-red-300 font-bold text-xs uppercase tracking-wider transition min-h-[42px]"
+                    title="Quitar logo personalizado"
+                  >
+                    Quitar
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {onUpdateSiteBg && (
+            <div className="bg-corp-panel/85 backdrop-blur border border-sky-200/15 rounded-2xl p-5 flex flex-col gap-3 shadow-xl">
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                <div className="flex items-center gap-4 min-w-0">
+                  <div className="w-20 h-14 rounded-xl border border-white/15 overflow-hidden shrink-0 relative bg-[#0a1b36]">
+                    {siteBgUrl ? (
+                      <>
+                        <img src={siteBgUrl} alt="Fondo actual" className="w-full h-full object-cover" />
+                        <div className="absolute inset-0 bg-[#0b2144]/55" />
+                      </>
+                    ) : (
+                      <div className="w-full h-full bg-gradient-to-br from-[#0d254a] via-[#0a1b36] to-[#071429] flex items-center justify-center text-[9px] font-black text-sky-300/70 uppercase text-center px-1">
+                        Azul Marino
+                      </div>
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-black text-vnl-accent uppercase tracking-widest">
+                      Fondo de la Página
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Solo el Administrador puede subir una imagen propia (con velo sutil azul marino).
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
+                  <label className="flex-1 sm:flex-none text-center px-3.5 py-2.5 rounded-xl bg-vnl-accent hover:bg-cyan-400 text-black font-black text-xs uppercase tracking-wider transition min-h-[42px] flex items-center justify-center cursor-pointer">
+                    Subir
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleUploadCustomBg}
+                      className="hidden"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setShowBgUrlBox((v) => !v)}
+                    className="px-3 py-2.5 rounded-xl bg-slate-700/90 hover:bg-slate-600 border border-sky-200/35 text-white font-bold text-xs uppercase tracking-wider transition min-h-[42px]"
+                  >
+                    URL
+                  </button>
+                  {siteBgUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onUpdateSiteBg('');
+                        setShowBgUrlBox(false);
+                      }}
+                      className="px-3 py-2.5 rounded-xl bg-red-500/15 hover:bg-red-500/30 border border-red-500/35 text-red-300 font-bold text-xs uppercase tracking-wider transition min-h-[42px]"
+                      title="Volver al fondo sutil azul marino"
+                    >
+                      Quitar
+                    </button>
+                  )}
+                </div>
+              </div>
+              {showBgUrlBox && (
+                <div className="flex gap-2 pt-1">
+                  <input
+                    type="url"
+                    value={bgUrlInput}
+                    onChange={(e) => setBgUrlInput(e.target.value)}
+                    placeholder="https://ejemplo.com/mi-fondo.jpg"
+                    className="flex-1 px-3 py-2 rounded-lg bg-black/40 border border-white/15 text-xs text-white focus:border-vnl-accent outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const clean = bgUrlInput.trim();
+                      if (clean) {
+                        onUpdateSiteBg(clean);
+                        setBgUrlInput('');
+                        setShowBgUrlBox(false);
+                      }
+                    }}
+                    className="px-4 py-2 rounded-lg bg-vnl-accent hover:bg-cyan-400 text-black font-black text-xs uppercase"
+                  >
+                    Aplicar
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
         {/* Create User Form */}
         <div className="lg:col-span-1 space-y-6">
-          <div className="bg-vnl-panel p-6 border border-white/10 relative overflow-hidden group">
-            <div className="absolute top-0 right-0 w-20 h-20 bg-vnl-accent/5 rounded-full blur-xl -mr-10 -mt-10 pointer-events-none"></div>
-            
-            <h3 className="font-bold text-sm text-vnl-accent uppercase tracking-widest mb-6">Crear Nuevo Usuario</h3>
+          <div className="bg-vnl-panel/90 backdrop-blur p-6 border border-white/10 rounded-2xl relative overflow-hidden group">
+            <div className="absolute top-0 right-0 w-20 h-20 bg-vnl-accent/5 rounded-full blur-xl -mr-10 -mt-10 pointer-events-none" />
+
+            <h3 className="font-bold text-sm text-vnl-accent uppercase tracking-widest mb-6">
+              Crear Nuevo Usuario
+            </h3>
             <form onSubmit={handleCreate} className="space-y-4 relative z-10">
               <div>
-                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Usuario</label>
-                <input 
-                  type="text" 
+                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Usuario</label>
+                <input
+                  type="text"
                   value={newUser.username}
-                  onChange={e => setNewUser({...newUser, username: e.target.value})}
-                  className="w-full p-3 bg-black/40 border border-white/10 rounded text-sm text-white font-bold focus:border-vnl-accent focus:ring-1 focus:ring-vnl-accent outline-none transition"
+                  onChange={(e) => setNewUser({ ...newUser, username: e.target.value })}
+                  className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:ring-1 focus:ring-vnl-accent outline-none transition"
                   placeholder="Nombre de usuario"
                   required
                 />
               </div>
               <div>
-                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Contraseña</label>
-                <input 
-                  type="text" 
+                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Contraseña</label>
+                <input
+                  type="text"
                   value={newUser.password}
-                  onChange={e => setNewUser({...newUser, password: e.target.value})}
-                  className="w-full p-3 bg-black/40 border border-white/10 rounded text-sm text-white font-bold focus:border-vnl-accent focus:ring-1 focus:ring-vnl-accent outline-none transition"
+                  onChange={(e) => setNewUser({ ...newUser, password: e.target.value })}
+                  className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:ring-1 focus:ring-vnl-accent outline-none transition"
                   placeholder="Contraseña"
                   required
                 />
               </div>
               <div>
-                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Rol</label>
-                <select 
+                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Rol</label>
+                <select
                   value={newUser.role}
-                  onChange={e => setNewUser({...newUser, role: e.target.value as UserRole})}
-                  className="w-full p-3 bg-black/40 border border-white/10 rounded text-sm text-white font-bold focus:border-vnl-accent focus:ring-1 focus:ring-vnl-accent outline-none transition appearance-none"
+                  onChange={(e) =>
+                    setNewUser({
+                      ...newUser,
+                      role: e.target.value as UserRole,
+                    })
+                  }
+                  className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:ring-1 focus:ring-vnl-accent outline-none transition appearance-none"
                 >
-                  <option value="VIEWER">Espectador / TV</option>
-                  
-                  {isSuperAdmin ? (
-                      <>
-                        <option value="ADMIN">Administrador</option>
-                        <option value="MAIN_REFEREE">Árbitro General (Control)</option>
-                        <option value="REFEREE">Árbitro de Piso (Rotaciones)</option>
-                        <option value="COACH_A">Entrenador (Coach)</option>
-                        <option value="PLAYER">Jugador</option>
-                      </>
-                  ) : (
-                      // Coach can only create players or viewers
-                      <option value="PLAYER">Jugador</option>
-                  )}
+                  <option value="COACH_A">Entrenador (Coach)</option>
+                  <option value="MAIN_REFEREE">Árbitro General (Control)</option>
+                  <option value="REFEREE">Árbitro de Piso (Rotaciones)</option>
+                  <option value="ADMIN">Administrador</option>
                 </select>
               </div>
 
-              {/* Conditional Linking based on Role */}
-              {isSuperAdmin && (newUser.role === 'COACH_A' || newUser.role === 'COACH_B') && (
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Vincular a Equipo</label>
-                  <select 
-                    value={newUser.linkedTeamId}
-                    onChange={e => setNewUser({...newUser, linkedTeamId: e.target.value})}
-                    className="w-full p-3 bg-black/40 border border-white/10 rounded text-sm text-white font-bold focus:border-vnl-accent focus:ring-1 focus:ring-vnl-accent outline-none transition appearance-none"
-                    required
-                  >
-                    <option value="">Seleccionar Equipo...</option>
-                    {teams.map(t => (
-                      <option key={t.id} value={t.id}>{t.name}</option>
-                    ))}
-                  </select>
-                </div>
+              {/* Conditional Linking based on Coach Role */}
+              {(newUser.role === 'COACH_A' || newUser.role === 'COACH_B') && (
+                <>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">
+                      Vincular a Equipo
+                    </label>
+                    <select
+                      value={newUser.linkedTeamId}
+                      onChange={(e) => setNewUser({ ...newUser, linkedTeamId: e.target.value })}
+                      className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:ring-1 focus:ring-vnl-accent outline-none transition appearance-none"
+                      required
+                    >
+                      <option value="">Seleccionar Equipo...</option>
+                      {teams.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="block text-[10px] font-bold text-slate-400 uppercase">
+                        Torneos Permitidos ({newUser.allowedTournamentIds.length})
+                      </label>
+                      {tournaments.length > 0 && (
+                        <div className="flex gap-2 text-[9px] font-black uppercase">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setNewUser((prev) => ({
+                                ...prev,
+                                allowedTournamentIds: tournaments.map((t) => t.id),
+                              }))
+                            }
+                            className="text-cyan-300 hover:text-white"
+                          >
+                            Todos
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setNewUser((prev) => ({ ...prev, allowedTournamentIds: [] }))
+                            }
+                            className="text-slate-400 hover:text-white"
+                          >
+                            Ninguno
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    <div className="bg-black/40 border border-white/10 rounded-lg p-2.5 space-y-1.5 max-h-40 overflow-y-auto">
+                      {tournaments.map((t) => {
+                        const checked = newUser.allowedTournamentIds.includes(t.id);
+                        return (
+                          <label
+                            key={t.id}
+                            className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg border cursor-pointer transition text-xs font-bold ${
+                              checked
+                                ? 'bg-cyan-500/15 border-cyan-400/45 text-white'
+                                : 'bg-white/[0.02] border-white/5 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleNewUserTournament(t.id)}
+                              className="accent-cyan-400 w-4 h-4 shrink-0"
+                            />
+                            {t.logoUrl && (
+                              <img src={t.logoUrl} alt="" className="w-5 h-5 object-contain shrink-0" />
+                            )}
+                            <span className="truncate">{t.name}</span>
+                          </label>
+                        );
+                      })}
+                      {tournaments.length === 0 && (
+                        <p className="text-[10px] text-slate-500 text-center py-2 font-bold uppercase">
+                          Aún no hay torneos creados
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                </>
               )}
-              
-              <button 
+
+              <button
                 type="submit"
-                className="w-full bg-vnl-accent hover:bg-cyan-400 text-black font-black py-3 uppercase tracking-widest text-xs shadow-[0_0_15px_rgba(6,182,212,0.3)] transition transform hover:scale-[1.02]"
+                className="w-full bg-vnl-accent hover:bg-cyan-400 text-black font-black py-3 rounded-lg uppercase tracking-widest text-xs shadow-[0_0_15px_rgba(6,182,212,0.3)] transition transform hover:scale-[1.02]"
               >
                 Crear Usuario
               </button>
@@ -157,101 +473,282 @@ export const UserManagement: React.FC<UserManagementProps> = ({ users, teams, cu
           </div>
 
           {/* DANGER ZONE - ADMIN ONLY */}
-          {isSuperAdmin && onSystemReset && (
-             <div className="bg-red-900/10 p-6 border border-red-500/30 relative overflow-hidden">
-                <h3 className="font-black text-xs text-red-500 uppercase tracking-widest mb-2">Zona de Peligro</h3>
-                <p className="text-[10px] text-red-400 mb-4 font-bold">Esta acción borrará todos los datos de la nube (Torneos, Equipos, Partidos) y restablecerá el sistema.</p>
-                <button 
-                  onClick={onSystemReset}
-                  className="w-full bg-red-600/80 hover:bg-red-600 text-white font-black py-3 uppercase tracking-widest text-xs shadow-lg transition flex items-center justify-center gap-2"
-                >
-                  ⚠️ Factory Reset
-                </button>
-             </div>
+          {onSystemReset && (
+            <div className="bg-red-900/10 p-6 border border-red-500/30 rounded-2xl relative overflow-hidden">
+              <h3 className="font-black text-xs text-red-500 uppercase tracking-widest mb-2">
+                Zona de Peligro
+              </h3>
+              <p className="text-[10px] text-red-400 mb-4 font-bold">
+                Esta acción borrará todos los datos de la nube (Torneos, Equipos, Partidos) y restablecerá el sistema.
+              </p>
+              <button
+                onClick={onSystemReset}
+                className="w-full bg-red-600/80 hover:bg-red-600 text-white font-black py-3 rounded-lg uppercase tracking-widest text-xs shadow-lg transition flex items-center justify-center gap-2"
+              >
+                ⚠️ Factory Reset
+              </button>
+            </div>
           )}
         </div>
 
         {/* User List */}
         <div className="lg:col-span-2">
-           <div className="bg-vnl-panel border border-white/10 overflow-hidden relative">
-             <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-blue-600 to-vnl-accent"></div>
-             
-             <table className="w-full text-sm text-left">
-               <thead className="bg-black/40 text-slate-400 uppercase font-bold text-[10px] tracking-widest border-b border-white/10">
-                 <tr>
-                   <th className="px-6 py-4">Usuario</th>
-                   <th className="px-6 py-4">Rol</th>
-                   <th className="px-6 py-4">Creado Por</th>
-                   <th className="px-6 py-4 text-right">Acciones</th>
-                 </tr>
-               </thead>
-               <tbody className="divide-y divide-white/5">
-                 {visibleUsers.map(user => {
-                   const creator = users.find(u => u.id === user.createdBy);
-                   return (
-                     <tr key={user.id} className="hover:bg-white/5 transition duration-150">
-                       <td className="px-6 py-4 font-bold text-white">{user.username}</td>
-                       <td className="px-6 py-4">
-                         <span className={`px-2 py-1 text-[9px] font-black uppercase tracking-wider border 
-                           ${user.role === 'ADMIN' ? 'bg-purple-900/30 text-purple-400 border-purple-500/30' : 
-                             user.role === 'VIEWER' ? 'bg-slate-800 text-slate-400 border-slate-600' :
-                             user.role === 'REFEREE' ? 'bg-yellow-900/30 text-yellow-400 border-yellow-500/30' : 
-                             'bg-blue-900/30 text-blue-400 border-blue-500/30'}`}>
-                           {user.role}
-                         </span>
-                       </td>
-                       <td className="px-6 py-4 text-slate-500 text-xs font-mono">
-                         {creator ? creator.username : 'SYSTEM'}
-                       </td>
-                       <td className="px-6 py-4 text-right">
-                         <div className="flex justify-end gap-3">
-                            <button 
-                                onClick={() => { setPasswordModalUser(user); setNewPass(''); }}
-                                className="text-vnl-accent hover:text-white font-bold text-xs uppercase"
-                                title="Cambiar Contraseña"
+          <div className="bg-vnl-panel/90 backdrop-blur border border-white/10 rounded-2xl overflow-hidden relative">
+            <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-blue-600 to-vnl-accent" />
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm text-left">
+                <thead className="bg-black/40 text-slate-400 uppercase font-bold text-[10px] tracking-widest border-b border-white/10">
+                  <tr>
+                    <th className="px-5 py-4">Usuario</th>
+                    <th className="px-5 py-4">Rol y Acceso</th>
+                    <th className="px-5 py-4">Creado Por</th>
+                    <th className="px-5 py-4 text-right">Acciones</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/5">
+                  {visibleUsers.map((user) => {
+                    const creator = users.find((u) => u.id === user.createdBy);
+                    const isCoachUser = user.role === 'COACH_A' || user.role === 'COACH_B';
+                    const allowedNames = isCoachUser
+                      ? Array.isArray(user.allowedTournamentIds)
+                        ? user.allowedTournamentIds
+                            .map((id) => tournaments.find((t) => t.id === id)?.name)
+                            .filter((n): n is string => Boolean(n))
+                        : null
+                      : null;
+
+                    return (
+                      <tr key={user.id} className="hover:bg-white/5 transition duration-150">
+                        <td className="px-5 py-4 font-bold text-white">{user.username}</td>
+                        <td className="px-5 py-4">
+                          <div className="flex flex-col items-start gap-1">
+                            <span
+                              className={`px-2 py-0.5 text-[9px] font-black uppercase tracking-wider border rounded ${
+                                user.role === 'ADMIN'
+                                  ? 'bg-purple-900/30 text-purple-300 border-purple-500/30'
+                                  : user.role === 'REFEREE'
+                                    ? 'bg-yellow-900/30 text-yellow-300 border-yellow-500/30'
+                                    : user.role === 'MAIN_REFEREE'
+                                      ? 'bg-emerald-900/30 text-emerald-300 border-emerald-500/30'
+                                      : 'bg-blue-900/30 text-blue-300 border-blue-500/30'
+                              }`}
                             >
-                                Pass
+                              {getRoleLabel(user.role)}
+                            </span>
+                            {user.linkedTeamId &&
+                              (() => {
+                                const linkedTeam = teams.find((t) => t.id === user.linkedTeamId);
+                                return linkedTeam ? (
+                                  <span className="text-[10px] font-bold text-cyan-300 truncate max-w-[180px]">
+                                    ★ {linkedTeam.name}
+                                  </span>
+                                ) : null;
+                              })()}
+                            {isCoachUser && (
+                              <div className="flex flex-wrap gap-1 mt-0.5 max-w-[240px]">
+                                {allowedNames === null ? (
+                                  <span className="text-[9px] font-bold text-slate-400">
+                                    Por equipo asignado
+                                  </span>
+                                ) : allowedNames.length === 0 ? (
+                                  <span className="text-[9px] font-bold text-amber-300 bg-amber-500/10 border border-amber-400/25 px-1.5 py-0.5 rounded">
+                                    Sin torneos asignados
+                                  </span>
+                                ) : (
+                                  allowedNames.map((name) => (
+                                    <span
+                                      key={name}
+                                      className="text-[9px] font-bold text-emerald-200 bg-emerald-500/15 border border-emerald-400/30 px-1.5 py-0.5 rounded truncate max-w-[150px]"
+                                    >
+                                      {name}
+                                    </span>
+                                  ))
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-5 py-4 text-slate-500 text-xs font-mono">
+                          {creator ? creator.username : 'SYSTEM'}
+                        </td>
+                        <td className="px-5 py-4 text-right">
+                          <div className="flex justify-end items-center gap-3">
+                            {isCoachUser && (
+                              <button
+                                onClick={() => handleOpenAccessModal(user)}
+                                className="text-emerald-300 hover:text-white font-bold text-xs uppercase"
+                                title="Asignar torneos permitidos"
+                              >
+                                Torneos
+                              </button>
+                            )}
+                            <button
+                              onClick={() => {
+                                setPasswordModalUser(user);
+                                setNewPass('');
+                              }}
+                              className="text-vnl-accent hover:text-white font-bold text-xs uppercase"
+                              title="Cambiar Contraseña"
+                            >
+                              Pass
                             </button>
-                             {user.username !== 'admin' && (
-                               <button 
-                                 onClick={() => onDeleteUser(user.id)}
-                                 className="text-red-500 hover:text-red-400 font-bold text-xs uppercase"
-                               >
-                                 Del
-                               </button>
-                             )}
-                         </div>
-                       </td>
-                     </tr>
-                   );
-                 })}
-               </tbody>
-             </table>
-             {visibleUsers.length === 0 && <div className="p-8 text-center text-slate-500 font-bold uppercase tracking-widest text-xs">No hay usuarios registrados</div>}
-           </div>
+                            {user.username !== 'admin' && (
+                              <button
+                                onClick={() => onDeleteUser(user.id)}
+                                className="text-red-500 hover:text-red-400 font-bold text-xs uppercase"
+                              >
+                                Del
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {visibleUsers.length === 0 && (
+              <div className="p-8 text-center text-slate-500 font-bold uppercase tracking-widest text-xs">
+                No hay usuarios registrados
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
+      {/* SITE LOGO PICKER MODAL */}
+      {onUpdateSiteLogo && (
+        <ImageSelectorModal
+          isOpen={showSiteLogoModal}
+          title="Logo Principal de la Página"
+          currentImage={siteLogoUrl}
+          targetType="general"
+          onSelectImage={(url) => {
+            onUpdateSiteLogo(url);
+            setShowSiteLogoModal(false);
+          }}
+          onClose={() => setShowSiteLogoModal(false)}
+        />
+      )}
+
+      {/* ASSIGN TOURNAMENTS MODAL FOR COACH */}
+      {accessModalUser && (
+        <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-50 backdrop-blur-sm p-4">
+          <div className="bg-vnl-panel border border-white/20 rounded-2xl p-6 shadow-2xl w-full max-w-md space-y-4">
+            <div>
+              <h3 className="font-black text-white text-lg uppercase italic">
+                Torneos Permitidos
+              </h3>
+              <p className="text-xs text-slate-400 font-bold mt-0.5">
+                Entrenador: <span className="text-vnl-accent">{accessModalUser.username}</span>
+              </p>
+            </div>
+
+            <div className="flex justify-end gap-3 text-[10px] font-black uppercase">
+              <button
+                type="button"
+                onClick={() => setAccessDraftIds(tournaments.map((t) => t.id))}
+                className="text-cyan-300 hover:text-white"
+              >
+                Marcar todos
+              </button>
+              <button
+                type="button"
+                onClick={() => setAccessDraftIds([])}
+                className="text-slate-400 hover:text-white"
+              >
+                Quitar todos
+              </button>
+            </div>
+
+            <div className="bg-black/40 border border-white/10 rounded-xl p-3 space-y-2 max-h-64 overflow-y-auto">
+              {tournaments.map((t) => {
+                const checked = accessDraftIds.includes(t.id);
+                return (
+                  <label
+                    key={t.id}
+                    className={`flex items-center gap-3 px-3 py-2.5 rounded-lg border cursor-pointer transition text-xs font-bold ${
+                      checked
+                        ? 'bg-emerald-500/15 border-emerald-400/45 text-white'
+                        : 'bg-white/[0.02] border-white/5 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleAccessDraftTournament(t.id)}
+                      className="accent-emerald-400 w-4 h-4 shrink-0"
+                    />
+                    {t.logoUrl && (
+                      <img src={t.logoUrl} alt="" className="w-6 h-6 object-contain shrink-0" />
+                    )}
+                    <span className="truncate">{t.name}</span>
+                  </label>
+                );
+              })}
+              {tournaments.length === 0 && (
+                <p className="text-xs text-slate-500 text-center py-4 font-bold uppercase">
+                  No hay torneos disponibles
+                </p>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setAccessModalUser(null)}
+                className="px-4 py-2 text-slate-400 hover:text-white font-bold uppercase text-xs transition"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveAccess}
+                className="px-6 py-2 bg-vnl-accent text-black font-black rounded-lg uppercase text-xs hover:bg-cyan-400 transition"
+              >
+                Guardar Acceso
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* CHANGE PASSWORD MODAL */}
       {passwordModalUser && (
-        <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-50 backdrop-blur-sm">
-            <div className="bg-vnl-panel border border-white/20 p-6 shadow-2xl w-80">
-                <h3 className="font-black text-white text-lg mb-4 uppercase italic">Cambiar Contraseña</h3>
-                <p className="text-xs text-slate-400 mb-6 font-bold">Usuario: <span className="text-vnl-accent">{passwordModalUser.username}</span></p>
-                <div className="mb-6">
-                    <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Nueva Contraseña</label>
-                    <input 
-                        type="text" 
-                        value={newPass}
-                        onChange={(e) => setNewPass(e.target.value)}
-                        className="w-full p-3 bg-black/40 border border-white/10 rounded text-sm text-white font-bold focus:border-vnl-accent focus:outline-none"
-                    />
-                </div>
-                <div className="flex justify-end gap-3">
-                    <button onClick={() => setPasswordModalUser(null)} className="px-4 py-2 text-slate-400 hover:text-white font-bold uppercase text-xs transition">Cancelar</button>
-                    <button onClick={handleSavePassword} className="px-6 py-2 bg-vnl-accent text-black font-black uppercase text-xs hover:bg-cyan-400 transition">Guardar</button>
-                </div>
+        <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-50 backdrop-blur-sm p-4">
+          <div className="bg-vnl-panel border border-white/20 rounded-2xl p-6 shadow-2xl w-80">
+            <h3 className="font-black text-white text-lg mb-4 uppercase italic">Cambiar Contraseña</h3>
+            <p className="text-xs text-slate-400 mb-6 font-bold">
+              Usuario: <span className="text-vnl-accent">{passwordModalUser.username}</span>
+            </p>
+            <div className="mb-6">
+              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                Nueva Contraseña
+              </label>
+              <input
+                type="text"
+                value={newPass}
+                onChange={(e) => setNewPass(e.target.value)}
+                className="w-full p-3 bg-black/40 border border-white/10 rounded-lg text-sm text-white font-bold focus:border-vnl-accent focus:outline-none"
+              />
             </div>
+            <div className="flex justify-end gap-3">
+              <button
+                onClick={() => setPasswordModalUser(null)}
+                className="px-4 py-2 text-slate-400 hover:text-white font-bold uppercase text-xs transition"
+              >
+                Cancelar
+              </button>
+              <button
+                onClick={handleSavePassword}
+                className="px-6 py-2 bg-vnl-accent text-black font-black rounded-lg uppercase text-xs hover:bg-cyan-400 transition"
+              >
+                Guardar
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

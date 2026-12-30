@@ -11,15 +11,19 @@ import {
 interface ProfileEditorProps {
   player: Player;
   currentUser: User;
+  canEditOverride?: boolean;
   onSave: (updatedPlayer: Player) => void;
   onClose: () => void;
 }
 
 const DEFAULT_AVATAR = PLAYER_AVATAR_PRESETS[0].url;
 
-export const ProfileEditor: React.FC<ProfileEditorProps> = ({ player, currentUser, onSave, onClose }) => {
-  // Allow ADMIN to edit, or the player themselves
-  const canEdit = currentUser.role === 'ADMIN' || currentUser.linkedPlayerId === player.id;
+export const ProfileEditor: React.FC<ProfileEditorProps> = ({ player, currentUser, canEditOverride, onSave, onClose }) => {
+  // Allow ADMIN to edit, the player themselves, or the coach of the player's team
+  const canEdit =
+    canEditOverride !== undefined
+      ? canEditOverride
+      : currentUser.role === 'ADMIN' || currentUser.linkedPlayerId === player.id;
   
   const [formData, setFormData] = useState<PlayerProfileDetails>(player.profile || {
     bio: '',
@@ -317,7 +321,9 @@ export const ProfileEditor: React.FC<ProfileEditorProps> = ({ player, currentUse
                           onChange={(e) => setRole(e.target.value as PlayerRole)}
                           className="w-full p-3 bg-black/50 border border-white/15 rounded-xl text-white font-bold text-sm focus:border-vnl-accent outline-none"
                         >
-                          {Object.values(PlayerRole).map((r) => (
+                          {Object.values(PlayerRole)
+                            .filter((r) => r !== PlayerRole.DefensiveSpecialist || role === PlayerRole.DefensiveSpecialist)
+                            .map((r) => (
                             <option key={r} value={r} className="bg-slate-900 text-white">{r}</option>
                           ))}
                         </select>

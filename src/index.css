@@ -1,35 +1,71 @@
 @import "tailwindcss";
 
 @theme {
-  --color-corp-bg: #0d1b2a;
-  --color-corp-panel: #1b263b;
-  --color-corp-accent: #3b82f6;
-  --color-corp-accent-hover: #2563eb;
-  --color-corp-secondary: #64748b;
+  --color-corp-bg: #0e2c5c;
+  --color-corp-panel: #0a1526;
+  --color-corp-accent: #38bdf8;
+  --color-corp-accent-hover: #0ea5e9;
+  --color-corp-secondary: #8ea6cc;
   --color-court-main: #fb923c;
-  --color-court-out: #3b82f6;
-  --color-vnl-dark: #0b1120;
-  --color-vnl-panel: #151e32;
-  --color-vnl-accent: #3b82f6;
+  --color-court-out: #2563eb;
+  --color-vnl-dark: #081833;
+  --color-vnl-panel: #0a1526;
+  --color-vnl-accent: #38bdf8;
 }
 
-/* Scrollbar personalizado corporativo */
+/* Scrollbar personalizado azul */
 ::-webkit-scrollbar {
   width: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #0d1b2a;
+  background: #081833;
 }
 ::-webkit-scrollbar-thumb {
-  background: #334155;
+  background: #254f8c;
   border-radius: 10px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #475569;
+  background: #38bdf8;
 }
 
 body {
-  background-color: #0d1b2a;
+  background-color: #0e2c5c;
+}
+
+/* Contrasting bottom-to-top blue gradient background (Inicio, Torneos, Equipos; never applied to vMix alpha overlays) */
+.voley-app-bg {
+  background-color: #0e2c5c;
+  background-image: linear-gradient(to top, #081833 0%, #0e2c5c 50%, #174080 100%);
+  background-attachment: fixed;
+}
+
+/* Subtle navy blue (azul marino) volleyball court background for other views */
+.voley-court-bg {
+  background-color: #0a1b36;
+  background-image:
+    radial-gradient(ellipse 68% 48% at 18% 0%, rgba(56, 189, 248, 0.12) 0%, transparent 66%),
+    radial-gradient(ellipse 58% 48% at 88% 12%, rgba(37, 99, 235, 0.15) 0%, transparent 68%),
+    radial-gradient(ellipse 75% 42% at 50% 106%, rgba(15, 52, 108, 0.36) 0%, transparent 66%),
+    linear-gradient(175deg, #0b1f3f 0%, #0d254a 45%, #091a34 78%, #071429 100%);
+}
+
+.voley-broadcast-grid {
+  background-image:
+    radial-gradient(circle at 1px 1px, rgba(191, 219, 254, 0.06) 1px, transparent 0),
+    repeating-linear-gradient(
+      -35deg,
+      rgba(96, 165, 250, 0.016) 0px,
+      rgba(96, 165, 250, 0.016) 1px,
+      transparent 1px,
+      transparent 30px
+    );
+  background-size: 30px 30px, 100% 100%;
+  -webkit-mask-image: radial-gradient(ellipse 92% 84% at 50% 40%, rgba(0, 0, 0, 0.78) 0%, transparent 94%);
+  mask-image: radial-gradient(ellipse 92% 84% at 50% 40%, rgba(0, 0, 0, 0.78) 0%, transparent 94%);
+}
+
+.voley-vignette {
+  background: radial-gradient(ellipse 108% 96% at 50% 46%, transparent 50%, rgba(4, 12, 26, 0.56) 100%);
 }
 
 /* True alpha transparency mode for vMix / OBS Web Browser overlays */

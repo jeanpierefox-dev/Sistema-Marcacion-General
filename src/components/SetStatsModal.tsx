@@ -20,8 +20,10 @@ export const SetStatsModal: React.FC<SetStatsModalProps> = ({ setNumber, setData
   const calculateStats = (teamId: string, opponentId: string, history: PointLog[]) => {
       if (!history) return { total: 0, attack: 0, block: 0, ace: 0, opponentErrors: 0, errorsMade: 0, yellow: 0, red: 0 };
 
-      // Points scored BY this team (Attack, Block, Ace)
-      const ownPoints = history.filter(h => h.teamId === teamId && h.type !== 'opponent_error' && h.type !== 'yellow_card' && h.type !== 'red_card');
+      // Points scored BY this team (Attack, Block, Ace only - excludes special non-scoreboard plays)
+      const ownPoints = history.filter(
+        h => h.teamId === teamId && (h.type === 'attack' || h.type === 'block' || h.type === 'ace')
+      );
       const attack = ownPoints.filter(h => h.type === 'attack').length;
       const block = ownPoints.filter(h => h.type === 'block').length;
       const ace = ownPoints.filter(h => h.type === 'ace').length;

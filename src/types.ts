@@ -48,7 +48,40 @@ export interface PlayerStats {
   mvps: number;
   yellowCards: number; // Added
   redCards: number;    // Added
+  setterPlays?: number;      // Armado / jugada especial del armador (no suma marcador)
+  liberoReceptions?: number; // Recepción buena del libero (no suma marcador)
+  liberoDigs?: number;       // Defensa buena del libero (no suma marcador)
 }
+
+export const MVP_AWARD_BONUS = 5;
+
+export const createEmptyPlayerStats = (): PlayerStats => ({
+  points: 0,
+  aces: 0,
+  blocks: 0,
+  errors: 0,
+  matchesPlayed: 0,
+  mvps: 0,
+  yellowCards: 0,
+  redCards: 0,
+  setterPlays: 0,
+  liberoReceptions: 0,
+  liberoDigs: 0,
+});
+
+export const isSemifinalOrFinalGroup = (groupName?: string): boolean => {
+  const n = (groupName || '').toLowerCase();
+  if (!n) return false;
+  if (n.includes('cuarto') || n.includes('octavo') || n === 'qf' || n === 'r16') return false;
+  return (
+    n.includes('semifinal') ||
+    n.includes('semi') ||
+    n === 'sf' ||
+    n.includes('tercer') ||
+    n.includes('3er') ||
+    n.includes('final')
+  );
+};
 
 export interface Team {
   id: string;
@@ -66,10 +99,21 @@ export interface MatchSet {
   durationMinutes: number;
 }
 
+export type PointLogType =
+  | 'attack'
+  | 'block'
+  | 'ace'
+  | 'opponent_error'
+  | 'yellow_card'
+  | 'red_card'
+  | 'setter_play'
+  | 'libero_reception'
+  | 'libero_dig';
+
 export interface PointLog {
   teamId: string;
   playerId?: string;
-  type: 'attack' | 'block' | 'ace' | 'opponent_error' | 'yellow_card' | 'red_card';
+  type: PointLogType;
   scoreSnapshot: string; // "24-23"
 }
 
@@ -93,6 +137,8 @@ export interface Tournament {
   includeThirdPlace?: boolean;
   matchDays?: string[];
   groupCount?: number | null;
+  semifinalPlayerStats?: Record<string, PlayerStats>;
+  semifinalTeamIds?: string[];
 }
 
 export interface MatchFixture {
@@ -296,4 +342,5 @@ export interface User {
   createdBy?: string; // ID of the user who created this user (Hierarchy)
   linkedPlayerId?: string; // If the user is a player, this links to their player data
   linkedTeamId?: string; // If coach
+  allowedTournamentIds?: string[]; // Tournaments this coach is allowed to enter (admin-managed)
 }

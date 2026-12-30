@@ -17,6 +17,9 @@ export interface TeamStandingRow {
   pointsLost: number;
 }
 
+export const sortGroupKeys = (keys: string[]): string[] =>
+  [...keys].sort((a, b) => a.localeCompare(b, 'es', { numeric: true, sensitivity: 'base' }));
+
 export const computeStandings = (
   tournament: Tournament,
   groupName: string,
@@ -181,7 +184,7 @@ export const StandingsTable: React.FC<StandingsTableProps> = ({ tournament }) =>
     );
   };
 
-  const groupKeys = Object.keys(tournament.groups || {});
+  const groupKeys = sortGroupKeys(Object.keys(tournament.groups || {}));
 
   if (groupKeys.length > 0) {
     return <div>{groupKeys.map((key) => renderTable(key, tournament.groups[key]))}</div>;

@@ -1,12 +1,12 @@
 
 import React from 'react';
-import { Player, UserRole } from '../types';
+import { Player, PlayerRole, PointLogType, UserRole } from '../types';
 import { Court } from './Court';
 
 interface ScoreControlProps {
   role: UserRole;
   linkedTeamId?: string;
-  onPoint: (teamId: string, type: 'attack' | 'block' | 'ace' | 'opponent_error' | 'yellow_card' | 'red_card', playerId?: string) => void;
+  onPoint: (teamId: string, type: PointLogType, playerId?: string) => void;
   onSubtractPoint?: (teamId: string) => void; 
   onRequestTimeout: (teamId: string) => void;
   onRequestSub: (teamId: string) => void;
@@ -48,7 +48,57 @@ export const ScoreControl: React.FC<ScoreControlProps> = ({
   const isReferee = role === 'REFEREE';
   const isTeamCoach = (role === 'COACH_A' || role === 'COACH_B') && linkedTeamId === teamId; 
   
-  const [selectedAction, setSelectedAction] = React.useState<'attack' | 'block' | 'ace' | 'opponent_error' | 'yellow_card' | 'red_card' | null>(null);
+  const [selectedAction, setSelectedAction] = React.useState<PointLogType | null>(null);
+  const [specialFeedback, setSpecialFeedback] = React.useState<string | null>(null);
+  const feedbackTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+    };
+  }, []);
+
+  const isLiberoPlayer = (p: Player) =>
+    p.role === PlayerRole.Libero || (p.role || '').toLowerCase().includes('libero');
+  const isSetterPlayer = (p: Player) =>
+    p.role === PlayerRole.Setter || (p.role || '').toLowerCase().includes('armador');
+
+  const getPickerPlayers = (): Player[] => {
+    if (!selectedAction) return players;
+    if (selectedAction === 'setter_play') {
+      const setters = players.filter(isSetterPlayer);
+      return setters.length > 0 ? setters : players;
+    }
+    if (selectedAction === 'libero_reception' || selectedAction === 'libero_dig') {
+      const liberos = players.filter(isLiberoPlayer);
+      return liberos.length > 0 ? liberos : players;
+    }
+    if (selectedAction === 'attack' || selectedAction === 'block' || selectedAction === 'ace') {
+      const nonLiberos = players.filter((p) => !isLiberoPlayer(p));
+      return nonLiberos.length > 0 ? nonLiberos : players;
+    }
+    return players;
+  };
+
+  const getActionLabel = (action: PointLogType): string => {
+    switch (action) {
+      case 'attack': return 'Ataque (+1 marcador)';
+      case 'block': return 'Bloqueo (+1 marcador · incluye Armador)';
+      case 'ace': return 'Saque Ace (+1 marcador · incluye Armador)';
+      case 'yellow_card': return 'Tarjeta Amarilla';
+      case 'red_card': return 'Tarjeta Roja (+1 rival)';
+      case 'setter_play': return 'Especial Armador · No suma marcador';
+      case 'libero_reception': return 'Recepción Buena (Líbero) · No suma marcador';
+      case 'libero_dig': return 'Defensa Buena (Líbero) · No suma marcador';
+      default: return 'Seleccionar Jugador';
+    }
+  };
+
+  const triggerSpecialFeedback = (msg: string) => {
+    setSpecialFeedback(msg);
+    if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+    feedbackTimerRef.current = setTimeout(() => setSpecialFeedback(null), 2200);
+  };
 
   if (!isAdmin && !isTeamCoach && !isReferee) return null;
 
@@ -242,8 +292,72 @@ export const ScoreControl: React.FC<ScoreControlProps> = ({
              </button>
           </div>
 
+          {/* Special Libero & Armador Section (Does NOT increment scoreboard) */}
+          <div className="border-t border-white/10 pt-2.5 md:pt-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-black uppercase tracking-widest text-cyan-300">
+                ★ Conteo Especial (No suma marcador)
+              </span>
+              <span className="text-[9px] text-slate-400 font-bold">
+                Blq/Ace de Armador sí suman arriba
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-1.5 md:gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedAction(selectedAction === 'setter_play' ? null : 'setter_play')}
+                disabled={disabled}
+                className={`min-h-[44px] px-2 py-2 rounded-lg text-[10px] font-black uppercase tracking-wider border transition flex flex-col items-center justify-center leading-tight ${
+                  selectedAction === 'setter_play'
+                    ? 'bg-cyan-400 text-slate-950 border-cyan-200 shadow-md'
+                    : 'bg-cyan-500/15 hover:bg-cyan-500/30 text-cyan-200 border-cyan-400/40'
+                }`}
+                title="Jugada especial / armado bueno del Armador (no suma en el marcador)"
+              >
+                <span className="text-sm leading-none mb-0.5">🙌</span>
+                <span>Armador</span>
+                <span className="text-[8px] opacity-80 font-bold">Especial</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedAction(selectedAction === 'libero_reception' ? null : 'libero_reception')}
+                disabled={disabled}
+                className={`min-h-[44px] px-2 py-2 rounded-lg text-[10px] font-black uppercase tracking-wider border transition flex flex-col items-center justify-center leading-tight ${
+                  selectedAction === 'libero_reception'
+                    ? 'bg-amber-400 text-slate-950 border-amber-200 shadow-md'
+                    : 'bg-amber-500/15 hover:bg-amber-500/30 text-amber-200 border-amber-400/40'
+                }`}
+                title="Recepción buena del Líbero (no suma en el marcador)"
+              >
+                <span className="text-sm leading-none mb-0.5">🎯</span>
+                <span>Líbero</span>
+                <span className="text-[8px] opacity-80 font-bold">Recep. Buena</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedAction(selectedAction === 'libero_dig' ? null : 'libero_dig')}
+                disabled={disabled}
+                className={`min-h-[44px] px-2 py-2 rounded-lg text-[10px] font-black uppercase tracking-wider border transition flex flex-col items-center justify-center leading-tight ${
+                  selectedAction === 'libero_dig'
+                    ? 'bg-orange-400 text-slate-950 border-orange-200 shadow-md'
+                    : 'bg-orange-500/15 hover:bg-orange-500/30 text-orange-200 border-orange-400/40'
+                }`}
+                title="Defensa buena del Líbero (no suma en el marcador)"
+              >
+                <span className="text-sm leading-none mb-0.5">🛡️</span>
+                <span>Líbero</span>
+                <span className="text-[8px] opacity-80 font-bold">Def. Buena</span>
+              </button>
+            </div>
+            {specialFeedback && (
+              <div className="bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-[10px] font-black uppercase tracking-wider px-2.5 py-1.5 rounded-lg text-center">
+                {specialFeedback}
+              </div>
+            )}
+          </div>
+
           {/* Cards Section */}
-          <div className="flex gap-2 border-t border-white/10 pt-2.5 md:pt-4">
+          <div className="flex gap-2 border-t border-white/10 pt-2.5 md:pt-3">
               <button 
                 onClick={() => setSelectedAction('yellow_card')}
                 className={`flex-1 min-h-[40px] bg-yellow-500/20 hover:bg-yellow-500/40 text-yellow-300 border border-yellow-500/50 p-2 rounded-lg text-[10px] font-black uppercase tracking-widest transition ${selectedAction === 'yellow_card' ? 'bg-yellow-500 text-black' : ''}`}
@@ -260,20 +374,35 @@ export const ScoreControl: React.FC<ScoreControlProps> = ({
 
           {selectedAction && (
             <div className="bg-black/50 p-3 rounded-xl border border-white/15 animate-in fade-in slide-in-from-top-2">
-              <div className="flex justify-between items-center mb-2.5">
-                <p className="text-[10px] text-vnl-accent uppercase tracking-widest font-bold">Seleccionar Jugador</p>
-                <button onClick={() => setSelectedAction(null)} className="text-[11px] text-slate-400 font-bold uppercase hover:text-white px-2 py-1">Cancelar</button>
+              <div className="flex justify-between items-center mb-2.5 gap-2">
+                <p className="text-[10px] text-vnl-accent uppercase tracking-widest font-bold truncate">
+                  {getActionLabel(selectedAction)}
+                </p>
+                <button onClick={() => setSelectedAction(null)} className="text-[11px] text-slate-400 font-bold uppercase hover:text-white px-2 py-1 shrink-0">Cancelar</button>
               </div>
               <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-1.5 md:gap-2 max-h-44 overflow-y-auto pr-1">
-                {players.map(p => (
+                {getPickerPlayers().map(p => (
                   <button
                     key={p.id}
                     onClick={() => {
                       onPoint(teamId, selectedAction, p.id);
+                      if (selectedAction === 'setter_play') {
+                        triggerSpecialFeedback(`✓ Jugada Armador: #${p.number} ${p.name.split(' ')[0]}`);
+                      } else if (selectedAction === 'libero_reception') {
+                        triggerSpecialFeedback(`✓ Recep. Buena: #${p.number} ${p.name.split(' ')[0]}`);
+                      } else if (selectedAction === 'libero_dig') {
+                        triggerSpecialFeedback(`✓ Def. Buena: #${p.number} ${p.name.split(' ')[0]}`);
+                      }
                       setSelectedAction(null);
                     }}
-                    className="min-h-[44px] bg-white/5 border border-white/10 hover:bg-vnl-accent hover:text-black hover:border-vnl-accent text-white font-black py-2 text-xs md:text-sm rounded-lg transition flex flex-col items-center justify-center truncate active:scale-95"
-                    title={p.name}
+                    className={`min-h-[44px] border text-white font-black py-2 text-xs md:text-sm rounded-lg transition flex flex-col items-center justify-center truncate active:scale-95 ${
+                      isLiberoPlayer(p)
+                        ? 'bg-amber-500/15 border-amber-400/40 hover:bg-amber-400 hover:text-black'
+                        : isSetterPlayer(p)
+                          ? 'bg-cyan-500/15 border-cyan-400/40 hover:bg-cyan-400 hover:text-black'
+                          : 'bg-white/5 border-white/10 hover:bg-vnl-accent hover:text-black hover:border-vnl-accent'
+                    }`}
+                    title={`${p.name} (${p.role})`}
                   >
                     <span>#{p.number}</span>
                     <span className="text-[9px] font-normal opacity-75 truncate w-full text-center px-1">{p.name.split(' ')[0]}</span>

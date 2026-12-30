@@ -11,7 +11,7 @@ import { HighlightPickerModal } from './components/HighlightPickerModal';
 import { UserManagement } from './components/UserManagement';
 import { SetStatsModal } from './components/SetStatsModal';
 import { CloudConfig } from './components/CloudConfig';
-import { StandingsTable } from './components/StandingsTable'; 
+import { StandingsTable, sortGroupKeys } from './components/StandingsTable'; 
 import { TopPlayers } from './components/TopPlayers'; 
 import { TournamentBracket } from './components/TournamentBracket';
 import { ProfileEditor } from './components/ProfileEditor';
@@ -20,7 +20,8 @@ import { ImageSelectorModal } from './components/ImageSelectorModal';
 import { DailyFlyerModal } from './components/DailyFlyerModal';
 import { 
   Tournament, Team, LiveMatchState, 
-  Player, PlayerRole, MatchSet, RequestItem, User, MatchConfig
+  Player, PlayerRole, PlayerStats, PointLogType, MatchSet, RequestItem, User, MatchConfig,
+  createEmptyPlayerStats, isSemifinalOrFinalGroup
 } from './types';
 import {
   generateSmartFixture,
@@ -51,7 +52,7 @@ const createEmptyPlayer = (id: string, number: number, role?: PlayerRole): Playe
     number,
     role: role || PlayerRole.OutsideHitter,
     isCaptain: false,
-    stats: { points: 0, aces: 0, blocks: 0, errors: 0, matchesPlayed: 0, mvps: 0, yellowCards: 0, redCards: 0 },
+    stats: createEmptyPlayerStats(),
     profile: {
       bio: "",
       height: 180,
@@ -182,6 +183,9 @@ export const App: React.FC = () => {
 
   const isAdmin = currentUser?.role === 'ADMIN';
   const isMainReferee = currentUser?.role === 'MAIN_REFEREE';
+  const isCoach = currentUser?.role === 'COACH_A' || currentUser?.role === 'COACH_B';
+  const coachTeamId = isCoach ? currentUser?.linkedTeamId : undefined;
+  const canEditTeam = (teamId: string) => isAdmin || (isCoach && Boolean(coachTeamId) && coachTeamId === teamId);
   // Privilege Check for Match Control (Admin or Main Referee)
   const canControlMatch = isAdmin || isMainReferee;
   
@@ -190,6 +194,20 @@ export const App: React.FC = () => {
   
   // App Data State
   const [users, setUsers] = useState<User[]>([DEFAULT_ADMIN]);
+  const [siteLogoUrl, setSiteLogoUrl] = useState<string>(() => {
+    try {
+      return localStorage.getItem('vnl_site_logo') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [siteBgUrl, setSiteBgUrl] = useState<string>(() => {
+    try {
+      return localStorage.getItem('vnl_site_bg') || '';
+    } catch {
+      return '';
+    }
+  });
   const [registeredTeams, setRegisteredTeams] = useState<Team[]>(() => {
     try {
       const cached = localStorage.getItem('vnl_registered_teams');
@@ -357,8 +375,37 @@ export const App: React.FC = () => {
           const loadedUsers = normalizeArray<User>(val);
           if (loadedUsers.length > 0) {
               setUsers(loadedUsers);
+              // Keep current non-guest user's permissions (e.g. allowedTournamentIds, linkedTeamId) synced live
+              setCurrentUser(prev => {
+                  if (!prev || prev.id.startsWith('guest-')) return prev;
+                  const updated = loadedUsers.find(u => u.id === prev.id);
+                  if (!updated) return prev;
+                  const sameAccess =
+                      JSON.stringify(prev.allowedTournamentIds) === JSON.stringify(updated.allowedTournamentIds) &&
+                      prev.linkedTeamId === updated.linkedTeamId &&
+                      prev.role === updated.role;
+                  return sameAccess ? prev : { ...prev, ...updated };
+              });
           } else {
               setUsers([DEFAULT_ADMIN]);
+          }
+      });
+      const unsubSiteSettings = syncData<any>('siteSettings', (val) => {
+          if (val && typeof val === 'object') {
+              if (typeof val.logoUrl === 'string') {
+                  setSiteLogoUrl(val.logoUrl);
+                  try {
+                      if (val.logoUrl) localStorage.setItem('vnl_site_logo', val.logoUrl);
+                      else localStorage.removeItem('vnl_site_logo');
+                  } catch {}
+              }
+              if (typeof val.bgUrl === 'string') {
+                  setSiteBgUrl(val.bgUrl);
+                  try {
+                      if (val.bgUrl) localStorage.setItem('vnl_site_bg', val.bgUrl);
+                      else localStorage.removeItem('vnl_site_bg');
+                  } catch {}
+              }
           }
       });
       const mergePlayerFromPool = (p: Player, fullP?: Player): Player => {
@@ -495,7 +542,7 @@ export const App: React.FC = () => {
           liveMatchRef.current = nextState;
           setLiveMatch(nextState);
       });
-      return () => { unsubUsers(); unsubTeams(); unsubTourneys(); unsubLive(); };
+      return () => { unsubUsers(); unsubSiteSettings(); unsubTeams(); unsubTourneys(); unsubLive(); };
   }, [isCloudConnected]);
 
   // --- VIEWER AUTO-SYNC LOGIC ---
@@ -528,6 +575,27 @@ export const App: React.FC = () => {
           }
       }
   }, [liveMatch, currentUser, tournaments, activeTournamentId, currentView, tvMode, vmixMode]);
+
+  // --- ROLE & TOURNAMENT ACCESS GUARD ---
+  useEffect(() => {
+    if (!currentUser) return;
+    if (currentView === 'users' && currentUser.role !== 'ADMIN') {
+      setCurrentView('home');
+      return;
+    }
+    if (isCoach && activeTournamentId && ['dashboard', 'fixture', 'standings', 'stats'].includes(currentView)) {
+      const allowed = Array.isArray(currentUser.allowedTournamentIds)
+        ? currentUser.allowedTournamentIds.includes(activeTournamentId)
+        : Boolean(
+            coachTeamId &&
+              tournaments.find(t => t.id === activeTournamentId)?.teams?.some(tm => tm.id === coachTeamId)
+          );
+      if (!allowed) {
+        setActiveTournamentId(null);
+        setCurrentView('lobby');
+      }
+    }
+  }, [currentUser, currentView, isCoach, coachTeamId, activeTournamentId, tournaments]);
 
   // --- AUTOMATIC SET TRANSITION EFFECT & AUTO-OPEN MODAL ---
   useEffect(() => {
@@ -563,6 +631,24 @@ export const App: React.FC = () => {
 
   // --- SYNC HELPERS ---
   const updateUsers = (newUsers: User[]) => { setUsers(newUsers); pushData('users', newUsers); };
+  const handleUpdateSiteLogo = (url: string) => {
+      if (!isAdmin) return;
+      setSiteLogoUrl(url);
+      try {
+          if (url) localStorage.setItem('vnl_site_logo', url);
+          else localStorage.removeItem('vnl_site_logo');
+      } catch {}
+      pushData('siteSettings', { logoUrl: url, bgUrl: siteBgUrl });
+  };
+  const handleUpdateSiteBg = (url: string) => {
+      if (!isAdmin) return;
+      setSiteBgUrl(url);
+      try {
+          if (url) localStorage.setItem('vnl_site_bg', url);
+          else localStorage.removeItem('vnl_site_bg');
+      } catch {}
+      pushData('siteSettings', { logoUrl: siteLogoUrl, bgUrl: url });
+  };
   const updateTeams = (newTeamsOrUpdater: Team[] | ((prev: Team[]) => Team[])) => {
       setRegisteredTeams(prev => {
           const nextTeams = typeof newTeamsOrUpdater === 'function' ? newTeamsOrUpdater(prev) : newTeamsOrUpdater;
@@ -606,6 +692,7 @@ export const App: React.FC = () => {
     if (!trimmedName) return;
     
     if (editingTeamId) {
+        if (!canEditTeam(editingTeamId)) return;
         updateTeams(prev => prev.map(t => {
             if (t.id === editingTeamId) {
                 return { 
@@ -618,8 +705,28 @@ export const App: React.FC = () => {
             }
             return t;
         }));
+        // Also sync updated team metadata into tournaments so displays stay fresh
+        const nextTournaments = tournaments.map(tourney => {
+            let changed = false;
+            const nextTeams = (tourney.teams || []).map(tm => {
+                if (tm.id !== editingTeamId) return tm;
+                changed = true;
+                return {
+                    ...tm,
+                    name: trimmedName,
+                    coachName: newTeamCoach.trim() || 'Sin entrenador',
+                    logoUrl: newTeamLogo || tm.logoUrl,
+                    color: newTeamColor || tm.color || '#1e3a8a'
+                };
+            });
+            return changed ? { ...tourney, teams: nextTeams } : tourney;
+        });
+        if (nextTournaments.some((t, i) => t !== tournaments[i])) {
+            updateTournaments(nextTournaments);
+        }
         setEditingTeamId(null);
     } else {
+        if (!isAdmin) return;
         const newTeamId = `t-${Date.now()}`;
         const newTeam: Team = {
           id: newTeamId,
@@ -642,7 +749,7 @@ export const App: React.FC = () => {
   };
 
   const handleEditTeam = (team: Team) => {
-    if (!isAdmin) return;
+    if (!canEditTeam(team.id)) return;
     setEditingTeamId(team.id);
     setNewTeamName(team.name);
     setNewTeamCoach(team.coachName);
@@ -735,8 +842,16 @@ export const App: React.FC = () => {
         setLoading(true);
         let fixtureData: { groups: any; fixtures: any[]; appliedPlan?: TournamentPlan; suggestedEndDate?: string } = { groups: {}, fixtures: [] };
         
-        // Filter teams
-        const tournamentTeams = registeredTeams.filter(t => selectedTeamIds.includes(t.id));
+        // Filter teams and reset all player stats to 0 for the new tournament
+        const tournamentTeams: Team[] = registeredTeams
+          .filter(t => selectedTeamIds.includes(t.id))
+          .map(t => ({
+            ...t,
+            players: (t.players || []).map(p => ({
+              ...p,
+              stats: createEmptyPlayerStats(),
+            })),
+          }));
 
         const normalizedStart = newTourneyData.startDate || toLocalDateInputString();
         const rawEnd = newTourneyData.endDate || normalizedStart;
@@ -829,6 +944,8 @@ export const App: React.FC = () => {
               groupCount: resolvedFormat === 'GROUPS' ? sanitizedGroupCount : null,
               matchDays: [...newTourneyData.matchDays],
               includeThirdPlace: (resolvedFormat === 'KNOCKOUT' || resolvedKnockout === 'SEMIS') ? newTourneyData.includeThirdPlace : false,
+              semifinalPlayerStats: {},
+              semifinalTeamIds: [],
               fixtures: fixtures.map((f: any, i: number) => ({ ...f, id: `fix-${i}-${Date.now()}`, status: 'scheduled' }))
             };
             updateTournaments([...tournaments, newTournament]);
@@ -1309,8 +1426,16 @@ export const App: React.FC = () => {
       }
 
       const allHistory = sets.flatMap(s => s.history || []);
+      const isSemiMatch = Boolean(fixture && isSemifinalOrFinalGroup(fixture.group));
+      const matchTeamIds = new Set<string>(
+        [fixture?.teamAId, fixture?.teamBId].filter(
+          (id): id is string => Boolean(id && !id.startsWith('PLACEHOLDER'))
+        )
+      );
+
       const applyPlayerStatsToTeams = (teamsList: Team[]) =>
           teamsList.map(team => {
+              const playedThisMatch = matchTeamIds.has(team.id);
               const updatedPlayers = (team.players || []).map(player => {
                   const playerActions = allHistory.filter(h => h.playerId === player.id);
                   const points = playerActions.filter(h => h.type === 'attack' || h.type === 'block' || h.type === 'ace').length;
@@ -1318,20 +1443,26 @@ export const App: React.FC = () => {
                   const blocks = playerActions.filter(h => h.type === 'block').length;
                   const yellowCards = playerActions.filter(h => h.type === 'yellow_card').length;
                   const redCards = playerActions.filter(h => h.type === 'red_card').length;
+                  const setterPlays = playerActions.filter(h => h.type === 'setter_play').length;
+                  const liberoReceptions = playerActions.filter(h => h.type === 'libero_reception').length;
+                  const liberoDigs = playerActions.filter(h => h.type === 'libero_dig').length;
                   const isMvp = player.id === mvpPlayerId;
 
-                  if (points > 0 || playerActions.length > 0 || isMvp) {
+                  if (playedThisMatch || points > 0 || playerActions.length > 0 || isMvp) {
                       return {
                           ...player,
                           stats: {
                               ...player.stats,
-                              matchesPlayed: (player.stats?.matchesPlayed || 0) + 1,
+                              matchesPlayed: (player.stats?.matchesPlayed || 0) + (playedThisMatch ? 1 : 0),
                               points: (player.stats?.points || 0) + points,
                               aces: (player.stats?.aces || 0) + aces,
                               blocks: (player.stats?.blocks || 0) + blocks,
                               mvps: (player.stats?.mvps || 0) + (isMvp ? 1 : 0),
                               yellowCards: (player.stats?.yellowCards || 0) + yellowCards,
-                              redCards: (player.stats?.redCards || 0) + redCards
+                              redCards: (player.stats?.redCards || 0) + redCards,
+                              setterPlays: (player.stats?.setterPlays || 0) + setterPlays,
+                              liberoReceptions: (player.stats?.liberoReceptions || 0) + liberoReceptions,
+                              liberoDigs: (player.stats?.liberoDigs || 0) + liberoDigs,
                           }
                       };
                   }
@@ -1346,6 +1477,44 @@ export const App: React.FC = () => {
 
       // Only update teams belonging to this tournament (never re-add removed teams!)
       const updatedTournamentTeams = applyPlayerStatsToTeams(activeTournament.teams || []);
+
+      // Update separate Semifinal+ reset statistics when match is in Semifinals / 3rd / Final
+      let nextSemiStats: Record<string, PlayerStats> = { ...(activeTournament.semifinalPlayerStats || {}) };
+      const semiTeamSet = new Set<string>(activeTournament.semifinalTeamIds || []);
+      if (isSemiMatch) {
+          matchTeamIds.forEach(id => semiTeamSet.add(id));
+          updatedTournamentTeams
+            .filter(tm => matchTeamIds.has(tm.id))
+            .forEach(tm => {
+                (tm.players || []).forEach(player => {
+                    const playerActions = allHistory.filter(h => h.playerId === player.id);
+                    const points = playerActions.filter(h => h.type === 'attack' || h.type === 'block' || h.type === 'ace').length;
+                    const aces = playerActions.filter(h => h.type === 'ace').length;
+                    const blocks = playerActions.filter(h => h.type === 'block').length;
+                    const yellowCards = playerActions.filter(h => h.type === 'yellow_card').length;
+                    const redCards = playerActions.filter(h => h.type === 'red_card').length;
+                    const setterPlays = playerActions.filter(h => h.type === 'setter_play').length;
+                    const liberoReceptions = playerActions.filter(h => h.type === 'libero_reception').length;
+                    const liberoDigs = playerActions.filter(h => h.type === 'libero_dig').length;
+                    const isMvp = player.id === mvpPlayerId;
+                    const prevS = nextSemiStats[player.id] || createEmptyPlayerStats();
+                    nextSemiStats[player.id] = {
+                        ...prevS,
+                        matchesPlayed: (prevS.matchesPlayed || 0) + 1,
+                        points: (prevS.points || 0) + points,
+                        aces: (prevS.aces || 0) + aces,
+                        blocks: (prevS.blocks || 0) + blocks,
+                        mvps: (prevS.mvps || 0) + (isMvp ? 1 : 0),
+                        yellowCards: (prevS.yellowCards || 0) + yellowCards,
+                        redCards: (prevS.redCards || 0) + redCards,
+                        setterPlays: (prevS.setterPlays || 0) + setterPlays,
+                        liberoReceptions: (prevS.liberoReceptions || 0) + liberoReceptions,
+                        liberoDigs: (prevS.liberoDigs || 0) + liberoDigs,
+                    };
+                });
+            });
+      }
+      const nextSemiTeamIds = Array.from(semiTeamSet);
 
       // Check for the next ready match so we can seamlessly continue live
       const nextFixture = goToNextLive
@@ -1363,7 +1532,9 @@ export const App: React.FC = () => {
               // Atomic update: mark current finished, advance bracket, save MVP/stats, mark next live
               updateActiveTournament({
                 fixtures: fixturesWithNextLive,
-                teams: updatedTournamentTeams
+                teams: updatedTournamentTeams,
+                semifinalPlayerStats: nextSemiStats,
+                semifinalTeamIds: nextSemiTeamIds,
               });
 
               const initialSet: MatchSet = { scoreA: 0, scoreB: 0, history: [], durationMinutes: 0 };
@@ -1414,7 +1585,9 @@ export const App: React.FC = () => {
       // No more ready matches (or user explicitly chose Fixture): finalize and go to Fixture
       updateActiveTournament({ 
           fixtures: updatedFixtures,
-          teams: updatedTournamentTeams
+          teams: updatedTournamentTeams,
+          semifinalPlayerStats: nextSemiStats,
+          semifinalTeamIds: nextSemiTeamIds,
       });
 
       setSelectedMvpPlayerId(null);
@@ -1432,7 +1605,7 @@ export const App: React.FC = () => {
     return newRotation;
   };
 
-  const handlePoint = (teamId: string, type: 'attack' | 'block' | 'ace' | 'opponent_error' | 'yellow_card' | 'red_card', playerId?: string) => {
+  const handlePoint = (teamId: string, type: PointLogType, playerId?: string) => {
     if (!liveMatch || !activeTournament) return;
     const fixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
     if (!fixture) return;
@@ -1442,6 +1615,19 @@ export const App: React.FC = () => {
     updateLiveMatch(prev => {
       if (!prev) return null;
       if (prev.status === 'finished') return prev;
+
+      // Special non-scoreboard plays for Armador & Libero: log only, never modify score/serve/rotation
+      if (type === 'setter_play' || type === 'libero_reception' || type === 'libero_dig') {
+          const finishedSets = [...prev.sets];
+          const setIndex = prev.currentSet - 1;
+          const currentSetData = finishedSets[setIndex] || { scoreA: prev.scoreA, scoreB: prev.scoreB, history: [], durationMinutes: 0 };
+          const currentHistory = currentSetData.history || [];
+          finishedSets[setIndex] = {
+              ...currentSetData,
+              history: [...currentHistory, { teamId, playerId, type, scoreSnapshot: `${prev.scoreA}-${prev.scoreB}` }]
+          };
+          return { ...prev, sets: finishedSets };
+      }
 
       let newScoreA = prev.scoreA;
       let newScoreB = prev.scoreB;
@@ -1560,8 +1746,13 @@ export const App: React.FC = () => {
         const currentSetData = finishedSets[setIndex] || { scoreA: 0, scoreB: 0, history: [], durationMinutes: 0 };
         const currentHistory = [...(currentSetData.history || [])];
 
-        if (currentHistory.length > 0) {
-            currentHistory.pop();
+        // Remove the last actual scoring log so non-scoreboard special plays aren't accidentally erased
+        for (let i = currentHistory.length - 1; i >= 0; i--) {
+            const t = currentHistory[i].type;
+            if (t !== 'yellow_card' && t !== 'setter_play' && t !== 'libero_reception' && t !== 'libero_dig') {
+                currentHistory.splice(i, 1);
+                break;
+            }
         }
 
         finishedSets[setIndex] = {
@@ -2302,7 +2493,7 @@ export const App: React.FC = () => {
 
   const handleShuffleDraftTeams = () => {
     if (!activeTournament) return;
-    const groupNames = Object.keys(groupEditorDraft);
+    const groupNames = sortGroupKeys(Object.keys(groupEditorDraft));
     if (groupNames.length === 0) return;
     const shuffled = [...(activeTournament.teams || []).map((t) => t.id)];
     for (let i = shuffled.length - 1; i > 0; i--) {
@@ -2323,11 +2514,12 @@ export const App: React.FC = () => {
   const handleSaveDraftGroupsOnly = () => {
     if (!activeTournament) return;
     const nextGroups: Record<string, string[]> = {};
-    Object.entries(groupEditorDraft).forEach(([gName, ids]) => {
+    sortGroupKeys(Object.keys(groupEditorDraft)).forEach((gName) => {
+      const ids = groupEditorDraft[gName] || [];
       if (ids.length > 0) nextGroups[gName] = ids;
     });
-    Object.entries(activeTournament.groups || {}).forEach(([gName, ids]) => {
-      if (isKnockoutGroupName(gName)) nextGroups[gName] = ids;
+    sortGroupKeys(Object.keys(activeTournament.groups || {})).forEach((gName) => {
+      if (isKnockoutGroupName(gName)) nextGroups[gName] = activeTournament.groups[gName];
     });
     updateActiveTournament({
       groups: nextGroups,
@@ -2339,7 +2531,8 @@ export const App: React.FC = () => {
   const handleRegenerateWithCustomGroups = () => {
     if (!activeTournament) return;
     const cleanedGroups: Record<string, string[]> = {};
-    Object.entries(groupEditorDraft).forEach(([gName, ids]) => {
+    sortGroupKeys(Object.keys(groupEditorDraft)).forEach((gName) => {
+      const ids = groupEditorDraft[gName] || [];
       if (ids.length > 0) cleanedGroups[gName] = [...ids];
     });
     const groupCount = Object.keys(cleanedGroups).length;
@@ -2539,6 +2732,7 @@ export const App: React.FC = () => {
         orderedGroupNames.push(g);
       }
     });
+    orderedGroupNames.sort((a, b) => a.localeCompare(b, 'es', { numeric: true, sensitivity: 'base' }));
 
     const matchesByGroup: Record<string, typeof allFixtures> = {};
     orderedGroupNames.forEach((name) => {
@@ -3091,6 +3285,8 @@ export const App: React.FC = () => {
             users={users}
             isCloudConnected={isCloudConnected}
             onOpenCloudConfig={() => setShowCloudConfig(true)}
+            siteLogoUrl={siteLogoUrl}
+            siteBgUrl={siteBgUrl}
           />
       );
   }
@@ -3212,10 +3408,15 @@ export const App: React.FC = () => {
         <Layout
           currentUser={currentUser}
           onLogout={() => { setCurrentUser(null); setLiveMatch(null); setCurrentView('home'); }}
-          onNavigate={setCurrentView}
+          onNavigate={(v) => {
+            if (v === 'users' && !isAdmin) return;
+            setCurrentView(v);
+          }}
           currentView={currentView}
           isCloudConnected={isCloudConnected}
           onOpenCloudConfig={() => setShowCloudConfig(true)}
+          siteLogoUrl={siteLogoUrl}
+          siteBgUrl={siteBgUrl}
         >
       {/* CLOUD CONFIG MODAL */}
       {showCloudConfig && (
@@ -3231,29 +3432,35 @@ export const App: React.FC = () => {
       {/* 1. HOME VIEW */}
       {currentView === 'home' && (
          <div className="flex flex-col items-center justify-center min-h-[60vh] text-center space-y-6 sm:space-y-8 animate-in fade-in zoom-in-95 duration-500 px-1">
-             <div className="relative">
-                 <div className="absolute -inset-4 bg-gradient-to-r from-blue-600 to-vnl-accent opacity-20 blur-xl rounded-full"></div>
-                 <h1 className="relative text-4xl sm:text-5xl md:text-7xl font-black text-white italic tracking-tighter">
-                     JSPORT <span className="text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-cyan-300">MANAGER</span>
+             <div className="relative flex flex-col items-center gap-4">
+                 {siteLogoUrl && (
+                   <img
+                     src={siteLogoUrl}
+                     alt="Logo Principal"
+                     className="relative w-24 h-24 sm:w-28 sm:h-28 object-contain drop-shadow-[0_12px_28px_rgba(0,0,0,0.45)]"
+                   />
+                 )}
+                 <h1 className="relative text-4xl sm:text-5xl md:text-7xl font-black text-white italic tracking-tighter drop-shadow-[0_6px_20px_rgba(4,12,28,0.45)]">
+                     JSPORT <span className="text-transparent bg-clip-text bg-gradient-to-r from-sky-300 to-cyan-200">MANAGER</span>
                  </h1>
              </div>
              
              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4 w-full max-w-2xl">
-                 <button onClick={() => setCurrentView('lobby')} className="bg-corp-panel hover:bg-white/5 border border-white/10 p-5 sm:p-6 rounded-xl group transition duration-300 min-h-[110px]">
+                 <button onClick={() => setCurrentView('lobby')} className="bg-corp-panel/95 hover:bg-[#102342] border border-sky-200/15 hover:border-sky-300/40 shadow-xl p-5 sm:p-6 rounded-xl group transition duration-300 min-h-[110px]">
                      <span className="text-3xl sm:text-4xl mb-2 block group-hover:scale-110 transition">🏆</span>
                      <h3 className="text-lg sm:text-xl font-bold text-white uppercase italic">Torneos</h3>
-                     <p className="text-xs sm:text-sm text-slate-500 mt-1">Gestionar campeonatos y fixtures</p>
+                     <p className="text-xs sm:text-sm text-slate-300/80 mt-1">Gestionar campeonatos y fixtures</p>
                  </button>
-                 <button onClick={() => setCurrentView('teams')} className="bg-corp-panel hover:bg-white/5 border border-white/10 p-5 sm:p-6 rounded-xl group transition duration-300 min-h-[110px]">
+                 <button onClick={() => setCurrentView('teams')} className="bg-corp-panel/95 hover:bg-[#102342] border border-sky-200/15 hover:border-sky-300/40 shadow-xl p-5 sm:p-6 rounded-xl group transition duration-300 min-h-[110px]">
                      <span className="text-3xl sm:text-4xl mb-2 block group-hover:scale-110 transition">👥</span>
                      <h3 className="text-lg sm:text-xl font-bold text-white uppercase italic">Equipos</h3>
-                     <p className="text-xs sm:text-sm text-slate-500 mt-1">Administrar plantillas y jugadores</p>
+                     <p className="text-xs sm:text-sm text-slate-300/80 mt-1">Administrar plantillas y jugadores</p>
                  </button>
                  {isAdmin && (
-                    <button onClick={() => setCurrentView('users')} className="bg-corp-panel hover:bg-white/5 border border-white/10 p-5 sm:p-6 rounded-xl group transition duration-300 md:col-span-2 min-h-[100px]">
+                    <button onClick={() => setCurrentView('users')} className="bg-corp-panel/95 hover:bg-[#102342] border border-sky-200/15 hover:border-sky-300/40 shadow-xl p-5 sm:p-6 rounded-xl group transition duration-300 md:col-span-2 min-h-[100px]">
                         <span className="text-3xl sm:text-4xl mb-2 block group-hover:scale-110 transition">⚙️</span>
                         <h3 className="text-lg sm:text-xl font-bold text-white uppercase italic">Administración</h3>
-                        <p className="text-xs sm:text-sm text-slate-500 mt-1">Usuarios y Configuración del Sistema</p>
+                        <p className="text-xs sm:text-sm text-slate-300/80 mt-1">Usuarios y Configuración del Sistema</p>
                     </button>
                  )}
              </div>
@@ -3261,7 +3468,16 @@ export const App: React.FC = () => {
       )}
 
       {/* 2. LOBBY VIEW (Tournaments List) */}
-      {currentView === 'lobby' && (
+      {currentView === 'lobby' && (() => {
+          const visibleTournaments = isCoach
+            ? tournaments.filter((t) =>
+                Array.isArray(currentUser.allowedTournamentIds)
+                  ? currentUser.allowedTournamentIds.includes(t.id)
+                  : Boolean(coachTeamId && (t.teams || []).some((tm) => tm.id === coachTeamId))
+              )
+            : tournaments;
+
+          return (
           <div className="space-y-5 sm:space-y-6 animate-in slide-in-from-right-4">
               <div className="flex flex-wrap justify-between items-center gap-3">
                   <h2 className="text-2xl sm:text-3xl font-black text-white uppercase italic tracking-tighter">Torneos <span className="text-vnl-accent">Activos</span></h2>
@@ -3273,14 +3489,11 @@ export const App: React.FC = () => {
               </div>
               
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
-                  {tournaments.map(t => (
+                  {visibleTournaments.map(t => (
                       <div key={t.id} className="relative group">
-                          <div onClick={() => { setActiveTournamentId(t.id); setCurrentView('dashboard'); }} className="bg-corp-panel border border-white/10 rounded-xl overflow-hidden hover:border-vnl-accent/50 transition cursor-pointer h-full">
-                              <div className="h-28 sm:h-32 bg-gradient-to-br from-blue-900/40 to-black relative flex items-center justify-center p-4 gap-3">
-                                  {t.logoUrl ? <img src={t.logoUrl} className="h-full max-w-[60%] object-contain drop-shadow-lg group-hover:scale-105 transition duration-500" /> : <span className="text-5xl group-hover:scale-110 transition duration-500">🏆</span>}
-                                  {t.secondaryLogoUrl && (
-                                    <img src={t.secondaryLogoUrl} className="h-12 w-12 object-contain" alt="Logo Énfasis" />
-                                  )}
+                          <div onClick={() => { setActiveTournamentId(t.id); setCurrentView('dashboard'); }} className="bg-corp-panel/85 backdrop-blur border border-white/10 rounded-xl overflow-hidden hover:border-vnl-accent/50 transition cursor-pointer h-full">
+                              <div className="h-28 sm:h-32 bg-gradient-to-br from-blue-900/40 to-black relative flex items-center justify-center p-4">
+                                  {t.logoUrl ? <img src={t.logoUrl} className="h-full max-w-[75%] object-contain drop-shadow-lg group-hover:scale-105 transition duration-500" alt={t.name} /> : <span className="text-5xl group-hover:scale-110 transition duration-500">🏆</span>}
                               </div>
                               <div className="p-4">
                                   <h3 className="text-lg sm:text-xl font-black text-white uppercase italic tracking-tight truncate">{t.name}</h3>
@@ -3298,12 +3511,15 @@ export const App: React.FC = () => {
                           )}
                       </div>
                   ))}
-                  {tournaments.length === 0 && (
-                      <div className="col-span-full py-20 text-center text-slate-600 font-bold uppercase tracking-widest">No hay torneos creados</div>
+                  {visibleTournaments.length === 0 && (
+                      <div className="col-span-full py-20 text-center text-slate-400 font-bold uppercase tracking-widest text-xs">
+                        {isCoach ? 'No tienes torneos asignados por el administrador' : 'No hay torneos creados'}
+                      </div>
                   )}
               </div>
           </div>
-      )}
+          );
+      })()}
 
       {/* 3. DASHBOARD VIEW (Single Tournament) */}
       {currentView === 'dashboard' && activeTournament && (
@@ -3311,7 +3527,7 @@ export const App: React.FC = () => {
                {/* Tournament Header */}
                <div className="flex flex-col md:flex-row justify-between items-start md:items-end border-b border-white/10 pb-4 gap-4">
                    <div className="flex items-center gap-3 sm:gap-4 min-w-0 w-full md:w-auto">
-                       <button onClick={() => setCurrentView('lobby')} className="text-slate-400 hover:text-white transition bg-white/5 px-2.5 py-2 rounded-lg text-xs font-bold shrink-0 min-h-[40px]">← Volver</button>
+                       <button onClick={() => setCurrentView('lobby')} className="bg-slate-800/95 hover:bg-slate-700 text-white border border-sky-200/35 transition px-3 py-2 rounded-lg text-xs font-bold shrink-0 min-h-[40px] shadow-sm">← Volver</button>
                        {activeTournament.logoUrl && <img src={activeTournament.logoUrl} className="w-12 h-12 sm:w-16 sm:h-16 object-contain shrink-0" />}
                        <div className="min-w-0 flex-1">
                            <h1 className="text-2xl sm:text-4xl font-black text-white uppercase italic tracking-tighter leading-tight truncate">{activeTournament.name}</h1>
@@ -3328,13 +3544,13 @@ export const App: React.FC = () => {
                    </div>
                    
                    <div className="flex flex-wrap gap-2 w-full md:w-auto">
-                       <button onClick={() => setCurrentView('fixture')} className="flex-1 sm:flex-none bg-white/10 hover:bg-white/20 text-white px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px]">Fixture</button>
-                       <button onClick={() => setCurrentView('standings')} className="flex-1 sm:flex-none bg-white/10 hover:bg-white/20 text-white px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px]">Tabla</button>
-                       <button onClick={() => setCurrentView('stats')} className="flex-1 sm:flex-none bg-white/10 hover:bg-white/20 text-white px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px]">Estadísticas</button>
+                       <button onClick={() => setCurrentView('fixture')} className="flex-1 sm:flex-none bg-slate-700/90 hover:bg-slate-600 text-white border border-sky-200/35 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px] shadow-sm">Fixture</button>
+                       <button onClick={() => setCurrentView('standings')} className="flex-1 sm:flex-none bg-slate-700/90 hover:bg-slate-600 text-white border border-sky-200/35 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px] shadow-sm">Tabla</button>
+                       <button onClick={() => setCurrentView('stats')} className="flex-1 sm:flex-none bg-slate-700/90 hover:bg-slate-600 text-white border border-sky-200/35 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px] shadow-sm">Estadísticas</button>
                        {isAdmin && (
                            <>
-                               <button onClick={handleOpenEditTournament} className="bg-blue-900/30 hover:bg-blue-900/50 text-blue-400 border border-blue-500/30 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px]">Editar</button>
-                               <button onClick={() => handleDeleteTournament()} className="bg-red-900/30 hover:bg-red-900/50 text-red-400 border border-red-500/30 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px]">Eliminar</button>
+                               <button onClick={handleOpenEditTournament} className="bg-blue-600/85 hover:bg-blue-500 text-white border border-blue-300/50 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px] shadow-sm">Editar</button>
+                               <button onClick={() => handleDeleteTournament()} className="bg-red-600/85 hover:bg-red-500 text-white border border-red-300/50 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px] shadow-sm">Eliminar</button>
                            </>
                        )}
                    </div>
@@ -3370,7 +3586,7 @@ export const App: React.FC = () => {
                      <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-2.5 bg-slate-900/95 p-2.5 sm:p-4 border-b border-white/10 rounded-xl backdrop-blur-md sticky top-14 md:top-16 z-30 shadow-lg">
                          <div className="flex items-center justify-between sm:justify-start gap-2.5 min-w-0">
                              <div className="flex items-center gap-2 min-w-0">
-                                 <button onClick={() => setCurrentView('dashboard')} className="text-slate-300 hover:text-white bg-white/5 px-2.5 py-1.5 rounded-lg font-bold text-xs uppercase tracking-wider shrink-0 min-h-[38px]">← Panel</button>
+                                 <button onClick={() => setCurrentView('dashboard')} className="text-white hover:bg-slate-700 bg-slate-800/95 border border-sky-200/35 px-3 py-1.5 rounded-lg font-bold text-xs uppercase tracking-wider shrink-0 min-h-[38px]">← Panel</button>
                                  <span className="text-white font-bold uppercase tracking-tight text-sm sm:text-lg truncate">{activeTournament.name}</span>
                              </div>
                              <span className={`px-2 py-1 rounded text-[10px] font-bold uppercase tracking-widest shrink-0 ${liveMatch.status === 'playing' ? 'bg-red-600 text-white animate-pulse' : 'bg-slate-700 text-slate-300'}`}>
@@ -3378,14 +3594,14 @@ export const App: React.FC = () => {
                              </span>
                          </div>
                          <div className="flex gap-1.5 sm:gap-2 overflow-x-auto pb-0.5 sm:pb-0 sm:flex-wrap sm:justify-end items-center no-scrollbar">
-                             <button onClick={toggleFullScreen} className="bg-white/5 hover:bg-white/10 text-slate-300 px-3 py-1.5 rounded-lg text-xs font-bold uppercase tracking-wider border border-white/10 focus:ring-2 focus:ring-vnl-accent/50 outline-none hidden md:block shrink-0">Pantalla Completa</button>
+                             <button onClick={toggleFullScreen} className="bg-slate-700/90 hover:bg-slate-600 text-white px-3 py-1.5 rounded-lg text-xs font-bold uppercase tracking-wider border border-sky-200/35 focus:ring-2 focus:ring-vnl-accent/50 outline-none hidden md:block shrink-0">Pantalla Completa</button>
                              <button
                                  type="button"
                                  onClick={handleToggleSwapSides}
                                  className={`px-3 py-2 rounded-lg text-[11px] font-black uppercase tracking-wider border focus:ring-2 focus:ring-cyan-400 outline-none shrink-0 min-h-[38px] transition cursor-pointer ${
                                      effectiveSwapSides
                                          ? 'bg-cyan-500 hover:bg-cyan-400 text-slate-950 border-cyan-300 shadow-[0_0_14px_rgba(6,182,212,0.45)]'
-                                         : 'bg-white/5 hover:bg-white/10 text-slate-300 border-white/10'
+                                         : 'bg-slate-700/90 hover:bg-slate-600 text-white border-sky-200/35'
                                  }`}
                                  title="Intercambiar lados de equipos en panel, cancha, TV y vMix"
                              >
@@ -3551,9 +3767,9 @@ export const App: React.FC = () => {
                                     </div>
                                     <button onClick={() => setTvMode(true)} className="bg-blue-600 hover:bg-blue-500 text-white px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shadow focus:ring-2 focus:ring-blue-400 outline-none shrink-0 min-h-[40px]">TV 📺</button>
                                     <button onClick={() => setShowStreamGuide(true)} className="bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shadow border border-indigo-400/30 focus:ring-2 focus:ring-indigo-400 outline-none shrink-0 min-h-[40px]" title="Conectar y transmitir con vMix / OBS / Móvil">🎥 vMix</button>
-                                    <button onClick={openEditRules} className="bg-white/5 hover:bg-white/10 text-slate-300 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider border border-white/10 focus:ring-2 focus:ring-vnl-accent/50 outline-none shrink-0 min-h-[40px]">Reglas</button>
-                                    {liveMatch.status === 'playing' && <button onClick={() => {if(confirm('¿Terminar Set actual manualmente?')) handleSetOperation('FINISH', liveMatch.currentSet - 1)}} className="bg-orange-900/30 hover:bg-orange-900/50 text-orange-300 border border-orange-500/30 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shrink-0 min-h-[40px]">Fin Set</button>}
-                                    <button onClick={handleOpenMvpSelection} className="bg-red-900/30 hover:bg-red-900/50 text-red-300 border border-red-500/30 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shrink-0 min-h-[40px]">Fin Partido</button>
+                                    <button onClick={openEditRules} className="bg-slate-700/90 hover:bg-slate-600 text-white px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider border border-sky-200/35 focus:ring-2 focus:ring-vnl-accent/50 outline-none shrink-0 min-h-[40px]">Reglas</button>
+                                    {liveMatch.status === 'playing' && <button onClick={() => {if(confirm('¿Terminar Set actual manualmente?')) handleSetOperation('FINISH', liveMatch.currentSet - 1)}} className="bg-orange-600/85 hover:bg-orange-500 text-white border border-orange-300/50 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shrink-0 min-h-[40px]">Fin Set</button>}
+                                    <button onClick={handleOpenMvpSelection} className="bg-red-600/85 hover:bg-red-500 text-white border border-red-300/50 px-3 py-2 rounded-lg text-[11px] font-bold uppercase tracking-wider shrink-0 min-h-[40px]">Fin Partido</button>
                                  </>
                              )}
                              {currentUser.role === 'REFEREE' && (
@@ -3570,7 +3786,7 @@ export const App: React.FC = () => {
                      
                      {/* SELECTOR RÁPIDO DE GRUPO PARA TABLA EN VIVO */}
                      {canControlMatch && liveMatch.tvSettings?.showStandingsLive && (() => {
-                         const grpKeys = Object.keys(activeTournament.groups || {});
+                         const grpKeys = sortGroupKeys(Object.keys(activeTournament.groups || {}));
                          if (grpKeys.length <= 1) return null;
                          const currentFilter = liveMatch.tvSettings?.standingsGroupFilter || 'ALL';
                          return (
@@ -4686,8 +4902,8 @@ export const App: React.FC = () => {
                    <h2 className="text-3xl font-black text-white uppercase italic tracking-tighter">Gestión de <span className="text-vnl-accent">Equipos</span></h2>
                </div>
                
-               {/* Team Form (Add or Edit) */}
-               {isAdmin && (
+               {/* Team Form (Add or Edit - Coach can edit ONLY their own team) */}
+               {(isAdmin || (isCoach && editingTeamId && canEditTeam(editingTeamId))) && (
                    <div className={`p-4 sm:p-6 border rounded-2xl relative overflow-hidden transition-all duration-300 shadow-xl ${
                        editingTeamId 
                            ? 'bg-gradient-to-br from-yellow-950/20 via-corp-panel to-corp-panel border-yellow-500/50 shadow-yellow-500/10' 
@@ -4825,12 +5041,30 @@ export const App: React.FC = () => {
                    </div>
                )}
 
-               {/* Teams List */}
+               {/* Teams List (Coach's assigned team prioritized first at the top) */}
                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                   {registeredTeams.map(team => (
-                       <div key={team.id} className="bg-corp-panel border border-white/10 rounded-2xl overflow-hidden group hover:border-vnl-accent/40 transition-all duration-200 shadow-lg flex flex-col">
+                   {[...registeredTeams]
+                     .sort((a, b) => {
+                       if (coachTeamId) {
+                         if (a.id === coachTeamId) return -1;
+                         if (b.id === coachTeamId) return 1;
+                       }
+                       return 0;
+                     })
+                     .map(team => {
+                       const isOwnCoachTeam = Boolean(isCoach && coachTeamId && team.id === coachTeamId);
+                       const editable = canEditTeam(team.id);
+                       return (
+                       <div
+                         key={team.id}
+                         className={`bg-corp-panel border rounded-2xl overflow-hidden group transition-all duration-200 shadow-lg flex flex-col ${
+                           isOwnCoachTeam
+                             ? 'border-cyan-400/65 shadow-[0_0_25px_rgba(6,182,212,0.18)] lg:col-span-2'
+                             : 'border-white/10 hover:border-vnl-accent/40'
+                         }`}
+                       >
                            {/* Team Header */}
-                           <div className="p-4 sm:p-5 bg-gradient-to-r from-blue-950/40 via-corp-panel to-transparent flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/5">
+                           <div className={`p-4 sm:p-5 bg-gradient-to-r ${isOwnCoachTeam ? 'from-cyan-900/45 via-blue-950/35 to-transparent' : 'from-blue-950/40 via-corp-panel to-transparent'} flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/5`}>
                                <div className="flex items-center gap-3.5 min-w-0">
                                    <div className="w-12 h-12 rounded-xl bg-black/40 border border-white/10 flex items-center justify-center overflow-hidden shrink-0 shadow-md">
                                        {team.logoUrl ? (
@@ -4842,9 +5076,21 @@ export const App: React.FC = () => {
                                        )}
                                    </div>
                                    <div className="min-w-0 flex-grow">
-                                       <h3 className="font-black text-white text-lg sm:text-xl uppercase italic tracking-tight truncate">
-                                           {team.name || 'Sin nombre'}
-                                       </h3>
+                                       <div className="flex flex-wrap items-center gap-2">
+                                         <h3 className="font-black text-white text-lg sm:text-xl uppercase italic tracking-tight truncate">
+                                             {team.name || 'Sin nombre'}
+                                         </h3>
+                                         {isOwnCoachTeam && (
+                                           <span className="px-2 py-0.5 rounded-md bg-cyan-400 text-slate-950 text-[9px] font-black uppercase tracking-wider shrink-0">
+                                             ★ Tu Equipo
+                                           </span>
+                                         )}
+                                         {isCoach && !isOwnCoachTeam && (
+                                           <span className="px-2 py-0.5 rounded-md bg-white/10 border border-white/15 text-slate-300 text-[9px] font-bold uppercase tracking-wider shrink-0">
+                                             Solo visualización
+                                           </span>
+                                         )}
+                                       </div>
                                        <div className="flex items-center gap-2 mt-0.5">
                                            <span className="text-[11px] font-bold text-slate-400 tracking-wider">
                                                DT: {team.coachName || 'Sin entrenador'}
@@ -4857,7 +5103,7 @@ export const App: React.FC = () => {
                                    </div>
                                </div>
 
-                               {isAdmin && (
+                               {editable && (
                                    <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
                                        <button 
                                            onClick={() => handleEditTeam(team)} 
@@ -4867,14 +5113,16 @@ export const App: React.FC = () => {
                                            <span>✏️</span>
                                            <span>Modificar</span>
                                        </button>
-                                       <button 
-                                           onClick={() => handleDeleteTeam(team.id)} 
-                                           className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-red-500/15 hover:bg-red-500/30 border border-red-500/40 text-red-300 hover:text-red-200 font-bold text-xs uppercase tracking-wider transition active:scale-95 min-h-[40px]"
-                                           title="Eliminar equipo"
-                                       >
-                                           <span>🗑️</span>
-                                           <span>Eliminar</span>
-                                       </button>
+                                       {isAdmin && (
+                                           <button 
+                                               onClick={() => handleDeleteTeam(team.id)} 
+                                               className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-red-500/15 hover:bg-red-500/30 border border-red-500/40 text-red-300 hover:text-red-200 font-bold text-xs uppercase tracking-wider transition active:scale-95 min-h-[40px]"
+                                               title="Eliminar equipo"
+                                           >
+                                               <span>🗑️</span>
+                                               <span>Eliminar</span>
+                                           </button>
+                                       )}
                                    </div>
                                )}
                            </div>
@@ -4883,15 +5131,17 @@ export const App: React.FC = () => {
                            <div className="p-4 sm:p-5 flex-grow space-y-3">
                                <div className="flex items-center justify-between text-[11px] text-slate-400 font-semibold uppercase tracking-wider">
                                    <span>Plantilla Oficial</span>
-                                   <span className="text-vnl-accent text-[10px]">Toca un jugador para editar</span>
+                                   <span className={`text-[10px] ${editable ? 'text-vnl-accent' : 'text-slate-500'}`}>
+                                     {editable ? 'Toca un jugador para editar' : 'Solo visualización'}
+                                   </span>
                                </div>
                                <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2">
                                    {(team.players || []).map(p => (
                                        <div 
                                          key={p.id} 
                                          onClick={() => setEditingPlayer(p)}
-                                         className="bg-black/30 hover:bg-white/10 p-2.5 rounded-xl border border-white/5 hover:border-vnl-accent/50 flex flex-col items-center cursor-pointer transition-all duration-150 group/player relative"
-                                         title={`Toca para editar ficha de ${p.name}`}
+                                         className={`bg-black/30 hover:bg-white/10 p-2.5 rounded-xl border border-white/5 ${editable ? 'hover:border-vnl-accent/50' : 'hover:border-white/20'} flex flex-col items-center cursor-pointer transition-all duration-150 group/player relative`}
+                                         title={editable ? `Toca para editar ficha de ${p.name}` : `Ver ficha de ${p.name}`}
                                        >
                                            <div className="w-9 h-9 rounded-full bg-slate-800 flex items-center justify-center text-xs font-black text-white mb-1.5 overflow-hidden border border-white/10 group-hover/player:border-vnl-accent">
                                                {p.profile?.photoUrl ? (
@@ -4914,21 +5164,27 @@ export const App: React.FC = () => {
                                </div>
                            </div>
                        </div>
-                   ))}
+                       );
+                     })}
                </div>
           </div>
       )}
 
-      {/* 5. USERS VIEW */}
-      {currentView === 'users' && (
+      {/* 5. USERS VIEW (Admin General only) */}
+      {currentView === 'users' && isAdmin && (
           <UserManagement 
             users={users} 
             teams={registeredTeams}
+            tournaments={tournaments}
             currentUser={currentUser}
+            siteLogoUrl={siteLogoUrl}
+            onUpdateSiteLogo={handleUpdateSiteLogo}
+            siteBgUrl={siteBgUrl}
+            onUpdateSiteBg={handleUpdateSiteBg}
             onAddUser={handleAddUser}
             onDeleteUser={handleDeleteUser}
             onUpdateUser={handleUpdateUser}
-            onSystemReset={isAdmin ? handleSystemReset : undefined}
+            onSystemReset={handleSystemReset}
           />
       )}
 
@@ -4936,19 +5192,19 @@ export const App: React.FC = () => {
       {currentView === 'fixture' && activeTournament && (
           <div className="space-y-6">
               <div className="flex items-center gap-4 border-b border-white/10 pb-4">
-                  <button onClick={() => setCurrentView('dashboard')} className="text-slate-500 hover:text-white transition">← Volver</button>
+                  <button onClick={() => setCurrentView('dashboard')} className="bg-slate-800/95 hover:bg-slate-700 text-white border border-sky-200/35 px-3 py-2 rounded-lg text-xs font-bold transition shrink-0 min-h-[40px]">← Volver</button>
                   <h2 className="text-3xl font-black text-white uppercase italic tracking-tighter">
                       Filtrar <span className="text-vnl-accent">Fixture</span>
                   </h2>
               </div>
-              <div className="bg-corp-panel border border-white/10 rounded-xl p-4 flex flex-col gap-6">
+              <div className="bg-corp-panel border border-white/15 rounded-xl p-4 flex flex-col gap-6">
                   {/* Top Actions */}
                   <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4">
                       <div className="flex flex-wrap items-center gap-2">
-                          <button onClick={() => setShowBracket(false)} className={`px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition ${!showBracket ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 border border-slate-700'}`}>
+                          <button onClick={() => setShowBracket(false)} className={`px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition ${!showBracket ? 'bg-indigo-600 text-white border border-indigo-300/40' : 'bg-slate-700/90 hover:bg-slate-600 text-slate-100 border border-slate-400/40'}`}>
                               {!showBracket ? '✓ Modo Lista' : 'Modo Lista'}
                           </button>
-                          <button onClick={() => setShowBracket(true)} className={`px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition ${showBracket ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 border border-slate-700'}`}>
+                          <button onClick={() => setShowBracket(true)} className={`px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition ${showBracket ? 'bg-indigo-600 text-white border border-indigo-300/40' : 'bg-slate-700/90 hover:bg-slate-600 text-slate-100 border border-slate-400/40'}`}>
                               {showBracket ? '✓ Bracket / Llaves' : 'Bracket / Llaves'}
                           </button>
                           {((activeTournament.fixtures || []).length > 0 || Object.keys(activeTournament.groups || {}).length > 0) && (
@@ -4983,7 +5239,7 @@ export const App: React.FC = () => {
                                 className={`px-3.5 py-2 rounded-lg text-xs font-black uppercase tracking-wider border transition ${
                                   fixtureEditMode === 'teams'
                                     ? 'bg-amber-500 text-slate-950 border-amber-300'
-                                    : 'bg-white/5 hover:bg-white/10 text-amber-300 border-amber-400/35'
+                                    : 'bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 border-amber-300/50'
                                 }`}
                               >
                                 👥 Equipos ({activeTournament.teams.length})
@@ -4995,7 +5251,7 @@ export const App: React.FC = () => {
                                   className={`px-3.5 py-2 rounded-lg text-xs font-black uppercase tracking-wider border transition ${
                                     fixtureEditMode === 'groups'
                                       ? 'bg-vnl-accent text-slate-950 border-cyan-200'
-                                      : 'bg-cyan-950/50 hover:bg-cyan-900/70 text-cyan-200 border-cyan-400/40'
+                                      : 'bg-cyan-700/60 hover:bg-cyan-600/80 text-white border-cyan-300/50'
                                   }`}
                                 >
                                   🗂️ Editar Grupos
@@ -5010,7 +5266,7 @@ export const App: React.FC = () => {
                                 className={`px-3.5 py-2 rounded-lg text-xs font-black uppercase tracking-wider border transition ${
                                   fixtureEditMode === 'manual'
                                     ? 'bg-emerald-500 text-slate-950 border-emerald-300'
-                                    : 'bg-white/5 hover:bg-white/10 text-emerald-300 border-emerald-400/35'
+                                    : 'bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 border-emerald-300/50'
                                 }`}
                               >
                                 ✏️ Armar Manual
@@ -5252,7 +5508,7 @@ export const App: React.FC = () => {
 
                   {/* PANEL 1B: Editor Manual de Grupos (mover equipos entre grupos y regenerar fixture aleatorio) */}
                   {isAdmin && fixtureEditMode === 'groups' && (() => {
-                    const groupNames = Object.keys(groupEditorDraft);
+                    const groupNames = sortGroupKeys(Object.keys(groupEditorDraft));
                     const assignedIds = new Set<string>();
                     groupNames.forEach((gName) => {
                       (groupEditorDraft[gName] || []).forEach((id) => assignedIds.add(id));
@@ -5516,11 +5772,15 @@ export const App: React.FC = () => {
                   {isAdmin && fixtureEditMode === 'manual' && (() => {
                     const existingGroups = Array.from(
                       new Set([
-                        ...Object.keys(activeTournament.groups || {}),
-                        ...(activeTournament.fixtures || []).map(f => f.group).filter(Boolean),
-                        'Grupo A',
-                        'Grupo B',
-                        'Grupo C',
+                        ...sortGroupKeys([
+                          ...Object.keys(activeTournament.groups || {}),
+                          ...(activeTournament.fixtures || [])
+                            .map(f => f.group)
+                            .filter((g): g is string => Boolean(g) && !isKnockoutGroupName(g)),
+                          'Grupo A',
+                          'Grupo B',
+                          'Grupo C',
+                        ]),
                         'Fase Única',
                         'Cuartos de Final',
                         'Semifinal',
@@ -5690,7 +5950,7 @@ export const App: React.FC = () => {
       {currentView === 'standings' && activeTournament && (
          <div className="space-y-6">
              <div className="flex items-center gap-4 border-b border-white/10 pb-4">
-                 <button onClick={() => setCurrentView('dashboard')} className="text-slate-500 hover:text-white transition">← Volver</button>
+                 <button onClick={() => setCurrentView('dashboard')} className="bg-slate-800/95 hover:bg-slate-700 text-white border border-sky-200/35 px-3 py-2 rounded-lg text-xs font-bold transition shrink-0 min-h-[40px]">← Volver</button>
                  <h2 className="text-3xl font-black text-white uppercase italic tracking-tighter">Tabla de <span className="text-vnl-accent">Posiciones</span></h2>
              </div>
              <StandingsTable tournament={activeTournament} />
@@ -5701,7 +5961,7 @@ export const App: React.FC = () => {
       {currentView === 'stats' && activeTournament && (
           <div className="space-y-6">
              <div className="flex items-center gap-4 border-b border-white/10 pb-4">
-                 <button onClick={() => setCurrentView('dashboard')} className="text-slate-500 hover:text-white transition">← Volver</button>
+                 <button onClick={() => setCurrentView('dashboard')} className="bg-slate-800/95 hover:bg-slate-700 text-white border border-sky-200/35 px-3 py-2 rounded-lg text-xs font-bold transition shrink-0 min-h-[40px]">← Volver</button>
                  <h2 className="text-3xl font-black text-white uppercase italic tracking-tighter">Top <span className="text-vnl-accent">Players</span></h2>
              </div>
              <TopPlayers tournament={activeTournament} />
@@ -7235,10 +7495,19 @@ export const App: React.FC = () => {
       })()}
 
       {/* Player Profile Editor */}
-      {editingPlayer && currentUser && (
+      {editingPlayer && currentUser && (() => {
+          const ownerTeam =
+            registeredTeams.find(t => (t.players || []).some(p => p.id === editingPlayer.id)) ||
+            activeTournament?.teams?.find(t => (t.players || []).some(p => p.id === editingPlayer.id));
+          const canEditThisPlayer =
+            isAdmin ||
+            currentUser.linkedPlayerId === editingPlayer.id ||
+            Boolean(isCoach && coachTeamId && ownerTeam?.id === coachTeamId);
+          return (
           <ProfileEditor 
             player={editingPlayer} 
             currentUser={currentUser}
+            canEditOverride={canEditThisPlayer}
             onClose={() => setEditingPlayer(null)}
             onSave={(updated) => {
                 // 1. Update global registeredTeams pool
@@ -7305,7 +7574,8 @@ export const App: React.FC = () => {
                 setEditingPlayer(null);
             }}
           />
-      )}
+          );
+      })()}
 
       {/* LOCAL REFEREE ROTATION MODAL ONLY (Works even before match goes live, NEVER mutates TV broadcast) */}
       {showRefereeRotationModal && currentUser?.role === 'REFEREE' && (() => {

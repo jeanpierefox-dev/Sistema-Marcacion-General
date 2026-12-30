@@ -2,14 +2,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Peer } from 'peerjs';
 import { QRCodeSVG } from 'qrcode.react';
-import { LiveMatchState, Team, Tournament, User, Player, VarChallengeState, HighlightBroadcastState } from '../types';
+import { LiveMatchState, Team, Tournament, User, Player, VarChallengeState, HighlightBroadcastState, PointLogType } from '../types';
 import { ScoreControl } from './ScoreControl';
 import { RotationView } from './RotationView';
 import { calculateSetWinProbability } from '../services/volleyballPrediction';
 import { getVarRelayOrigins, normalizeVarMatchKey } from '../constants/peerConfig';
 import { clearHighlightVideoFromRelay, getHighlightVideoCandidateUrls, getHighlightVideoUrl, getRelayOriginsForAppState } from '../services/cloud';
 import { HIGHLIGHT_CATEGORIES } from './HighlightPickerModal';
-import { computeStandings } from './StandingsTable';
+import { computeStandings, sortGroupKeys } from './StandingsTable';
 
 const formatLocalFixtureDate = (dateStr?: string): string => {
   if (!dateStr) return '';
@@ -41,7 +41,7 @@ interface TVOverlayProps {
   showScoreboard?: boolean;
   isCloudConnected?: boolean;
   // Control Handlers
-  onPoint?: (teamId: string, type: 'attack' | 'block' | 'ace' | 'opponent_error' | 'yellow_card' | 'red_card', playerId?: string) => void;
+  onPoint?: (teamId: string, type: PointLogType, playerId?: string) => void;
   onSubtractPoint?: (teamId: string) => void;
   onRequestTimeout?: (teamId: string) => void;
   onRequestSub?: (teamId: string) => void;
@@ -2728,7 +2728,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
             }}
           >
               <div className="flex flex-col items-center bg-transparent">
-                  {activeEmphasisLogo ? <img src={activeEmphasisLogo} className="w-44 h-44 sm:w-64 sm:h-64 object-contain" alt="Énfasis" /> : <div className="text-[9rem] sm:text-[14rem]">🏐</div>}
+                  {activeEmphasisLogo ? <img src={activeEmphasisLogo} className="w-56 h-56 sm:w-80 sm:h-80 md:w-96 md:h-96 object-contain drop-shadow-[0_16px_40px_rgba(0,0,0,0.55)]" alt="Énfasis" /> : <div className="text-[11rem] sm:text-[17rem] md:text-[20rem]">🏐</div>}
               </div>
           </div>
       </div>
@@ -5215,7 +5215,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                         src={mainLogo}
                         alt={tournament?.name || 'Torneo'}
                         referrerPolicy="no-referrer"
-                        className="h-11 w-11 sm:h-16 sm:w-16 md:h-20 md:w-20 object-contain"
+                        className="h-14 w-14 sm:h-20 sm:w-20 md:h-24 md:w-24 object-contain"
                       />
                     ) : (
                       <div className="w-11 h-11 sm:w-14 sm:h-14 rounded-xl bg-white/15 border border-white/40 flex items-center justify-center font-black text-lg sm:text-2xl text-white">
@@ -5641,7 +5641,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
         tournament &&
         !match.varChallenge?.isActive &&
         !replayActive && (() => {
-          const allGroupKeys = Object.keys(tournament.groups || {});
+          const allGroupKeys = sortGroupKeys(Object.keys(tournament.groups || {}));
           const filter = activeTvSettings?.standingsGroupFilter || 'ALL';
           const groupsToRender: Array<{ name: string; teamIds: string[] }> =
             allGroupKeys.length > 0
