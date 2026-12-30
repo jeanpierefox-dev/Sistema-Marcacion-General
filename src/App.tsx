@@ -217,6 +217,13 @@ export const App: React.FC = () => {
       return '';
     }
   });
+  const [clubLogoUrl, setClubLogoUrl] = useState<string>('');
+  const [clubBgUrl, setClubBgUrl] = useState<string>('');
+  const clubBrandingKey = isClub && currentUser?.id
+    ? `clubBranding_${currentUser.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`
+    : '';
+  const displayLogoUrl = isClub ? (clubLogoUrl || siteLogoUrl) : siteLogoUrl;
+  const displayBgUrl = isClub ? (clubBgUrl || siteBgUrl) : siteBgUrl;
   const [registeredTeams, setRegisteredTeams] = useState<Team[]>(() => {
     try {
       const cached = localStorage.getItem('vnl_registered_teams');
@@ -658,6 +665,43 @@ export const App: React.FC = () => {
   }, [liveMatch?.status, viewingSetStats, currentUser?.role]);
 
 
+  // --- PER-CLUB BRANDING SYNC (isolated from global siteSettings) ---
+  useEffect(() => {
+    if (!clubBrandingKey) {
+      setClubLogoUrl('');
+      setClubBgUrl('');
+      return;
+    }
+    try {
+      setClubLogoUrl(localStorage.getItem(`vnl_${clubBrandingKey}_logo`) || '');
+      setClubBgUrl(localStorage.getItem(`vnl_${clubBrandingKey}_bg`) || '');
+    } catch {
+      setClubLogoUrl('');
+      setClubBgUrl('');
+    }
+    const unsubClubBranding = syncData<any>(clubBrandingKey, (val) => {
+      if (val && typeof val === 'object') {
+        if (typeof val.logoUrl === 'string') {
+          setClubLogoUrl(val.logoUrl);
+          try {
+            if (val.logoUrl) localStorage.setItem(`vnl_${clubBrandingKey}_logo`, val.logoUrl);
+            else localStorage.removeItem(`vnl_${clubBrandingKey}_logo`);
+          } catch {}
+        }
+        if (typeof val.bgUrl === 'string') {
+          setClubBgUrl(val.bgUrl);
+          try {
+            if (val.bgUrl) localStorage.setItem(`vnl_${clubBrandingKey}_bg`, val.bgUrl);
+            else localStorage.removeItem(`vnl_${clubBrandingKey}_bg`);
+          } catch {}
+        }
+      }
+    });
+    return () => {
+      unsubClubBranding();
+    };
+  }, [clubBrandingKey]);
+
   // --- SYNC HELPERS ---
   const handleUpdateSiteLogo = (url: string) => {
       if (!isAdmin) return;
@@ -676,6 +720,24 @@ export const App: React.FC = () => {
           else localStorage.removeItem('vnl_site_bg');
       } catch {}
       pushData('siteSettings', { logoUrl: siteLogoUrl, bgUrl: url });
+  };
+  const handleUpdateClubLogo = (url: string) => {
+      if (!isClub || !clubBrandingKey) return;
+      setClubLogoUrl(url);
+      try {
+          if (url) localStorage.setItem(`vnl_${clubBrandingKey}_logo`, url);
+          else localStorage.removeItem(`vnl_${clubBrandingKey}_logo`);
+      } catch {}
+      pushData(clubBrandingKey, { logoUrl: url, bgUrl: clubBgUrl });
+  };
+  const handleUpdateClubBg = (url: string) => {
+      if (!isClub || !clubBrandingKey) return;
+      setClubBgUrl(url);
+      try {
+          if (url) localStorage.setItem(`vnl_${clubBrandingKey}_bg`, url);
+          else localStorage.removeItem(`vnl_${clubBrandingKey}_bg`);
+      } catch {}
+      pushData(clubBrandingKey, { logoUrl: clubLogoUrl, bgUrl: url });
   };
   const updateTeams = (newTeamsOrUpdater: Team[] | ((prev: Team[]) => Team[])) => {
       setRegisteredTeams(prev => {
@@ -3483,8 +3545,8 @@ export const App: React.FC = () => {
           currentView={currentView}
           isCloudConnected={isCloudConnected}
           onOpenCloudConfig={() => setShowCloudConfig(true)}
-          siteLogoUrl={siteLogoUrl}
-          siteBgUrl={siteBgUrl}
+          siteLogoUrl={displayLogoUrl}
+          siteBgUrl={displayBgUrl}
           onChangeOwnPassword={(newPassword) => handleUpdateUser({ ...currentUser, password: newPassword })}
         >
       {/* CLOUD CONFIG MODAL */}
@@ -3502,9 +3564,9 @@ export const App: React.FC = () => {
       {currentView === 'home' && (
          <div className="flex flex-col items-center justify-center min-h-[60vh] text-center space-y-6 sm:space-y-8 animate-in fade-in zoom-in-95 duration-500 px-1">
              <div className="relative flex flex-col items-center gap-4">
-                 {siteLogoUrl && (
+                 {displayLogoUrl && (
                    <img
-                     src={siteLogoUrl}
+                     src={displayLogoUrl}
                      alt="Logo Principal"
                      className="relative w-24 h-24 sm:w-28 sm:h-28 object-contain drop-shadow-[0_12px_28px_rgba(0,0,0,0.45)]"
                    />
@@ -5262,10 +5324,10 @@ export const App: React.FC = () => {
             teams={registeredTeams}
             tournaments={tournaments}
             currentUser={currentUser}
-            siteLogoUrl={isAdmin ? siteLogoUrl : undefined}
-            onUpdateSiteLogo={isAdmin ? handleUpdateSiteLogo : undefined}
-            siteBgUrl={isAdmin ? siteBgUrl : undefined}
-            onUpdateSiteBg={isAdmin ? handleUpdateSiteBg : undefined}
+            siteLogoUrl={isAdmin ? siteLogoUrl : isClub ? clubLogoUrl : undefined}
+            onUpdateSiteLogo={isAdmin ? handleUpdateSiteLogo : isClub ? handleUpdateClubLogo : undefined}
+            siteBgUrl={isAdmin ? siteBgUrl : isClub ? clubBgUrl : undefined}
+            onUpdateSiteBg={isAdmin ? handleUpdateSiteBg : isClub ? handleUpdateClubBg : undefined}
             onAddUser={handleAddUser}
             onDeleteUser={handleDeleteUser}
             onUpdateUser={handleUpdateUser}

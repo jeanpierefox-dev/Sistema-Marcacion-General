@@ -342,25 +342,27 @@ export const UserManagement: React.FC<UserManagementProps> = ({
         </div>
       )}
 
-      {/* ADMIN-ONLY: SITE LOGO & CUSTOM BACKGROUND CONFIGURATION */}
-      {isSuperAdmin && (onUpdateSiteLogo || onUpdateSiteBg) && (
+      {/* SITE LOGO & CUSTOM BACKGROUND CONFIGURATION (Global for Admin, personal for Club) */}
+      {(isSuperAdmin || isClubUser) && (onUpdateSiteLogo || onUpdateSiteBg) && (
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
           {onUpdateSiteLogo && (
             <div className="bg-corp-panel/85 backdrop-blur border border-sky-200/15 rounded-2xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-xl">
               <div className="flex items-center gap-4 min-w-0">
                 <div className="w-16 h-16 rounded-xl bg-black/45 border border-white/15 flex items-center justify-center overflow-hidden p-1.5 shrink-0">
                   {siteLogoUrl ? (
-                    <img src={siteLogoUrl} alt="Logo de la página" className="w-full h-full object-contain" />
+                    <img src={siteLogoUrl} alt={isSuperAdmin ? 'Logo de la página' : 'Logo de tu club'} className="w-full h-full object-contain" />
                   ) : (
                     <span className="text-2xl">🏐</span>
                   )}
                 </div>
                 <div className="min-w-0">
                   <h3 className="text-sm font-black text-vnl-accent uppercase tracking-widest">
-                    Logo de la Página
+                    {isSuperAdmin ? 'Logo de la Página' : 'Logo de tu Club'}
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Solo el Administrador puede cambiar el logo principal del sistema.
+                    {isSuperAdmin
+                      ? 'Solo el Administrador puede cambiar el logo principal del sistema.'
+                      : 'Solo visible en tu usuario; no cambia el logo general del sistema.'}
                   </p>
                 </div>
               </div>
@@ -404,10 +406,12 @@ export const UserManagement: React.FC<UserManagementProps> = ({
                   </div>
                   <div className="min-w-0">
                     <h3 className="text-sm font-black text-vnl-accent uppercase tracking-widest">
-                      Fondo de la Página
+                      {isSuperAdmin ? 'Fondo de la Página' : 'Fondo de tu Club'}
                     </h3>
                     <p className="text-xs text-slate-400 mt-0.5">
-                      Solo el Administrador puede subir una imagen propia (con velo sutil azul marino).
+                      {isSuperAdmin
+                        ? 'Solo el Administrador puede subir una imagen propia (con velo sutil azul marino).'
+                        : 'Solo visible en tu usuario; no cambia el fondo general del sistema.'}
                     </p>
                   </div>
                 </div>
