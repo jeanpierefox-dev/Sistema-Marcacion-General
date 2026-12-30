@@ -44,8 +44,8 @@ export const Login: React.FC<LoginProps> = ({ onLogin, users, isCloudConnected, 
   };
 
   return (
-    <div className="min-h-screen flex flex-col items-center justify-center voley-court-bg relative overflow-hidden p-4 sm:p-6">
-      <VolleyballBackdrop showCourt={true} />
+    <div className={`min-h-screen flex flex-col items-center justify-center relative overflow-hidden p-4 sm:p-6 ${siteBgUrl ? 'voley-app-bg' : 'voley-court-bg'}`}>
+      <VolleyballBackdrop siteBgUrl={siteBgUrl} showCourt={!siteBgUrl} />
 
       <button 
         onClick={onOpenCloudConfig}

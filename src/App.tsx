@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Layout } from './components/Layout';
+import { Layout, getRoleDisplayLabel } from './components/Layout';
 import { Court } from './components/Court';
 import { ScoreControl } from './components/ScoreControl';
 import { Login } from './components/Login';
@@ -3440,8 +3440,8 @@ export const App: React.FC = () => {
                      className="relative w-24 h-24 sm:w-28 sm:h-28 object-contain drop-shadow-[0_12px_28px_rgba(0,0,0,0.45)]"
                    />
                  )}
-                 <h1 className="relative text-4xl sm:text-5xl md:text-7xl font-black text-white italic tracking-tighter drop-shadow-[0_6px_20px_rgba(4,12,28,0.45)]">
-                     JSPORT <span className="text-transparent bg-clip-text bg-gradient-to-r from-sky-300 to-cyan-200">MANAGER</span>
+                 <h1 className="relative text-3xl sm:text-5xl md:text-6xl font-black text-white italic tracking-tighter drop-shadow-[0_6px_20px_rgba(4,12,28,0.45)] uppercase">
+                     {getRoleDisplayLabel(currentUser.role)} - <span className="text-transparent bg-clip-text bg-gradient-to-r from-sky-300 to-cyan-200">JSPORT</span>
                  </h1>
              </div>
              

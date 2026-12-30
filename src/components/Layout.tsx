@@ -1,6 +1,26 @@
 
 import React, { ReactNode } from 'react';
-import { User } from '../types';
+import { User, UserRole } from '../types';
+
+export const getRoleDisplayLabel = (role: UserRole): string => {
+  switch (role) {
+    case 'ADMIN':
+      return 'Administrador';
+    case 'MAIN_REFEREE':
+      return 'Árbitro General';
+    case 'REFEREE':
+      return 'Árbitro de Piso';
+    case 'COACH_A':
+    case 'COACH_B':
+      return 'Entrenador';
+    case 'PLAYER':
+      return 'Jugador';
+    case 'VIEWER':
+      return 'Espectador';
+    default:
+      return role;
+  }
+};
 
 interface LayoutProps {
   children: ReactNode;
@@ -35,7 +55,7 @@ export const VolleyballBackdrop: React.FC<{ siteBgUrl?: string; showCourt?: bool
     return (
       <div className="fixed inset-0 pointer-events-none overflow-hidden z-0" aria-hidden="true">
         <div
-          className="absolute inset-0 bg-cover bg-center bg-no-repeat scale-[1.01]"
+          className="absolute inset-0 bg-contain bg-center bg-no-repeat"
           style={{ backgroundImage: `url("${siteBgUrl}")` }}
         />
         <div className="absolute inset-0 bg-gradient-to-t from-[#081833]/82 via-[#0e2c5c]/70 to-[#174080]/68" />
@@ -216,7 +236,7 @@ export const Layout: React.FC<LayoutProps> = ({
                <div className="flex items-center gap-2 sm:gap-3 pl-2 sm:pl-4 border-l border-white/10">
                    <div className="text-right hidden sm:block">
                        <div className="text-xs font-semibold text-white">{currentUser.username}</div>
-                       <div className="text-[10px] text-slate-400 capitalize">{currentUser.role.toLowerCase().replace('_', ' ')}</div>
+                       <div className="text-[10px] text-slate-300 font-medium">{getRoleDisplayLabel(currentUser.role)}</div>
                    </div>
                    <div className="w-8 h-8 bg-corp-accent rounded-full flex items-center justify-center font-bold text-xs text-white shadow-lg ring-2 ring-[#091526]">
                        {currentUser.username[0].toUpperCase()}
