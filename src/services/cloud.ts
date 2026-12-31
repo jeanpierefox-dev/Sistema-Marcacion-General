@@ -238,22 +238,6 @@ const compactForFirestore = (path: string, data: any): any => {
   try {
     if (path === 'liveMatch') {
       const copy: any = { ...data };
-      const compactPlayerList = (list: any) =>
-        Array.isArray(list)
-          ? list.map((p: any) => {
-              if (!p || typeof p !== 'object' || !p.profile) return p;
-              const photo = p.profile.photoUrl;
-              if (typeof photo === 'string' && photo.startsWith('data:') && photo.length > 20000) {
-                return { ...p, profile: { ...p.profile, photoUrl: undefined } };
-              }
-              return p;
-            })
-          : list;
-      copy.rotationA = compactPlayerList(copy.rotationA);
-      copy.rotationB = compactPlayerList(copy.rotationB);
-      copy.benchA = compactPlayerList(copy.benchA);
-      copy.benchB = compactPlayerList(copy.benchB);
-
       if (copy.varChallenge && typeof copy.varChallenge === 'object') {
         const vc: any = { ...copy.varChallenge };
         delete vc.replayFrames;
@@ -284,7 +268,25 @@ const compactForFirestore = (path: string, data: any): any => {
         }
         copy.tvSettings = tv;
       }
-      const s = JSON.stringify(copy);
+      let s = JSON.stringify(copy);
+      if (s.length > 700000) {
+        const compactPlayerList = (list: any) =>
+          Array.isArray(list)
+            ? list.map((p: any) => {
+                if (!p || typeof p !== 'object' || !p.profile) return p;
+                const photo = p.profile.photoUrl;
+                if (typeof photo === 'string' && photo.startsWith('data:') && photo.length > 20000) {
+                  return { ...p, profile: { ...p.profile, photoUrl: '' } };
+                }
+                return p;
+              })
+            : list;
+        copy.rotationA = compactPlayerList(copy.rotationA);
+        copy.rotationB = compactPlayerList(copy.rotationB);
+        copy.benchA = compactPlayerList(copy.benchA);
+        copy.benchB = compactPlayerList(copy.benchB);
+        s = JSON.stringify(copy);
+      }
       return s.length > 750000 ? stripOversizedDataUrls(copy, 12000) : copy;
     }
     if (path === 'tournaments' && Array.isArray(data)) {
@@ -327,8 +329,29 @@ const compactForFirestore = (path: string, data: any): any => {
     }
     if (path === 'teams' && Array.isArray(data)) {
       const s = JSON.stringify(data);
+      if (s.length > 600000) {
+        // Player photos are persisted separately in per-team app_state/teamPhotos_<teamId> docs
+        const leanTeams = data.map((tm: any) => {
+          if (!tm || typeof tm !== 'object') return tm;
+          return {
+            ...tm,
+            players: Array.isArray(tm.players)
+              ? tm.players.map((p: any) =>
+                  p && p.profile && typeof p.profile.photoUrl === 'string' && p.profile.photoUrl.startsWith('data:')
+                    ? { ...p, profile: { ...p.profile, photoUrl: '' } }
+                    : p
+                )
+              : tm.players,
+          };
+        });
+        const leanStr = JSON.stringify(leanTeams);
+        return leanStr.length > 750000 ? stripOversizedDataUrls(leanTeams, 25000) : leanTeams;
+      }
+    }
+    if (path.startsWith('teamPhotos_') && data && typeof data === 'object' && !Array.isArray(data)) {
+      const s = JSON.stringify(data);
       if (s.length > 750000) {
-        return stripOversizedDataUrls(data, 25000);
+        return stripOversizedDataUrls(data, 45000);
       }
     }
   } catch {}

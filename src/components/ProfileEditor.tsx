@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { Player, PlayerProfileDetails, User, PlayerRole } from '../types';
 import { ImageSelectorModal } from './ImageSelectorModal';
-import { PLAYER_AVATAR_PRESETS } from '../constants/sportsAssets';
 import {
   isAnimatedGifDataUrl,
   processUploadedImageFile,
@@ -15,8 +14,6 @@ interface ProfileEditorProps {
   onSave: (updatedPlayer: Player) => void;
   onClose: () => void;
 }
-
-const DEFAULT_AVATAR = PLAYER_AVATAR_PRESETS[0].url;
 
 export const ProfileEditor: React.FC<ProfileEditorProps> = ({ player, currentUser, canEditOverride, onSave, onClose }) => {
   // Allow ADMIN to edit, the player themselves, or the coach of the player's team
@@ -107,7 +104,10 @@ export const ProfileEditor: React.FC<ProfileEditorProps> = ({ player, currentUse
       number: jerseyNumber || 1,
       role: role,
       isCaptain: isCaptain,
-      profile: formData
+      profile: {
+        ...formData,
+        photoUrl: formData.photoUrl || '',
+      }
     });
   };
 
@@ -160,18 +160,39 @@ export const ProfileEditor: React.FC<ProfileEditorProps> = ({ player, currentUse
                     backgroundColor: '#0f172a',
                   }}
                 >
-                  <img 
-                    src={formData.photoUrl || DEFAULT_AVATAR} 
-                    alt={name} 
-                    className="w-full h-full object-contain"
-                  />
+                  {formData.photoUrl ? (
+                    <img
+                      src={formData.photoUrl}
+                      alt={name}
+                      className="w-full h-full object-contain object-bottom"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex flex-col items-center justify-center text-slate-400 px-2 text-center">
+                      <span className="text-3xl mb-1 opacity-70">👤</span>
+                      <span className="text-[10px] font-black uppercase tracking-wider text-amber-300">
+                        Sin foto
+                      </span>
+                    </div>
+                  )}
                   {canEdit && (
                     <div className="absolute inset-0 bg-black/60 flex flex-col items-center justify-center opacity-0 group-hover:opacity-100 transition backdrop-blur-xs">
                       <span className="text-xl mb-1">📷</span>
-                      <span className="text-vnl-accent text-[11px] font-black uppercase tracking-wider">Cambiar Foto</span>
+                      <span className="text-vnl-accent text-[11px] font-black uppercase tracking-wider">
+                        {formData.photoUrl ? 'Cambiar Foto' : 'Subir Foto'}
+                      </span>
                     </div>
                   )}
                 </div>
+                {canEdit && formData.photoUrl && formData.photoUrl !== (player.profile?.photoUrl || '') && (
+                  <p className="text-[10px] font-bold text-emerald-300 text-center -mt-2 mb-3">
+                    Foto cargada · pulsa &ldquo;Guardar Perfil&rdquo;
+                  </p>
+                )}
+                {canEdit && !formData.photoUrl && (
+                  <p className="text-[10px] font-bold text-amber-300/90 text-center -mt-2 mb-3">
+                    No tiene foto guardada para el VS
+                  </p>
+                )}
                 
                 {canEdit ? (
                   <div className="w-full space-y-2 mb-4">

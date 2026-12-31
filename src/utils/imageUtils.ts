@@ -1,6 +1,16 @@
-export const encodeTransparentCanvas = (canvas: HTMLCanvasElement): string => {
-  const webp = canvas.toDataURL('image/webp', 0.9);
-  if (webp.startsWith('data:image/webp')) return webp;
+export const encodeTransparentCanvas = (
+  canvas: HTMLCanvasElement,
+  targetMaxBytes = 65000
+): string => {
+  const webpHigh = canvas.toDataURL('image/webp', 0.88);
+  if (webpHigh.startsWith('data:image/webp')) {
+    if (webpHigh.length <= targetMaxBytes) return webpHigh;
+    const webpMed = canvas.toDataURL('image/webp', 0.74);
+    if (webpMed.length <= targetMaxBytes) return webpMed;
+    const webpLow = canvas.toDataURL('image/webp', 0.58);
+    if (webpLow.length <= targetMaxBytes) return webpLow;
+    return canvas.toDataURL('image/webp', 0.45);
+  }
   return canvas.toDataURL('image/png');
 };
 
@@ -20,7 +30,8 @@ const MAX_GIF_LIMIT_BYTES = 900 * 1024;
 
 export const processUploadedImageFile = (
   file: File,
-  maxSize = 320
+  maxSize = 320,
+  targetMaxBytes = 48000
 ): Promise<ProcessedImageResult> => {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -87,7 +98,7 @@ export const processUploadedImageFile = (
         ctx.clearRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
         // Always preserve alpha transparency (WebP with PNG fallback)
-        resolve({ url: encodeTransparentCanvas(canvas), isGif: false });
+        resolve({ url: encodeTransparentCanvas(canvas, targetMaxBytes), isGif: false });
       };
       img.onerror = () => resolve({ url: rawData, isGif: false });
       img.src = rawData;

@@ -3219,7 +3219,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                                 <img 
                                    src={photoA} 
                                    alt={pA.name}
-                                   className="max-h-full max-w-full object-contain object-bottom z-10 drop-shadow-[0_15px_30px_rgba(0,0,0,0.9)] transition-all"
+                                   className="h-full w-auto max-h-[46vh] max-w-full object-contain object-bottom z-10 drop-shadow-[0_15px_30px_rgba(0,0,0,0.9)] transition-all"
                                 />
                              ) : (
                                 <div className="mb-2 w-32 h-32 md:w-44 md:h-44 bg-gradient-to-br from-blue-950 to-slate-900 border-2 border-cyan-400/30 rounded-2xl shadow-2xl overflow-hidden flex items-center justify-center z-10">
@@ -3294,7 +3294,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                                 <img 
                                    src={photoB} 
                                    alt={pB.name}
-                                   className="max-h-full max-w-full object-contain object-bottom z-10 drop-shadow-[0_15px_30px_rgba(0,0,0,0.9)] transition-all"
+                                   className="h-full w-auto max-h-[46vh] max-w-full object-contain object-bottom z-10 drop-shadow-[0_15px_30px_rgba(0,0,0,0.9)] transition-all"
                                 />
                              ) : (
                                 <div className="mb-2 w-32 h-32 md:w-44 md:h-44 bg-gradient-to-br from-rose-950 to-slate-900 border-2 border-rose-400/30 rounded-2xl shadow-2xl overflow-hidden flex items-center justify-center z-10">

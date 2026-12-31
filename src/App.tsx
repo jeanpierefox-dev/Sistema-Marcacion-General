@@ -17,7 +17,15 @@ import { TournamentBracket } from './components/TournamentBracket';
 import { ProfileEditor } from './components/ProfileEditor';
 import { StreamGuideModal } from './components/StreamGuideModal';
 import { ImageSelectorModal } from './components/ImageSelectorModal';
+import { BulkPlayerPhotosModal } from './components/BulkPlayerPhotosModal';
 import { DailyFlyerModal } from './components/DailyFlyerModal';
+import {
+  getTeamPhotosKey,
+  applyPhotoMapToTeam,
+  mergePlayerPhotoFallback,
+  stripInlinePlayerPhotos,
+  withPlayerPhoto,
+} from './utils/teamPhotos';
 import { 
   Tournament, Team, LiveMatchState, 
   Player, PlayerRole, PlayerStats, PointLogType, MatchSet, RequestItem, User, MatchConfig,
@@ -234,6 +242,12 @@ export const App: React.FC = () => {
     } catch (e) {}
     return [];
   });
+  const registeredTeamsRef = useRef<Team[]>(registeredTeams);
+  registeredTeamsRef.current = registeredTeams;
+  const [teamPhotosByTeam, setTeamPhotosByTeam] = useState<Record<string, Record<string, string>>>({});
+  const teamPhotosRef = useRef<Record<string, Record<string, string>>>({});
+  teamPhotosRef.current = teamPhotosByTeam;
+  const [bulkPhotoTeamId, setBulkPhotoTeamId] = useState<string | null>(null);
   
   // Tournament State
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
@@ -270,11 +284,11 @@ export const App: React.FC = () => {
         return {
           ...tm,
           logoUrl: tm.logoUrl || full.logoUrl,
-          players,
+          players: players.map(p => mergePlayerPhotoFallback(p, teamPhotosByTeam)),
         };
       }),
     };
-  }, [tournaments, activeTournamentId, registeredTeams]);
+  }, [tournaments, activeTournamentId, registeredTeams, teamPhotosByTeam]);
   const canManageTournament = (tourney?: Tournament | null) =>
     Boolean(isAdmin || (isClub && tourney && tourney.ownerId === currentUser?.id));
   const canManageActiveTournament = canManageTournament(activeTournament);
@@ -486,17 +500,27 @@ export const App: React.FC = () => {
                   ? {
                         ...(p.profile || {}),
                         ...fullP.profile,
-                        photoUrl: fullP.profile.photoUrl || p.profile?.photoUrl,
+                        photoUrl: fullP.profile.photoUrl || p.profile?.photoUrl || '',
                     }
                   : p.profile,
           };
+      };
+
+      const findMatchingPoolPlayer = (p: Player, poolPlayers: Player[] = []): Player | undefined => {
+          const byId = poolPlayers.find(fp => fp.id === p.id);
+          if (byId) return byId;
+          const normName = (p.name || '').trim().toLowerCase();
+          if (!normName) return undefined;
+          return poolPlayers.find(
+              fp => fp.number === p.number && (fp.name || '').trim().toLowerCase() === normName
+          );
       };
 
       const hydrateTeamVisuals = (team: Team, pool: Team[]): Team => {
           const full = pool.find(rt => rt.id === team.id);
           if (!full) return { ...team, players: team.players || [] };
           const players = (team.players || []).map(p => {
-              const fullP = (full.players || []).find(fp => fp.id === p.id);
+              const fullP = findMatchingPoolPlayer(p, full.players || []);
               return mergePlayerFromPool(p, fullP);
           });
           // Include any players newly added to the team in registeredTeams
@@ -515,7 +539,7 @@ export const App: React.FC = () => {
           if (pool.length === 0) return players;
           return players.map(p => {
               for (const tm of pool) {
-                  const fullP = (tm.players || []).find(fp => fp.id === p.id);
+                  const fullP = findMatchingPoolPlayer(p, tm.players || []);
                   if (fullP) {
                       return mergePlayerFromPool(p, fullP);
                   }
@@ -538,10 +562,11 @@ export const App: React.FC = () => {
               } catch (e) {}
               return;
           }
-          const loaded = normalizeArray<Team>(val).map(team => ({
-              ...team,
-              players: team.players || []
-          }));
+          const loaded = normalizeArray<Team>(val).map(team => {
+              const base: Team = { ...team, players: team.players || [] };
+              return applyPhotoMapToTeam(base, teamPhotosRef.current[team.id]);
+          });
+          registeredTeamsRef.current = loaded;
           setRegisteredTeams(loaded);
           // Backfill any previously hydrated tournaments/liveMatch with full-resolution logos & photos
           setTournaments(prev => prev.map(t => ({
@@ -564,15 +589,19 @@ export const App: React.FC = () => {
               localStorage.setItem('vnl_registered_teams', JSON.stringify(loaded));
           } catch (e) {}
       });
-      const unsubTourneys = syncData<any>('tournaments', (val) => {
-          let pool: Team[] = [];
+      const getCurrentPool = (): Team[] => {
+          if (registeredTeamsRef.current.length > 0) return registeredTeamsRef.current;
           try {
               const raw = localStorage.getItem('vnl_registered_teams');
               if (raw) {
                   const parsed = JSON.parse(raw);
-                  if (Array.isArray(parsed)) pool = parsed;
+                  if (Array.isArray(parsed)) return parsed;
               }
           } catch {}
+          return [];
+      };
+      const unsubTourneys = syncData<any>('tournaments', (val) => {
+          const pool = getCurrentPool();
           const loaded = normalizeArray<Tournament>(val).map(t => ({
               ...t,
               teams: (t.teams || []).map(tm => hydrateTeamVisuals(tm, pool)),
@@ -586,14 +615,7 @@ export const App: React.FC = () => {
               setLiveMatch(null);
               return;
           }
-          let pool: Team[] = [];
-          try {
-              const raw = localStorage.getItem('vnl_registered_teams');
-              if (raw) {
-                  const parsed = JSON.parse(raw);
-                  if (Array.isArray(parsed)) pool = parsed;
-              }
-          } catch {}
+          const pool = getCurrentPool();
           const nextState: LiveMatchState = {
               ...val,
               rotationA: hydratePlayersFromPool(normalizeArray<Player>(val.rotationA), pool),
@@ -610,6 +632,100 @@ export const App: React.FC = () => {
       });
       return () => { unsubUsers(); unsubSiteSettings(); unsubTeams(); unsubTourneys(); unsubLive(); };
   }, [isCloudConnected]);
+
+  // --- PER-TEAM PLAYER PHOTO SHARD SYNC (bypasses single-doc 1 MiB limit across all participating teams) ---
+  const teamPhotoIdsKey = useMemo(
+    () =>
+      registeredTeams
+        .map(t => t.id)
+        .filter(Boolean)
+        .sort()
+        .join('|'),
+    [registeredTeams]
+  );
+
+  useEffect(() => {
+    if (!isCloudConnected || !teamPhotoIdsKey) return;
+    const teamIds = teamPhotoIdsKey.split('|').filter(Boolean);
+    const unsubs = teamIds.map(teamId => {
+      const shardKey = getTeamPhotosKey(teamId);
+      return syncData<Record<string, string>>(shardKey, (val) => {
+        if (!val || typeof val !== 'object' || Array.isArray(val)) return;
+        const cleanMap: Record<string, string> = {};
+        for (const [playerId, url] of Object.entries(val)) {
+          if (typeof url === 'string' && url.trim().length > 0) {
+            cleanMap[playerId] = url;
+          }
+        }
+        const nextAll = { ...teamPhotosRef.current, [teamId]: cleanMap };
+        teamPhotosRef.current = nextAll;
+        setTeamPhotosByTeam(nextAll);
+
+        setRegisteredTeams(prev => {
+          let changed = false;
+          const next = prev.map(tm => {
+            if (tm.id !== teamId) return tm;
+            const merged = applyPhotoMapToTeam(tm, cleanMap);
+            if (merged !== tm) changed = true;
+            return merged;
+          });
+          if (changed) registeredTeamsRef.current = next;
+          return changed ? next : prev;
+        });
+
+        setTournaments(prev => {
+          let anyChanged = false;
+          const next = prev.map(t => {
+            let tChanged = false;
+            const nextTeams = (t.teams || []).map(tm => {
+              if (tm.id !== teamId) return tm;
+              const merged = applyPhotoMapToTeam(tm, cleanMap);
+              if (merged !== tm) tChanged = true;
+              return merged;
+            });
+            if (tChanged) anyChanged = true;
+            return tChanged ? { ...t, teams: nextTeams } : t;
+          });
+          return anyChanged ? next : prev;
+        });
+
+        setLiveMatch(prev => {
+          if (!prev) return prev;
+          const patchList = (list: Player[]) => {
+            let changed = false;
+            const nextList = (list || []).map(p => {
+              const url = cleanMap[p.id];
+              if (typeof url === 'string' && url.length > 0 && url !== (p.profile?.photoUrl || '')) {
+                changed = true;
+                return withPlayerPhoto(p, url);
+              }
+              return p;
+            });
+            return { changed, nextList };
+          };
+          const rA = patchList(prev.rotationA);
+          const rB = patchList(prev.rotationB);
+          const bA = patchList(prev.benchA);
+          const bB = patchList(prev.benchB);
+          if (!rA.changed && !rB.changed && !bA.changed && !bB.changed) return prev;
+          const next: LiveMatchState = {
+            ...prev,
+            rotationA: rA.nextList,
+            rotationB: rB.nextList,
+            benchA: bA.nextList,
+            benchB: bB.nextList,
+          };
+          liveMatchRef.current = next;
+          return next;
+        });
+      });
+    });
+    return () => {
+      unsubs.forEach(fn => {
+        try { fn(); } catch {}
+      });
+    };
+  }, [isCloudConnected, teamPhotoIdsKey]);
 
   // --- VIEWER AUTO-SYNC LOGIC ---
   useEffect(() => {
@@ -777,16 +893,105 @@ export const App: React.FC = () => {
   const updateTeams = (newTeamsOrUpdater: Team[] | ((prev: Team[]) => Team[])) => {
       setRegisteredTeams(prev => {
           const nextTeams = typeof newTeamsOrUpdater === 'function' ? newTeamsOrUpdater(prev) : newTeamsOrUpdater;
+          registeredTeamsRef.current = nextTeams;
           try {
               localStorage.setItem('vnl_registered_teams', JSON.stringify(nextTeams));
           } catch (e) {
-              console.warn('Could not save teams to localStorage:', e);
+              try {
+                  localStorage.setItem('vnl_registered_teams', JSON.stringify(stripInlinePlayerPhotos(nextTeams)));
+              } catch {
+                  console.warn('Could not save teams to localStorage:', e);
+              }
           }
           pushData('teams', nextTeams).catch(err => {
               console.error('Failed to sync teams to cloud:', err);
           });
           return nextTeams;
       });
+  };
+  const syncTeamPhotoShard = (teamId: string, photoUpdates: Record<string, string>) => {
+      const shardKey = getTeamPhotosKey(teamId);
+      const nextMap: Record<string, string> = { ...(teamPhotosRef.current[teamId] || {}) };
+      for (const [playerId, url] of Object.entries(photoUpdates)) {
+          if (typeof url === 'string' && url.trim().length > 0) {
+              nextMap[playerId] = url;
+          } else {
+              delete nextMap[playerId];
+          }
+      }
+      const nextAll = { ...teamPhotosRef.current, [teamId]: nextMap };
+      teamPhotosRef.current = nextAll;
+      setTeamPhotosByTeam(nextAll);
+      pushData(shardKey, nextMap).catch(err => {
+          console.error(`Failed to sync photos for team ${teamId}:`, err);
+      });
+  };
+  const handleSaveTeamPhotosBatch = (teamId: string, photoUpdates: Record<string, string>) => {
+      const entries = Object.entries(photoUpdates);
+      if (entries.length === 0) return;
+
+      // 1. Persist full photos into dedicated per-team shard (avoids 1 MiB single-doc overflow)
+      syncTeamPhotoShard(teamId, photoUpdates);
+
+      // 2. Update registeredTeams
+      updateTeams(prev => prev.map(tm => {
+          if (tm.id !== teamId) return tm;
+          return {
+              ...tm,
+              players: (tm.players || []).map(p =>
+                  p.id in photoUpdates ? withPlayerPhoto(p, photoUpdates[p.id] || '') : p
+              ),
+          };
+      }));
+
+      // 3. Propagate into tournaments
+      const updatedTournaments = tournaments.map(tourney => {
+          let changed = false;
+          const nextTeams = (tourney.teams || []).map(tm => {
+              if (tm.id !== teamId) return tm;
+              const nextPlayers = (tm.players || []).map(p => {
+                  if (!(p.id in photoUpdates)) return p;
+                  changed = true;
+                  return withPlayerPhoto(p, photoUpdates[p.id] || '');
+              });
+              return { ...tm, players: nextPlayers };
+          });
+          return changed ? { ...tourney, teams: nextTeams } : tourney;
+      });
+      if (updatedTournaments.some((t, i) => t !== tournaments[i])) {
+          updateTournaments(updatedTournaments);
+      }
+
+      // 4. Propagate into liveMatch rotations & benches immediately
+      if (liveMatchRef.current) {
+          const patchList = (list: Player[]) => {
+              let changed = false;
+              const nextList = (list || []).map(p => {
+                  if (!(p.id in photoUpdates)) return p;
+                  changed = true;
+                  return withPlayerPhoto(p, photoUpdates[p.id] || '');
+              });
+              return { changed, nextList };
+          };
+          const cur = liveMatchRef.current;
+          const rA = patchList(cur.rotationA);
+          const rB = patchList(cur.rotationB);
+          const bA = patchList(cur.benchA);
+          const bB = patchList(cur.benchB);
+          if (rA.changed || rB.changed || bA.changed || bB.changed) {
+              updateLiveMatch(prev =>
+                  prev
+                      ? {
+                            ...prev,
+                            rotationA: rA.nextList,
+                            rotationB: rB.nextList,
+                            benchA: bA.nextList,
+                            benchB: bB.nextList,
+                        }
+                      : null
+              );
+          }
+      }
   };
   const updateTournaments = (newTourneys: Tournament[]) => { setTournaments(newTourneys); pushData('tournaments', newTourneys); };
   const liveMatchRef = useRef<LiveMatchState | null>(null);
@@ -2015,7 +2220,7 @@ export const App: React.FC = () => {
               role: gp.role || p.role,
               isCaptain: gp.isCaptain ?? p.isCaptain,
               profile: gp.profile
-                  ? { ...(p.profile || {}), ...gp.profile, photoUrl: gp.profile.photoUrl || p.profile?.photoUrl }
+                  ? { ...(p.profile || {}), ...gp.profile, photoUrl: gp.profile.photoUrl || p.profile?.photoUrl || '' }
                   : p.profile,
           };
       });
@@ -4870,10 +5075,25 @@ export const App: React.FC = () => {
                                                                         <span className="text-xs font-black text-cyan-300">#{previewA.player.number}</span>
                                                                     )}
                                                                 </div>
-                                                                <div className="min-w-0">
+                                                                <div className="min-w-0 flex-1">
                                                                     <div className="text-[11px] font-black text-white truncate">{previewA.player.name}</div>
-                                                                    <div className="text-[9px] font-bold text-cyan-300/90 uppercase truncate">#{previewA.player.number} · {previewA.player.role}</div>
+                                                                    <div className="text-[9px] font-bold text-cyan-300/90 uppercase truncate">
+                                                                        {previewA.photoUrl ? `#${previewA.player.number} · ${previewA.player.role}` : 'Sin foto guardada'}
+                                                                    </div>
                                                                 </div>
+                                                                {vsTeamA && (isAdmin || canEditTeam(vsTeamA.id)) && (
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => {
+                                                                            const canonical = registeredTeams.find(t => t.id === vsTeamA.id)?.players?.find(p => p.id === previewA.player.id) || previewA.player;
+                                                                            setEditingPlayer(canonical);
+                                                                        }}
+                                                                        className="px-2 py-1 rounded-md bg-cyan-500/20 hover:bg-cyan-500/35 border border-cyan-400/40 text-cyan-200 text-[9px] font-black uppercase shrink-0"
+                                                                        title={previewA.photoUrl ? 'Cambiar foto' : 'Subir foto del jugador'}
+                                                                    >
+                                                                        {previewA.photoUrl ? 'Foto' : '+ Foto'}
+                                                                    </button>
+                                                                )}
                                                             </div>
                                                         )}
                                                         <select
@@ -4927,10 +5147,25 @@ export const App: React.FC = () => {
                                                                         <span className="text-xs font-black text-rose-300">#{previewB.player.number}</span>
                                                                     )}
                                                                 </div>
-                                                                <div className="min-w-0">
+                                                                <div className="min-w-0 flex-1">
                                                                     <div className="text-[11px] font-black text-white truncate">{previewB.player.name}</div>
-                                                                    <div className="text-[9px] font-bold text-rose-300/90 uppercase truncate">#{previewB.player.number} · {previewB.player.role}</div>
+                                                                    <div className="text-[9px] font-bold text-rose-300/90 uppercase truncate">
+                                                                        {previewB.photoUrl ? `#${previewB.player.number} · ${previewB.player.role}` : 'Sin foto guardada'}
+                                                                    </div>
                                                                 </div>
+                                                                {vsTeamB && (isAdmin || canEditTeam(vsTeamB.id)) && (
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => {
+                                                                            const canonical = registeredTeams.find(t => t.id === vsTeamB.id)?.players?.find(p => p.id === previewB.player.id) || previewB.player;
+                                                                            setEditingPlayer(canonical);
+                                                                        }}
+                                                                        className="px-2 py-1 rounded-md bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/40 text-rose-200 text-[9px] font-black uppercase shrink-0"
+                                                                        title={previewB.photoUrl ? 'Cambiar foto' : 'Subir foto del jugador'}
+                                                                    >
+                                                                        {previewB.photoUrl ? 'Foto' : '+ Foto'}
+                                                                    </button>
+                                                                )}
                                                             </div>
                                                         )}
                                                         <select
@@ -5347,7 +5582,7 @@ export const App: React.FC = () => {
                                             </span>
                                           )}
                                        </div>
-                                       <div className="flex items-center gap-2 mt-0.5">
+                                       <div className="flex flex-wrap items-center gap-2 mt-0.5">
                                            <span className="text-[11px] font-bold text-slate-400 tracking-wider">
                                                DT: {team.coachName || 'Sin entrenador'}
                                            </span>
@@ -5355,12 +5590,31 @@ export const App: React.FC = () => {
                                            <span className="text-[11px] font-mono text-cyan-400 font-semibold">
                                                {(team.players || []).length} Jugadores
                                            </span>
+                                           <span className="text-slate-600">·</span>
+                                           {(() => {
+                                               const photoCount = (team.players || []).filter(p => Boolean(p.profile?.photoUrl)).length;
+                                               const totalPlayers = (team.players || []).length;
+                                               return (
+                                                   <span className={`text-[11px] font-mono font-semibold ${photoCount > 0 && photoCount === totalPlayers ? 'text-emerald-400' : photoCount > 0 ? 'text-amber-300' : 'text-slate-500'}`}>
+                                                       {photoCount}/{totalPlayers} fotos
+                                                   </span>
+                                               );
+                                           })()}
                                        </div>
                                    </div>
                                </div>
 
                                {editable && (
-                                   <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                                   <div className="flex flex-wrap items-center gap-2 shrink-0 self-end sm:self-center">
+                                       <button
+                                           type="button"
+                                           onClick={() => setBulkPhotoTeamId(team.id)}
+                                           className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-200 hover:text-white font-bold text-xs uppercase tracking-wider transition active:scale-95 min-h-[40px]"
+                                           title="Subir varias fotos de jugadores de este equipo a la vez"
+                                       >
+                                           <span>📸</span>
+                                           <span>Fotos</span>
+                                       </button>
                                        <button 
                                            onClick={() => handleEditTeam(team)} 
                                            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-yellow-500/15 hover:bg-yellow-500/30 border border-yellow-500/40 text-yellow-300 hover:text-yellow-200 font-bold text-xs uppercase tracking-wider transition active:scale-95 min-h-[40px]"
@@ -7803,6 +8057,7 @@ export const App: React.FC = () => {
           const canEditThisPlayer =
             isAdmin ||
             currentUser.linkedPlayerId === editingPlayer.id ||
+            Boolean(isClub && ownerTeam && ownerTeam.ownerId === currentUser.id) ||
             Boolean(isCoach && coachTeamId && ownerTeam?.id === coachTeamId);
           return (
           <ProfileEditor 
@@ -7810,7 +8065,17 @@ export const App: React.FC = () => {
             currentUser={currentUser}
             canEditOverride={canEditThisPlayer}
             onClose={() => setEditingPlayer(null)}
-            onSave={(updated) => {
+            onSave={(rawUpdated) => {
+                const updated: Player = {
+                    ...rawUpdated,
+                    profile: rawUpdated.profile
+                        ? { ...rawUpdated.profile, photoUrl: rawUpdated.profile.photoUrl || '' }
+                        : { bio: '', height: 180, weight: 75, achievements: [], photoUrl: '' },
+                };
+                // 0. Persist player photo into dedicated per-team shard (keeps all teams' photos under Firestore 1 MiB limit)
+                if (ownerTeam?.id) {
+                    syncTeamPhotoShard(ownerTeam.id, { [updated.id]: updated.profile?.photoUrl || '' });
+                }
                 // 1. Update global registeredTeams pool
                 updateTeams(prev => prev.map(t => {
                     const pIndex = (t.players || []).findIndex(p => p.id === updated.id);
@@ -7875,6 +8140,19 @@ export const App: React.FC = () => {
                 setEditingPlayer(null);
             }}
           />
+          );
+      })()}
+
+      {/* Bulk Team Player Photos Uploader */}
+      {bulkPhotoTeamId && (() => {
+          const targetTeam = registeredTeams.find(t => t.id === bulkPhotoTeamId);
+          if (!targetTeam || !canEditTeam(targetTeam.id)) return null;
+          return (
+              <BulkPlayerPhotosModal
+                  team={targetTeam}
+                  onSaveBatch={handleSaveTeamPhotosBatch}
+                  onClose={() => setBulkPhotoTeamId(null)}
+              />
           );
       })()}
 
