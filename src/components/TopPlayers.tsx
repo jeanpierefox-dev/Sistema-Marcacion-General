@@ -213,7 +213,7 @@ const renderPlayerCell = (row: ComputedPlayerRow) => (
   <div className="flex items-center gap-2.5 min-w-[150px]">
     <div className="w-9 h-9 rounded-full bg-black border border-white/15 overflow-hidden shrink-0">
       {row.photoUrl ? (
-        <img src={row.photoUrl} alt={row.name} className="w-full h-full object-cover" />
+        <img src={row.photoUrl} alt={row.name} className="w-full h-full object-cover object-top" />
       ) : (
         <div className="w-full h-full flex items-center justify-center text-[11px] font-black text-slate-400">
           #{row.number}
@@ -473,7 +473,7 @@ export const TopPlayers: React.FC<TopPlayersProps> = ({ tournament }) => {
               </div>
               <div className="w-10 h-10 sm:w-12 sm:h-12 bg-black rounded-full border border-white/10 overflow-hidden shrink-0">
                 {player.photoUrl ? (
-                  <img src={player.photoUrl} alt={player.name} className="w-full h-full object-cover" />
+                  <img src={player.photoUrl} alt={player.name} className="w-full h-full object-cover object-top" />
                 ) : (
                   <div className="w-full h-full flex items-center justify-center text-xs font-bold text-slate-500">
                     #{player.number}

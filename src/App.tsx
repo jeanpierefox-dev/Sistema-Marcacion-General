@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Layout, getRoleDisplayLabel } from './components/Layout';
 import { Court } from './components/Court';
 import { ScoreControl } from './components/ScoreControl';
@@ -239,7 +239,42 @@ export const App: React.FC = () => {
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
   const [activeTournamentId, setActiveTournamentId] = useState<string | null>(null);
   
-  const activeTournament = tournaments.find(t => t.id === activeTournamentId) || null;
+  const activeTournament = useMemo(() => {
+    const raw = tournaments.find(t => t.id === activeTournamentId) || null;
+    if (!raw) return null;
+    if (registeredTeams.length === 0) return raw;
+    return {
+      ...raw,
+      teams: (raw.teams || []).map(tm => {
+        const full = registeredTeams.find(rt => rt.id === tm.id);
+        if (!full) return tm;
+        const players = (tm.players || []).map(p => {
+          const normName = (p.name || '').trim().toLowerCase();
+          const fullP = (full.players || []).find(
+            fp =>
+              fp.id === p.id ||
+              (fp.number === p.number && (fp.name || '').trim().toLowerCase() === normName)
+          );
+          if (!fullP) return p;
+          const photoUrl = fullP.profile?.photoUrl || p.profile?.photoUrl || '';
+          if (!photoUrl && !fullP.profile) return p;
+          return {
+            ...p,
+            profile: {
+              ...(p.profile || {}),
+              ...(fullP.profile || {}),
+              photoUrl,
+            } as Player['profile'],
+          };
+        });
+        return {
+          ...tm,
+          logoUrl: tm.logoUrl || full.logoUrl,
+          players,
+        };
+      }),
+    };
+  }, [tournaments, activeTournamentId, registeredTeams]);
   const canManageTournament = (tourney?: Tournament | null) =>
     Boolean(isAdmin || (isClub && tourney && tourney.ownerId === currentUser?.id));
   const canManageActiveTournament = canManageTournament(activeTournament);
@@ -4778,91 +4813,165 @@ export const App: React.FC = () => {
                                             </div>
 
                                             {/* 2. Selección de Jugadores A y B */}
-                                            <div className="grid grid-cols-2 gap-2">
-                                                {/* Jugador EQ A */}
-                                                <div className="flex flex-col gap-1">
-                                                    <label className="text-[9px] font-black text-cyan-400 uppercase tracking-wider flex items-center justify-between">
-                                                        <span>Jugador EQ. A</span>
-                                                    </label>
-                                                    <select
-                                                        value={liveMatch.tvSettings?.versusPlayerAId || ''}
-                                                        onChange={e => {
-                                                            const val = e.target.value;
-                                                            updateLiveMatch(prev => prev ? {...prev, tvSettings: {...(prev.tvSettings || {style:'horizontal'}), versusPlayerAId: val || undefined}} : null);
-                                                        }}
-                                                        className="p-2 bg-slate-900 border border-cyan-500/30 text-white text-[11px] font-bold outline-none rounded uppercase focus:border-cyan-400"
-                                                    >
-                                                        <option value="">-- Auto (Por Posición) --</option>
-                                                        {[...liveMatch.rotationA, ...liveMatch.benchA].sort((p1, p2) => p1.number - p2.number).map(p => (
-                                                            <option key={p.id} value={p.id}>#{p.number} {p.name} ({p.role})</option>
-                                                        ))}
-                                                    </select>
-                                                    <button
-                                                        onClick={() => {
-                                                            const targetId = liveMatch.tvSettings?.versusPlayerAId || liveMatch.rotationA[0]?.id;
-                                                            if (!targetId) return;
-                                                            const isCurrent = liveMatch.tvSettings?.featuredPlayerId === targetId && liveMatch.tvSettings?.featuredPlayerMode === 'presentation';
-                                                            updateLiveMatch(prev => prev ? {
-                                                                ...prev, 
-                                                                tvSettings: {
-                                                                    ...(prev.tvSettings || {style:'horizontal'}), 
-                                                                    featuredPlayerId: targetId, 
-                                                                    featuredPlayerMode: isCurrent ? null : 'presentation'
-                                                                }
-                                                            } : null);
-                                                        }}
-                                                        className={`py-1.5 px-2 rounded text-[9px] font-black uppercase transition flex items-center justify-center gap-1 ${
-                                                            liveMatch.tvSettings?.featuredPlayerId === (liveMatch.tvSettings?.versusPlayerAId || liveMatch.rotationA[0]?.id) && liveMatch.tvSettings?.featuredPlayerMode === 'presentation'
-                                                                ? 'bg-cyan-500 text-slate-950 shadow-[0_0_10px_rgba(34,211,238,0.5)]'
-                                                                : 'bg-slate-800 text-cyan-300 hover:bg-slate-700'
-                                                        }`}
-                                                    >
-                                                        <span>📸</span> Lanzar Foto A
-                                                    </button>
-                                                </div>
+                                            {(() => {
+                                                const vsFixture = activeTournament.fixtures?.find(f => f.id === liveMatch.matchId);
+                                                const vsTeamA = activeTournament.teams.find(t => t.id === vsFixture?.teamAId);
+                                                const vsTeamB = activeTournament.teams.find(t => t.id === vsFixture?.teamBId);
+                                                const norm = (s?: string) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+                                                const allPlayersA = [...liveMatch.rotationA, ...liveMatch.benchA];
+                                                const allPlayersB = [...liveMatch.rotationB, ...liveMatch.benchB];
+                                                const resolveVsPreview = (
+                                                    explicitId: string | undefined,
+                                                    liveList: Player[],
+                                                    teamPool: Player[]
+                                                ) => {
+                                                    const chosen =
+                                                        (explicitId && (teamPool.find(p => p.id === explicitId) || liveList.find(p => p.id === explicitId))) ||
+                                                        (() => {
+                                                            const f = liveMatch.tvSettings?.versusPositionFilter || '';
+                                                            if (f.startsWith('pos_')) {
+                                                                const idx = Math.max(0, Math.min(5, parseInt(f.replace('pos_', '')) - 1));
+                                                                return liveList[idx] || teamPool[idx];
+                                                            }
+                                                            if (f) {
+                                                                const nf = norm(f);
+                                                                return teamPool.find(p => norm(p.role).includes(nf)) || liveList.find(p => norm(p.role).includes(nf));
+                                                            }
+                                                            return liveList[0] || teamPool[0];
+                                                        })();
+                                                    if (!chosen) return null;
+                                                    const fromTeam = teamPool.find(
+                                                        p => p.id === chosen.id || (p.number === chosen.number && norm(p.name) === norm(chosen.name))
+                                                    );
+                                                    const fromLive = liveList.find(
+                                                        p => p.id === chosen.id || (p.number === chosen.number && norm(p.name) === norm(chosen.name))
+                                                    );
+                                                    return {
+                                                        player: chosen,
+                                                        photoUrl: chosen.profile?.photoUrl || fromTeam?.profile?.photoUrl || fromLive?.profile?.photoUrl || '',
+                                                    };
+                                                };
+                                                const previewA = resolveVsPreview(liveMatch.tvSettings?.versusPlayerAId, allPlayersA, vsTeamA?.players || []);
+                                                const previewB = resolveVsPreview(liveMatch.tvSettings?.versusPlayerBId, allPlayersB, vsTeamB?.players || []);
 
-                                                {/* Jugador EQ B */}
-                                                <div className="flex flex-col gap-1">
-                                                    <label className="text-[9px] font-black text-rose-400 uppercase tracking-wider flex items-center justify-between">
-                                                        <span>Jugador EQ. B</span>
-                                                    </label>
-                                                    <select
-                                                        value={liveMatch.tvSettings?.versusPlayerBId || ''}
-                                                        onChange={e => {
-                                                            const val = e.target.value;
-                                                            updateLiveMatch(prev => prev ? {...prev, tvSettings: {...(prev.tvSettings || {style:'horizontal'}), versusPlayerBId: val || undefined}} : null);
-                                                        }}
-                                                        className="p-2 bg-slate-900 border border-rose-500/30 text-white text-[11px] font-bold outline-none rounded uppercase focus:border-rose-400"
-                                                    >
-                                                        <option value="">-- Auto (Por Posición) --</option>
-                                                        {[...liveMatch.rotationB, ...liveMatch.benchB].sort((p1, p2) => p1.number - p2.number).map(p => (
-                                                            <option key={p.id} value={p.id}>#{p.number} {p.name} ({p.role})</option>
-                                                        ))}
-                                                    </select>
-                                                    <button
-                                                        onClick={() => {
-                                                            const targetId = liveMatch.tvSettings?.versusPlayerBId || liveMatch.rotationB[0]?.id;
-                                                            if (!targetId) return;
-                                                            const isCurrent = liveMatch.tvSettings?.featuredPlayerId === targetId && liveMatch.tvSettings?.featuredPlayerMode === 'presentation';
-                                                            updateLiveMatch(prev => prev ? {
-                                                                ...prev, 
-                                                                tvSettings: {
-                                                                    ...(prev.tvSettings || {style:'horizontal'}), 
-                                                                    featuredPlayerId: targetId, 
-                                                                    featuredPlayerMode: isCurrent ? null : 'presentation'
-                                                                }
-                                                            } : null);
-                                                        }}
-                                                        className={`py-1.5 px-2 rounded text-[9px] font-black uppercase transition flex items-center justify-center gap-1 ${
-                                                            liveMatch.tvSettings?.featuredPlayerId === (liveMatch.tvSettings?.versusPlayerBId || liveMatch.rotationB[0]?.id) && liveMatch.tvSettings?.featuredPlayerMode === 'presentation'
-                                                                ? 'bg-rose-500 text-white shadow-[0_0_10px_rgba(244,63,94,0.5)]'
-                                                                : 'bg-slate-800 text-rose-300 hover:bg-slate-700'
-                                                        }`}
-                                                    >
-                                                        <span>📸</span> Lanzar Foto B
-                                                    </button>
+                                                return (
+                                                <div className="grid grid-cols-2 gap-2">
+                                                    {/* Jugador EQ A */}
+                                                    <div className="flex flex-col gap-1.5">
+                                                        <label className="text-[9px] font-black text-cyan-400 uppercase tracking-wider flex items-center justify-between">
+                                                            <span>Jugador EQ. A</span>
+                                                        </label>
+                                                        {previewA && (
+                                                            <div className="flex items-center gap-2 p-1.5 rounded-lg bg-cyan-950/35 border border-cyan-500/25">
+                                                                <div className="w-10 h-10 rounded-lg bg-black/60 border border-cyan-400/40 overflow-hidden shrink-0 flex items-center justify-center">
+                                                                    {previewA.photoUrl ? (
+                                                                        <img src={previewA.photoUrl} alt={previewA.player.name} className="w-full h-full object-cover object-top" />
+                                                                    ) : (
+                                                                        <span className="text-xs font-black text-cyan-300">#{previewA.player.number}</span>
+                                                                    )}
+                                                                </div>
+                                                                <div className="min-w-0">
+                                                                    <div className="text-[11px] font-black text-white truncate">{previewA.player.name}</div>
+                                                                    <div className="text-[9px] font-bold text-cyan-300/90 uppercase truncate">#{previewA.player.number} · {previewA.player.role}</div>
+                                                                </div>
+                                                            </div>
+                                                        )}
+                                                        <select
+                                                            value={liveMatch.tvSettings?.versusPlayerAId || ''}
+                                                            onChange={e => {
+                                                                const val = e.target.value;
+                                                                updateLiveMatch(prev => prev ? {...prev, tvSettings: {...(prev.tvSettings || {style:'horizontal'}), versusPlayerAId: val || undefined}} : null);
+                                                            }}
+                                                            className="p-2 bg-slate-900 border border-cyan-500/30 text-white text-[11px] font-bold outline-none rounded uppercase focus:border-cyan-400"
+                                                        >
+                                                            <option value="">-- Auto (Por Posición) --</option>
+                                                            {allPlayersA.sort((p1, p2) => p1.number - p2.number).map(p => (
+                                                                <option key={p.id} value={p.id}>#{p.number} {p.name} ({p.role})</option>
+                                                            ))}
+                                                        </select>
+                                                        <button
+                                                            onClick={() => {
+                                                                const targetId = liveMatch.tvSettings?.versusPlayerAId || liveMatch.rotationA[0]?.id;
+                                                                if (!targetId) return;
+                                                                const isCurrent = liveMatch.tvSettings?.featuredPlayerId === targetId && liveMatch.tvSettings?.featuredPlayerMode === 'presentation';
+                                                                updateLiveMatch(prev => prev ? {
+                                                                    ...prev, 
+                                                                    tvSettings: {
+                                                                        ...(prev.tvSettings || {style:'horizontal'}), 
+                                                                        featuredPlayerId: targetId, 
+                                                                        featuredPlayerMode: isCurrent ? null : 'presentation'
+                                                                    }
+                                                                } : null);
+                                                            }}
+                                                            className={`py-1.5 px-2 rounded text-[9px] font-black uppercase transition flex items-center justify-center gap-1 ${
+                                                                liveMatch.tvSettings?.featuredPlayerId === (liveMatch.tvSettings?.versusPlayerAId || liveMatch.rotationA[0]?.id) && liveMatch.tvSettings?.featuredPlayerMode === 'presentation'
+                                                                    ? 'bg-cyan-500 text-slate-950 shadow-[0_0_10px_rgba(34,211,238,0.5)]'
+                                                                    : 'bg-slate-800 text-cyan-300 hover:bg-slate-700'
+                                                            }`}
+                                                        >
+                                                            <span>📸</span> Lanzar Foto A
+                                                        </button>
+                                                    </div>
+
+                                                    {/* Jugador EQ B */}
+                                                    <div className="flex flex-col gap-1.5">
+                                                        <label className="text-[9px] font-black text-rose-400 uppercase tracking-wider flex items-center justify-between">
+                                                            <span>Jugador EQ. B</span>
+                                                        </label>
+                                                        {previewB && (
+                                                            <div className="flex items-center gap-2 p-1.5 rounded-lg bg-rose-950/35 border border-rose-500/25">
+                                                                <div className="w-10 h-10 rounded-lg bg-black/60 border border-rose-400/40 overflow-hidden shrink-0 flex items-center justify-center">
+                                                                    {previewB.photoUrl ? (
+                                                                        <img src={previewB.photoUrl} alt={previewB.player.name} className="w-full h-full object-cover object-top" />
+                                                                    ) : (
+                                                                        <span className="text-xs font-black text-rose-300">#{previewB.player.number}</span>
+                                                                    )}
+                                                                </div>
+                                                                <div className="min-w-0">
+                                                                    <div className="text-[11px] font-black text-white truncate">{previewB.player.name}</div>
+                                                                    <div className="text-[9px] font-bold text-rose-300/90 uppercase truncate">#{previewB.player.number} · {previewB.player.role}</div>
+                                                                </div>
+                                                            </div>
+                                                        )}
+                                                        <select
+                                                            value={liveMatch.tvSettings?.versusPlayerBId || ''}
+                                                            onChange={e => {
+                                                                const val = e.target.value;
+                                                                updateLiveMatch(prev => prev ? {...prev, tvSettings: {...(prev.tvSettings || {style:'horizontal'}), versusPlayerBId: val || undefined}} : null);
+                                                            }}
+                                                            className="p-2 bg-slate-900 border border-rose-500/30 text-white text-[11px] font-bold outline-none rounded uppercase focus:border-rose-400"
+                                                        >
+                                                            <option value="">-- Auto (Por Posición) --</option>
+                                                            {allPlayersB.sort((p1, p2) => p1.number - p2.number).map(p => (
+                                                                <option key={p.id} value={p.id}>#{p.number} {p.name} ({p.role})</option>
+                                                            ))}
+                                                        </select>
+                                                        <button
+                                                            onClick={() => {
+                                                                const targetId = liveMatch.tvSettings?.versusPlayerBId || liveMatch.rotationB[0]?.id;
+                                                                if (!targetId) return;
+                                                                const isCurrent = liveMatch.tvSettings?.featuredPlayerId === targetId && liveMatch.tvSettings?.featuredPlayerMode === 'presentation';
+                                                                updateLiveMatch(prev => prev ? {
+                                                                    ...prev, 
+                                                                    tvSettings: {
+                                                                        ...(prev.tvSettings || {style:'horizontal'}), 
+                                                                        featuredPlayerId: targetId, 
+                                                                        featuredPlayerMode: isCurrent ? null : 'presentation'
+                                                                    }
+                                                                } : null);
+                                                            }}
+                                                            className={`py-1.5 px-2 rounded text-[9px] font-black uppercase transition flex items-center justify-center gap-1 ${
+                                                                liveMatch.tvSettings?.featuredPlayerId === (liveMatch.tvSettings?.versusPlayerBId || liveMatch.rotationB[0]?.id) && liveMatch.tvSettings?.featuredPlayerMode === 'presentation'
+                                                                    ? 'bg-rose-500 text-white shadow-[0_0_10px_rgba(244,63,94,0.5)]'
+                                                                    : 'bg-slate-800 text-rose-300 hover:bg-slate-700'
+                                                            }`}
+                                                        >
+                                                            <span>📸</span> Lanzar Foto B
+                                                        </button>
+                                                    </div>
                                                 </div>
-                                            </div>
+                                                );
+                                            })()}
 
                                             {/* Botón Principal para Activar / Desactivar Versus en TV */}
                                             <button

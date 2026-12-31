@@ -3138,6 +3138,29 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
 
           if (!pA || !pB) return null;
 
+          const resolveVersusPhotoUrl = (player: Player, team: Team, livePool: Player[]): string => {
+              if (player.profile?.photoUrl) return player.profile.photoUrl;
+              const norm = (s?: string) => (s || '').trim().toLowerCase();
+              const pName = norm(player.name);
+              const searchPools = [
+                  livePool,
+                  team.players || [],
+                  ...(tournament?.teams || []).map(t => t.players || []),
+              ];
+              for (const pool of searchPools) {
+                  const byId = pool.find(cand => cand.id === player.id && cand.profile?.photoUrl);
+                  if (byId?.profile?.photoUrl) return byId.profile.photoUrl;
+              }
+              for (const pool of searchPools) {
+                  const byMatch = pool.find(
+                      cand => cand.number === player.number && norm(cand.name) === pName && cand.profile?.photoUrl
+                  );
+                  if (byMatch?.profile?.photoUrl) return byMatch.profile.photoUrl;
+              }
+              return '';
+          };
+          const photoA = resolveVersusPhotoUrl(pA, teamA, [...match.rotationA, ...match.benchA]);
+          const photoB = resolveVersusPhotoUrl(pB, teamB, [...match.rotationB, ...match.benchB]);
 
           const stA = scoresA[pA.id] || {pts:0,att:0,blk:0,srv:0,attTot:1};
           const stB = scoresB[pB.id] || {pts:0,att:0,blk:0,srv:0,attTot:1};
@@ -3190,24 +3213,26 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                  <div className="flex w-full items-end justify-between h-[52vh] relative px-2">
                      
                      {/* JUGADOR IZQUIERDO (AVANZADO AL EXTREMO IZQUIERDO) */}
-                     <div className="w-[25%] md:w-[27%] h-[115%] relative flex flex-col items-center justify-end z-10 shrink-0">
-                         {pA.profile?.photoUrl ? (
-                            <img 
-                               src={pA.profile.photoUrl} 
-                               alt={pA.name}
-                               className="absolute bottom-0 h-full object-contain mb-10 z-10 drop-shadow-[0_15px_30px_rgba(0,0,0,0.9)] transition-all"
-                            />
-                         ) : (
-                            <div className="absolute bottom-16 w-36 h-36 md:w-48 md:h-48 bg-gradient-to-br from-blue-950 to-slate-900 border-2 border-cyan-400/30 rounded-2xl shadow-2xl overflow-hidden flex items-center justify-center z-10">
-                                {teamA.logoUrl ? (
-                                   <img src={teamA.logoUrl} className="w-full h-full object-cover p-2" alt={teamA.name} />
-                                ) : (
-                                   <div className="text-cyan-400 font-black text-5xl">{teamA.name.substring(0,3).toUpperCase()}</div>
-                                )}
-                            </div>
-                         )}
+                     <div className="w-[25%] md:w-[27%] h-[112%] relative flex flex-col items-center justify-end z-10 shrink-0">
+                         <div className="flex-1 w-full flex items-end justify-center overflow-visible pb-1 min-h-0">
+                             {photoA ? (
+                                <img 
+                                   src={photoA} 
+                                   alt={pA.name}
+                                   className="max-h-full max-w-full object-contain object-bottom z-10 drop-shadow-[0_15px_30px_rgba(0,0,0,0.9)] transition-all"
+                                />
+                             ) : (
+                                <div className="mb-2 w-32 h-32 md:w-44 md:h-44 bg-gradient-to-br from-blue-950 to-slate-900 border-2 border-cyan-400/30 rounded-2xl shadow-2xl overflow-hidden flex items-center justify-center z-10">
+                                    {teamA.logoUrl ? (
+                                       <img src={teamA.logoUrl} className="w-full h-full object-contain p-3" alt={teamA.name} />
+                                    ) : (
+                                       <div className="text-cyan-400 font-black text-5xl">{teamA.name.substring(0,3).toUpperCase()}</div>
+                                    )}
+                                </div>
+                             )}
+                         </div>
                          {/* Placa con Nombre y Rol en el extremo izquierdo */}
-                         <div className="w-full max-w-[260px] text-white font-black italic bg-gradient-to-r from-blue-700 via-indigo-700 to-blue-900 px-3 py-2 rounded-t-2xl z-30 shadow-[0_-5px_25px_rgba(0,0,0,0.8)] flex flex-col items-center justify-center border-t-2 border-x border-cyan-400">
+                         <div className="w-full max-w-[260px] text-white font-black italic bg-gradient-to-r from-blue-700 via-indigo-700 to-blue-900 px-3 py-2 rounded-t-2xl z-30 shadow-[0_-5px_25px_rgba(0,0,0,0.8)] flex flex-col items-center justify-center border-t-2 border-x border-cyan-400 shrink-0">
                             <span className="text-[10px] md:text-xs font-mono font-bold tracking-wider bg-black/40 px-2 py-0.5 rounded-full text-cyan-300 uppercase mb-0.5">
                                {formatRoleSpanish(pA.role)} #{pA.number}
                             </span>
@@ -3263,24 +3288,26 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                      </div>
 
                      {/* JUGADOR DERECHO (AVANZADO AL EXTREMO DERECHO) */}
-                     <div className="w-[25%] md:w-[27%] h-[115%] relative flex flex-col items-center justify-end z-10 shrink-0">
-                         {pB.profile?.photoUrl ? (
-                            <img 
-                               src={pB.profile.photoUrl} 
-                               alt={pB.name}
-                               className="absolute bottom-0 h-full object-contain mb-10 z-10 drop-shadow-[0_15px_30px_rgba(0,0,0,0.9)] scale-x-[-1] transition-all"
-                            />
-                         ) : (
-                            <div className="absolute bottom-16 w-36 h-36 md:w-48 md:h-48 bg-gradient-to-br from-rose-950 to-slate-900 border-2 border-rose-400/30 rounded-2xl shadow-2xl overflow-hidden flex items-center justify-center z-10">
-                                {teamB.logoUrl ? (
-                                   <img src={teamB.logoUrl} className="w-full h-full object-cover p-2" alt={teamB.name} />
-                                ) : (
-                                   <div className="text-rose-400 font-black text-5xl">{teamB.name.substring(0,3).toUpperCase()}</div>
-                                )}
-                            </div>
-                         )}
+                     <div className="w-[25%] md:w-[27%] h-[112%] relative flex flex-col items-center justify-end z-10 shrink-0">
+                         <div className="flex-1 w-full flex items-end justify-center overflow-visible pb-1 min-h-0">
+                             {photoB ? (
+                                <img 
+                                   src={photoB} 
+                                   alt={pB.name}
+                                   className="max-h-full max-w-full object-contain object-bottom z-10 drop-shadow-[0_15px_30px_rgba(0,0,0,0.9)] transition-all"
+                                />
+                             ) : (
+                                <div className="mb-2 w-32 h-32 md:w-44 md:h-44 bg-gradient-to-br from-rose-950 to-slate-900 border-2 border-rose-400/30 rounded-2xl shadow-2xl overflow-hidden flex items-center justify-center z-10">
+                                    {teamB.logoUrl ? (
+                                       <img src={teamB.logoUrl} className="w-full h-full object-contain p-3" alt={teamB.name} />
+                                    ) : (
+                                       <div className="text-rose-400 font-black text-5xl">{teamB.name.substring(0,3).toUpperCase()}</div>
+                                    )}
+                                </div>
+                             )}
+                         </div>
                          {/* Placa con Nombre y Rol en el extremo derecho */}
-                         <div className="w-full max-w-[260px] text-white font-black italic bg-gradient-to-l from-rose-700 via-pink-700 to-rose-900 px-3 py-2 rounded-t-2xl z-30 shadow-[0_-5px_25px_rgba(0,0,0,0.8)] flex flex-col items-center justify-center border-t-2 border-x border-rose-400">
+                         <div className="w-full max-w-[260px] text-white font-black italic bg-gradient-to-l from-rose-700 via-pink-700 to-rose-900 px-3 py-2 rounded-t-2xl z-30 shadow-[0_-5px_25px_rgba(0,0,0,0.8)] flex flex-col items-center justify-center border-t-2 border-x border-rose-400 shrink-0">
                             <span className="text-[10px] md:text-xs font-mono font-bold tracking-wider bg-black/40 px-2 py-0.5 rounded-full text-rose-300 uppercase mb-0.5">
                                {formatRoleSpanish(pB.role)} #{pB.number}
                             </span>
