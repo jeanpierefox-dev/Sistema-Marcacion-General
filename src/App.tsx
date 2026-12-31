@@ -26,6 +26,7 @@ import {
   stripInlinePlayerPhotos,
   withPlayerPhoto,
 } from './utils/teamPhotos';
+import { downloadPlayerCard } from './utils/playerCardExport';
 import { 
   Tournament, Team, LiveMatchState, 
   Player, PlayerRole, PlayerStats, PointLogType, MatchSet, RequestItem, User, MatchConfig,
@@ -5757,9 +5758,30 @@ export const App: React.FC = () => {
                                          className={`bg-black/30 hover:bg-white/10 p-2.5 rounded-xl border border-white/5 ${editable ? 'hover:border-vnl-accent/50' : 'hover:border-white/20'} flex flex-col items-center cursor-pointer transition-all duration-150 group/player relative`}
                                          title={editable ? `Toca para editar ficha de ${p.name}` : `Ver ficha de ${p.name}`}
                                        >
+                                           <button
+                                               type="button"
+                                               onClick={(e) => {
+                                                   e.stopPropagation();
+                                                   const cupForTeam =
+                                                     activeTournament && (activeTournament.teams || []).some(tm => tm.id === team.id)
+                                                       ? activeTournament
+                                                       : scopedTournaments.find(t => (t.teams || []).some(tm => tm.id === team.id));
+                                                   downloadPlayerCard({
+                                                       player: p,
+                                                       team,
+                                                       tournamentName: cupForTeam?.name,
+                                                       appLogoUrl: displayLogoUrl,
+                                                   });
+                                               }}
+                                               className="absolute top-1 left-1 w-6 h-6 rounded-md bg-emerald-500/85 hover:bg-emerald-400 text-slate-950 flex items-center justify-center text-[11px] shadow transition active:scale-95"
+                                               title={`Descargar ficha de ${p.name}`}
+                                               aria-label={`Descargar ficha de ${p.name}`}
+                                           >
+                                               📥
+                                           </button>
                                            <div className="w-9 h-9 rounded-full bg-slate-800 flex items-center justify-center text-xs font-black text-white mb-1.5 overflow-hidden border border-white/10 group-hover/player:border-vnl-accent">
                                                {p.profile?.photoUrl ? (
-                                                   <img src={p.profile.photoUrl} alt={p.name} className="w-full h-full object-cover" />
+                                                   <img src={p.profile.photoUrl} alt={p.name} className="w-full h-full object-cover object-top" />
                                                ) : (
                                                    `#${p.number}`
                                                )}

@@ -157,28 +157,40 @@ export const ProfileEditor: React.FC<ProfileEditorProps> = ({
           className="bg-vnl-panel border border-white/20 rounded-2xl shadow-[0_0_50px_rgba(0,0,0,0.8)] w-full max-w-3xl flex flex-col max-h-[92vh] overflow-hidden"
         >
           {/* Top Bar */}
-          <div className="p-4 sm:p-5 border-b border-white/10 flex justify-between items-center bg-black/40 shrink-0">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-vnl-accent/20 border border-vnl-accent/40 flex items-center justify-center text-vnl-accent text-lg">
+          <div className="p-3.5 sm:p-5 border-b border-white/10 flex justify-between items-center gap-2 bg-black/40 shrink-0">
+            <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+              <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-vnl-accent/20 border border-vnl-accent/40 flex items-center justify-center text-vnl-accent text-lg shrink-0">
                 👤
               </div>
-              <div>
-                <h2 className="text-base sm:text-xl font-black text-white uppercase italic tracking-tighter">
+              <div className="min-w-0">
+                <h2 className="text-sm sm:text-xl font-black text-white uppercase italic tracking-tighter truncate">
                   {canEdit ? 'Editar Perfil del Jugador' : 'Ficha del Jugador'}
                 </h2>
-                <span className="text-[11px] text-slate-400 font-bold uppercase tracking-wider">
+                <span className="text-[10px] sm:text-[11px] text-slate-400 font-bold uppercase tracking-wider block truncate">
                   #{player.number} · {player.name}
                 </span>
               </div>
             </div>
-            <button 
-              type="button" 
-              onClick={onClose} 
-              className="w-9 h-9 rounded-lg bg-white/5 hover:bg-white/15 text-slate-400 hover:text-white flex items-center justify-center text-lg font-bold transition active:scale-95"
-              aria-label="Cerrar modal"
-            >
-              ✕
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleDownloadCard}
+                disabled={isDownloadingCard}
+                className="px-3 sm:px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black uppercase text-[11px] tracking-wider transition shadow-[0_0_15px_rgba(16,185,129,0.35)] flex items-center gap-1.5 min-h-[38px] active:scale-95 disabled:opacity-50"
+                title="Descargar ficha del jugador en imagen PNG"
+              >
+                <span>📥</span>
+                <span>{isDownloadingCard ? 'Generando...' : 'Descargar Ficha'}</span>
+              </button>
+              <button 
+                type="button" 
+                onClick={onClose} 
+                className="w-9 h-9 rounded-lg bg-white/5 hover:bg-white/15 text-slate-400 hover:text-white flex items-center justify-center text-lg font-bold transition active:scale-95"
+                aria-label="Cerrar modal"
+              >
+                ✕
+              </button>
+            </div>
           </div>
 
           {/* Scrollable Form Body */}
@@ -537,7 +549,7 @@ export const ProfileEditor: React.FC<ProfileEditorProps> = ({
                 type="button"
                 onClick={handleDownloadCard}
                 disabled={isDownloadingCard}
-                className="px-4 sm:px-5 py-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/40 text-emerald-200 hover:text-white font-black uppercase text-xs tracking-wider transition min-h-[44px] flex items-center gap-2 disabled:opacity-50"
+                className="px-4 sm:px-5 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black uppercase text-xs tracking-wider transition shadow-[0_0_18px_rgba(16,185,129,0.35)] min-h-[44px] flex items-center gap-2 disabled:opacity-50"
               >
                 <span>📥</span>
                 <span>{isDownloadingCard ? 'Generando...' : 'Descargar Ficha'}</span>
