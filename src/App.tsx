@@ -248,6 +248,8 @@ export const App: React.FC = () => {
   const teamPhotosRef = useRef<Record<string, Record<string, string>>>({});
   teamPhotosRef.current = teamPhotosByTeam;
   const [bulkPhotoTeamId, setBulkPhotoTeamId] = useState<string | null>(null);
+  const [teamsCupFilter, setTeamsCupFilter] = useState<'ACTIVE_CUP' | 'ALL'>('ACTIVE_CUP');
+  const [addNewTeamToActiveCup, setAddNewTeamToActiveCup] = useState(true);
   
   // Tournament State
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
@@ -1072,6 +1074,20 @@ export const App: React.FC = () => {
             if (exists) return prev.map(t => t.id === newTeam.id ? newTeam : t);
             return [...prev, newTeam];
         });
+        const targetCup =
+          activeTournament ||
+          (liveMatchRef.current?.matchId
+            ? scopedTournaments.find(t => (t.fixtures || []).some(f => f.id === liveMatchRef.current?.matchId))
+            : null) ||
+          null;
+        if (teamsCupFilter === 'ACTIVE_CUP' && addNewTeamToActiveCup && targetCup && canManageTournament(targetCup)) {
+            const nextTournaments = tournaments.map(tourney => {
+                if (tourney.id !== targetCup.id) return tourney;
+                if ((tourney.teams || []).some(tm => tm.id === newTeam.id)) return tourney;
+                return { ...tourney, teams: [...(tourney.teams || []), newTeam] };
+            });
+            updateTournaments(nextTournaments);
+        }
     }
     setNewTeamName(''); 
     setNewTeamCoach(''); 
@@ -3822,7 +3838,7 @@ export const App: React.FC = () => {
                      <h3 className="text-lg sm:text-xl font-bold text-white uppercase italic">Torneos</h3>
                      <p className="text-xs sm:text-sm text-slate-300/80 mt-1">Gestionar campeonatos y fixtures</p>
                  </button>
-                 <button onClick={() => setCurrentView('teams')} className="bg-corp-panel/95 hover:bg-[#102342] border border-sky-200/15 hover:border-sky-300/40 shadow-xl p-5 sm:p-6 rounded-xl group transition duration-300 min-h-[110px]">
+                 <button onClick={() => { setTeamsCupFilter('ACTIVE_CUP'); setCurrentView('teams'); }} className="bg-corp-panel/95 hover:bg-[#102342] border border-sky-200/15 hover:border-sky-300/40 shadow-xl p-5 sm:p-6 rounded-xl group transition duration-300 min-h-[110px]">
                      <span className="text-3xl sm:text-4xl mb-2 block group-hover:scale-110 transition">👥</span>
                      <h3 className="text-lg sm:text-xl font-bold text-white uppercase italic">Equipos</h3>
                      <p className="text-xs sm:text-sm text-slate-300/80 mt-1">Administrar plantillas y jugadores</p>
@@ -3925,6 +3941,7 @@ export const App: React.FC = () => {
                    </div>
                    
                    <div className="flex flex-wrap gap-2 w-full md:w-auto">
+                       <button onClick={() => { setTeamsCupFilter('ACTIVE_CUP'); setCurrentView('teams'); }} className="flex-1 sm:flex-none bg-slate-700/90 hover:bg-slate-600 text-white border border-sky-200/35 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px] shadow-sm">Equipos</button>
                        <button onClick={() => setCurrentView('fixture')} className="flex-1 sm:flex-none bg-slate-700/90 hover:bg-slate-600 text-white border border-sky-200/35 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px] shadow-sm">Fixture</button>
                        <button onClick={() => setCurrentView('standings')} className="flex-1 sm:flex-none bg-slate-700/90 hover:bg-slate-600 text-white border border-sky-200/35 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px] shadow-sm">Tabla</button>
                        <button onClick={() => setCurrentView('stats')} className="flex-1 sm:flex-none bg-slate-700/90 hover:bg-slate-600 text-white border border-sky-200/35 px-3.5 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition min-h-[42px] shadow-sm">Estadísticas</button>
@@ -5381,10 +5398,67 @@ export const App: React.FC = () => {
       )}
       
       {/* 4. TEAMS MANAGEMENT VIEW */}
-      {currentView === 'teams' && (
+      {currentView === 'teams' && (() => {
+          const playingCup =
+            activeTournament ||
+            (liveMatch?.matchId
+              ? scopedTournaments.find(t => (t.fixtures || []).some(f => f.id === liveMatch.matchId))
+              : null) ||
+            null;
+          const filteringByCup = teamsCupFilter === 'ACTIVE_CUP' && Boolean(playingCup);
+          const cupTeamIds = new Set((playingCup?.teams || []).map(t => t.id));
+          const visibleTeams = filteringByCup
+            ? scopedTeams.filter(t => cupTeamIds.has(t.id))
+            : scopedTeams;
+          const availableCupsForFilter = isCoach
+            ? scopedTournaments.filter(t =>
+                Array.isArray(currentUser.allowedTournamentIds)
+                  ? currentUser.allowedTournamentIds.includes(t.id)
+                  : Boolean(coachTeamId && (t.teams || []).some(tm => tm.id === coachTeamId))
+              )
+            : scopedTournaments;
+
+          return (
           <div className="space-y-8 animate-in slide-in-from-right-4">
-               <div className="flex justify-between items-center border-b border-white/10 pb-4">
-                   <h2 className="text-3xl font-black text-white uppercase italic tracking-tighter">Gestión de <span className="text-vnl-accent">Equipos</span></h2>
+               <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-white/10 pb-4">
+                   <div className="min-w-0">
+                       <h2 className="text-3xl font-black text-white uppercase italic tracking-tighter">Gestión de <span className="text-vnl-accent">Equipos</span></h2>
+                       <p className="text-xs font-bold text-slate-300/90 uppercase tracking-wider mt-1">
+                           {filteringByCup && playingCup
+                               ? `Copa en juego: ${playingCup.name} · ${visibleTeams.length} equipo${visibleTeams.length === 1 ? '' : 's'}`
+                               : `Mostrando todos los equipos · ${visibleTeams.length}`}
+                       </p>
+                   </div>
+                   {(availableCupsForFilter.length > 0 || isTenantManager) && (
+                       <div className="flex flex-wrap items-center gap-2 shrink-0">
+                           {availableCupsForFilter.length > 0 && (
+                               <select
+                                   value={filteringByCup && playingCup ? playingCup.id : '__ALL__'}
+                                   onChange={e => {
+                                       const val = e.target.value;
+                                       if (val === '__ALL__') {
+                                           setTeamsCupFilter('ALL');
+                                       } else {
+                                           setActiveTournamentId(val);
+                                           setTeamsCupFilter('ACTIVE_CUP');
+                                       }
+                                   }}
+                                   className="px-3 py-2 bg-slate-900 border border-sky-200/25 rounded-xl text-xs font-bold text-white uppercase outline-none focus:border-vnl-accent cursor-pointer min-h-[40px]"
+                               >
+                                   {availableCupsForFilter.map(t => (
+                                       <option key={t.id} value={t.id} className="bg-slate-900 text-white">
+                                           🏆 {t.name} ({(t.teams || []).length})
+                                       </option>
+                                   ))}
+                                   {isTenantManager && (
+                                       <option value="__ALL__" className="bg-slate-900 text-white">
+                                           Todos los equipos ({scopedTeams.length})
+                                       </option>
+                                   )}
+                               </select>
+                           )}
+                       </div>
+                   )}
                </div>
                
                {/* Team Form (Add or Edit - Admin/Club can create & edit own; Coach can edit ONLY their own team) */}
@@ -5522,13 +5596,43 @@ export const App: React.FC = () => {
                                </div>
 
                            </div>
+                           {!editingTeamId && filteringByCup && playingCup && canManageTournament(playingCup) && (
+                               <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-300 cursor-pointer select-none pt-1">
+                                   <input
+                                       type="checkbox"
+                                       checked={addNewTeamToActiveCup}
+                                       onChange={e => setAddNewTeamToActiveCup(e.target.checked)}
+                                       className="w-4 h-4 accent-cyan-400 rounded cursor-pointer"
+                                   />
+                                   <span>Agregar este equipo directamente a <span className="text-vnl-accent">{playingCup.name}</span></span>
+                               </label>
+                           )}
                        </form>
+                   </div>
+               )}
+
+               {visibleTeams.length === 0 && (
+                   <div className="bg-corp-panel border border-white/10 rounded-2xl p-8 text-center space-y-3">
+                       <p className="text-sm font-bold text-slate-300">
+                           {filteringByCup && playingCup
+                               ? `No hay equipos inscritos en ${playingCup.name}.`
+                               : 'No hay equipos registrados todavía.'}
+                       </p>
+                       {filteringByCup && isTenantManager && scopedTeams.length > 0 && (
+                           <button
+                               type="button"
+                               onClick={() => setTeamsCupFilter('ALL')}
+                               className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-bold uppercase tracking-wider transition"
+                           >
+                               Ver todos los equipos ({scopedTeams.length})
+                           </button>
+                       )}
                    </div>
                )}
 
                {/* Teams List (Coach's assigned team prioritized first at the top) */}
                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                   {[...scopedTeams]
+                   {[...visibleTeams]
                      .sort((a, b) => {
                        if (coachTeamId) {
                          if (a.id === coachTeamId) return -1;
@@ -5678,7 +5782,8 @@ export const App: React.FC = () => {
                      })}
                </div>
           </div>
-      )}
+          );
+      })()}
 
       {/* 5. USERS VIEW (Admin General & Club/Empresa managers) */}
       {currentView === 'users' && isTenantManager && (
