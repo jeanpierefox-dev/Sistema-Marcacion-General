@@ -1,21 +1,34 @@
 import React, { useState } from 'react';
-import { Player, PlayerProfileDetails, User, PlayerRole } from '../types';
+import { Player, PlayerProfileDetails, Team, User, PlayerRole } from '../types';
 import { ImageSelectorModal } from './ImageSelectorModal';
 import {
   isAnimatedGifDataUrl,
   processUploadedImageFile,
   removeImageBackground,
 } from '../utils/imageUtils';
+import { downloadPlayerCard } from '../utils/playerCardExport';
 
 interface ProfileEditorProps {
   player: Player;
   currentUser: User;
+  team?: Pick<Team, 'name' | 'logoUrl' | 'color'>;
+  tournamentName?: string;
+  appLogoUrl?: string;
   canEditOverride?: boolean;
   onSave: (updatedPlayer: Player) => void;
   onClose: () => void;
 }
 
-export const ProfileEditor: React.FC<ProfileEditorProps> = ({ player, currentUser, canEditOverride, onSave, onClose }) => {
+export const ProfileEditor: React.FC<ProfileEditorProps> = ({
+  player,
+  currentUser,
+  team,
+  tournamentName,
+  appLogoUrl,
+  canEditOverride,
+  onSave,
+  onClose,
+}) => {
   // Allow ADMIN to edit, the player themselves, or the coach of the player's team
   const canEdit =
     canEditOverride !== undefined
@@ -39,6 +52,31 @@ export const ProfileEditor: React.FC<ProfileEditorProps> = ({ player, currentUse
   const [photoMsg, setPhotoMsg] = useState<string | null>(null);
   const [bgTolerance, setBgTolerance] = useState<number>(58);
   const [hasRemovedBg, setHasRemovedBg] = useState<boolean>(false);
+  const [isDownloadingCard, setIsDownloadingCard] = useState<boolean>(false);
+
+  const handleDownloadCard = async () => {
+    setIsDownloadingCard(true);
+    try {
+      await downloadPlayerCard({
+        player: {
+          ...player,
+          name: name.trim() || `Jugador ${jerseyNumber}`,
+          number: jerseyNumber || 1,
+          role,
+          isCaptain,
+          profile: {
+            ...formData,
+            photoUrl: formData.photoUrl || '',
+          },
+        },
+        team,
+        tournamentName,
+        appLogoUrl,
+      });
+    } finally {
+      setIsDownloadingCard(false);
+    }
+  };
 
   const handleChange = (field: keyof PlayerProfileDetails, value: any) => {
     setFormData(prev => ({ ...prev, [field]: value }));
@@ -486,18 +524,29 @@ export const ProfileEditor: React.FC<ProfileEditorProps> = ({ player, currentUse
           </div>
 
           {/* Sticky Modal Footer with Visible, High-Touch Action Buttons */}
-          <div className="p-4 sm:p-5 border-t border-white/10 bg-black/60 flex items-center justify-between gap-3 shrink-0">
-            <button 
-              type="button"
-              onClick={onClose} 
-              className="px-5 py-3 rounded-xl bg-white/10 hover:bg-white/20 text-slate-300 hover:text-white font-bold uppercase text-xs tracking-wider transition min-h-[44px]"
-            >
-              Cerrar
-            </button>
+          <div className="p-4 sm:p-5 border-t border-white/10 bg-black/60 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+            <div className="flex items-center gap-2">
+              <button 
+                type="button"
+                onClick={onClose} 
+                className="px-4 sm:px-5 py-3 rounded-xl bg-white/10 hover:bg-white/20 text-slate-300 hover:text-white font-bold uppercase text-xs tracking-wider transition min-h-[44px]"
+              >
+                Cerrar
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadCard}
+                disabled={isDownloadingCard}
+                className="px-4 sm:px-5 py-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/40 text-emerald-200 hover:text-white font-black uppercase text-xs tracking-wider transition min-h-[44px] flex items-center gap-2 disabled:opacity-50"
+              >
+                <span>📥</span>
+                <span>{isDownloadingCard ? 'Generando...' : 'Descargar Ficha'}</span>
+              </button>
+            </div>
             {canEdit && (
               <button 
                 type="submit" 
-                className="px-8 py-3 rounded-xl bg-vnl-accent hover:bg-cyan-400 text-black font-black uppercase text-xs tracking-wider transition shadow-[0_0_20px_rgba(6,182,212,0.4)] min-h-[44px] active:scale-95"
+                className="px-6 sm:px-8 py-3 rounded-xl bg-vnl-accent hover:bg-cyan-400 text-black font-black uppercase text-xs tracking-wider transition shadow-[0_0_20px_rgba(6,182,212,0.4)] min-h-[44px] active:scale-95"
               >
                 Guardar Perfil
               </button>

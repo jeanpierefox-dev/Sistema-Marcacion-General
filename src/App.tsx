@@ -8168,6 +8168,9 @@ export const App: React.FC = () => {
           <ProfileEditor 
             player={editingPlayer} 
             currentUser={currentUser}
+            team={ownerTeam}
+            tournamentName={activeTournament?.name}
+            appLogoUrl={displayLogoUrl}
             canEditOverride={canEditThisPlayer}
             onClose={() => setEditingPlayer(null)}
             onSave={(rawUpdated) => {

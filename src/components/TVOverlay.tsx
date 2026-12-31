@@ -3424,7 +3424,32 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                                 match.benchB.find(p => p.id === activeTvSettings!.featuredPlayerId);
                  if (!player) return null;
                  
-                 const pTeam = teamA.players.some(p => p.id === player.id) ? teamA : teamB;
+                 const pTeam = teamA.players.some(p => p.id === player.id) || match.rotationA.some(p => p.id === player.id) || match.benchA.some(p => p.id === player.id) ? teamA : teamB;
+
+                 const resolveFeaturedPhoto = (): string => {
+                     if (player.profile?.photoUrl) return player.profile.photoUrl;
+                     const norm = (s?: string) => (s || '').trim().toLowerCase();
+                     const pName = norm(player.name);
+                     const pools = [
+                         teamA.players || [],
+                         teamB.players || [],
+                         match.rotationA || [],
+                         match.benchA || [],
+                         match.rotationB || [],
+                         match.benchB || [],
+                         ...(tournament?.teams || []).map(t => t.players || []),
+                     ];
+                     for (const pool of pools) {
+                         const byId = pool.find(c => c.id === player.id && c.profile?.photoUrl);
+                         if (byId?.profile?.photoUrl) return byId.profile.photoUrl;
+                     }
+                     for (const pool of pools) {
+                         const byMatch = pool.find(c => c.number === player.number && norm(c.name) === pName && c.profile?.photoUrl);
+                         if (byMatch?.profile?.photoUrl) return byMatch.profile.photoUrl;
+                     }
+                     return '';
+                 };
+                 const featuredPhotoUrl = resolveFeaturedPhoto();
 
                  const isPresentation = activeTvSettings.featuredPlayerMode === 'presentation';
 
@@ -3436,33 +3461,45 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                  const pts = kills + blocks + aces;
 
                  return (
-                     <div className="w-[90vw] max-w-4xl bg-gradient-to-br from-black/90 to-slate-900 border border-white/20 rounded-2xl shadow-[0_0_50px_rgba(255,255,255,0.1)] overflow-hidden flex relative">
-                         {/* Player Image Side */}
-                         <div className="w-1/2 relative bg-gray-800 flex items-center justify-center min-h-[400px] border-r border-white/10">
-                             {player.profile?.photoUrl ? (
-                                 <img src={player.profile.photoUrl} className="absolute w-full h-full object-cover opacity-80 mix-blend-luminosity" />
+                     <div className="w-[92vw] max-w-4xl max-h-[86vh] bg-gradient-to-br from-slate-950/95 via-[#0a1326]/95 to-black/95 border border-cyan-400/35 rounded-2xl shadow-[0_0_60px_rgba(0,0,0,0.85)] overflow-hidden flex flex-col sm:flex-row relative">
+                         {/* Player Image Side (full photo, uncropped, full color) */}
+                         <div className="w-full sm:w-1/2 relative bg-gradient-to-b from-slate-900/90 via-[#0b162d]/90 to-black/95 flex items-end justify-center h-[38vh] sm:h-[58vh] min-h-[260px] sm:min-h-[400px] max-h-[560px] border-b sm:border-b-0 sm:border-r border-white/10 p-3 sm:p-5 overflow-hidden">
+                             <p className="absolute bottom-3 left-4 text-[6rem] sm:text-[7rem] font-black text-white/10 italic leading-none pointer-events-none select-none z-0">{player.number}</p>
+                             {featuredPhotoUrl ? (
+                                 <img
+                                     src={featuredPhotoUrl}
+                                     alt={player.name}
+                                     className="relative z-10 w-full h-full object-contain object-bottom drop-shadow-[0_14px_30px_rgba(0,0,0,0.85)]"
+                                 />
                              ) : (
-                                 <span className="text-[10rem] opacity-20">👤</span>
+                                 <span className="relative z-10 text-[8rem] sm:text-[10rem] opacity-20 self-center">👤</span>
                              )}
-                             <p className="absolute bottom-4 left-4 text-[6rem] font-black text-white/10 italic leading-none">{player.number}</p>
                          </div>
                          
                          {/* Info Side */}
-                         <div className="w-1/2 p-8 flex flex-col justify-center">
-                             <div className="mb-6">
-                                 <h2 className="text-6xl font-black text-white uppercase italic tracking-tighter leading-none">{player.name}</h2>
-                                 <p className="text-xl font-bold text-vnl-accent uppercase tracking-widest mt-2">{(() => { const r = (player.role || "").toLowerCase(); if (r.includes("armad") || r.includes("sett")) return "ARMADOR"; if (r.includes("opuest") || r.includes("oppo")) return "OPUESTO"; if (r.includes("centr") || r.includes("midd")) return "CENTRAL"; if (r.includes("liber")) return "LÍBERO"; if (r.includes("punt") || r.includes("outs") || r.includes("recep")) return "PUNTA"; return (player.role || "-").toUpperCase(); })()} | {pTeam.name}</p>
+                         <div className="w-full sm:w-1/2 p-5 sm:p-8 flex flex-col justify-center">
+                             <div className="mb-5 sm:mb-6">
+                                 <h2 className="text-3xl sm:text-5xl font-black text-white uppercase italic tracking-tighter leading-none">{player.name}</h2>
+                                 <p className="text-sm sm:text-xl font-bold text-vnl-accent uppercase tracking-widest mt-2">{(() => { const r = (player.role || "").toLowerCase(); if (r.includes("armad") || r.includes("sett")) return "ARMADOR"; if (r.includes("opuest") || r.includes("oppo")) return "OPUESTO"; if (r.includes("centr") || r.includes("midd")) return "CENTRAL"; if (r.includes("liber")) return "LÍBERO"; if (r.includes("punt") || r.includes("outs") || r.includes("recep")) return "PUNTA"; return (player.role || "-").toUpperCase(); })()} #{player.number} | {pTeam.name}</p>
                              </div>
                              
                              {isPresentation ? (
-                                 <div className="space-y-4 animate-in slide-in-from-right-8 delay-150">
-                                     <div className="bg-white/5 p-4 rounded border-l-4 border-vnl-accent">
-                                         <p className="text-xs text-slate-400 font-bold uppercase tracking-widest">Nacionalidad</p>
-                                         <p className="text-2xl font-black text-white">N/A</p>
+                                 <div className="grid grid-cols-2 gap-3 animate-in slide-in-from-right-8 delay-150">
+                                     <div className="bg-white/5 p-3.5 sm:p-4 rounded-xl border-l-4 border-vnl-accent">
+                                         <p className="text-[10px] sm:text-xs text-slate-400 font-bold uppercase tracking-widest">Altura</p>
+                                         <p className="text-xl sm:text-2xl font-black text-white">{player.profile?.height ? `${player.profile.height} cm` : '-'}</p>
                                      </div>
-                                     <div className="bg-white/5 p-4 rounded border-l-4 border-yellow-500">
-                                         <p className="text-xs text-slate-400 font-bold uppercase tracking-widest">Altura</p>
-                                         <p className="text-2xl font-black text-white">{player.profile?.height || 'N/A'} cm</p>
+                                     <div className="bg-white/5 p-3.5 sm:p-4 rounded-xl border-l-4 border-yellow-500">
+                                         <p className="text-[10px] sm:text-xs text-slate-400 font-bold uppercase tracking-widest">Peso</p>
+                                         <p className="text-xl sm:text-2xl font-black text-white">{player.profile?.weight ? `${player.profile.weight} kg` : '-'}</p>
+                                     </div>
+                                     <div className="bg-white/5 p-3.5 sm:p-4 rounded-xl border-l-4 border-cyan-400">
+                                         <p className="text-[10px] sm:text-xs text-slate-400 font-bold uppercase tracking-widest">Alc. Ataque</p>
+                                         <p className="text-xl sm:text-2xl font-black text-white">{player.profile?.spikeReach ? `${player.profile.spikeReach} cm` : '-'}</p>
+                                     </div>
+                                     <div className="bg-white/5 p-3.5 sm:p-4 rounded-xl border-l-4 border-emerald-400">
+                                         <p className="text-[10px] sm:text-xs text-slate-400 font-bold uppercase tracking-widest">Alc. Bloqueo</p>
+                                         <p className="text-xl sm:text-2xl font-black text-white">{player.profile?.blockReach ? `${player.profile.blockReach} cm` : '-'}</p>
                                      </div>
                                  </div>
                              ) : (
@@ -3487,9 +3524,11 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                              )}
                          </div>
                          {/* Watermark Logo */}
-                         <div className="absolute top-4 right-4 opacity-30">
-                             <img src={tournament?.logoUrl} className="w-16 h-16 object-contain grayscale" />
-                         </div>
+                         {tournament?.logoUrl && (
+                             <div className="absolute top-4 right-4 opacity-30 pointer-events-none">
+                                 <img src={tournament.logoUrl} alt="" className="w-14 h-14 sm:w-16 sm:h-16 object-contain grayscale" />
+                             </div>
+                         )}
                      </div>
                  );
              })()}
@@ -3771,7 +3810,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                           <div className="flex items-center gap-3 bg-black/50 p-2 rounded-xl border border-white/10">
                               <div className="w-12 h-12 rounded-full overflow-hidden bg-slate-800 border-2 border-emerald-400 shrink-0 flex items-center justify-center font-black text-white text-lg shadow-md">
                                   {serverPlayer?.profile?.photoUrl ? (
-                                      <img src={serverPlayer.profile.photoUrl} alt={serverPlayer.name} className="w-full h-full object-cover" />
+                                      <img src={serverPlayer.profile.photoUrl} alt={serverPlayer.name} className="w-full h-full object-contain object-bottom" />
                                   ) : (
                                       <span>#{serverPlayer?.number || '1'}</span>
                                   )}
@@ -4665,7 +4704,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                                                <img 
                                                    src={leftStats.displayPlayer.profile.photoUrl} 
                                                    alt={leftStats.displayPlayer.name} 
-                                                   className="w-11 h-11 sm:w-12 sm:h-12 rounded-lg object-cover bg-black/60 border border-white/20 shadow-md shrink-0" 
+                                                   className="w-11 h-11 sm:w-12 sm:h-12 rounded-lg object-contain object-bottom bg-black/60 border border-white/20 shadow-md shrink-0" 
                                                />
                                            ) : (
                                                <div className={`w-11 h-11 sm:w-12 sm:h-12 rounded-lg border flex flex-col items-center justify-center font-mono font-black shrink-0 ${
@@ -4784,7 +4823,7 @@ const TVOverlay: React.FC<TVOverlayProps> = ({
                                                <img 
                                                    src={rightStats.displayPlayer.profile.photoUrl} 
                                                    alt={rightStats.displayPlayer.name} 
-                                                   className="w-11 h-11 sm:w-12 sm:h-12 rounded-lg object-cover bg-black/60 border border-white/20 shadow-md shrink-0" 
+                                                   className="w-11 h-11 sm:w-12 sm:h-12 rounded-lg object-contain object-bottom bg-black/60 border border-white/20 shadow-md shrink-0" 
                                                />
                                            ) : (
                                                <div className={`w-11 h-11 sm:w-12 sm:h-12 rounded-lg border flex flex-col items-center justify-center font-mono font-black shrink-0 ${
